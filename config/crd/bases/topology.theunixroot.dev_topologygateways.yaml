@@ -1,0 +1,718 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: topologygateways.topology.theunixroot.dev
+spec:
+  group: topology.theunixroot.dev
+  names:
+    categories:
+    - topology
+    kind: TopologyGateway
+    listKind: TopologyGatewayList
+    plural: topologygateways
+    shortNames:
+    - tgw
+    singular: topologygateway
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.readyReplicas
+      name: Replicas
+      type: integer
+    - jsonPath: .status.desiredReplicas
+      name: Desired
+      type: integer
+    - jsonPath: .status.resolvedBackends
+      name: Backends
+      type: integer
+    - jsonPath: .status.resolvedDomains
+      name: Domains
+      type: integer
+    - jsonPath: .status.resolvedCards
+      name: Cards
+      type: integer
+    - jsonPath: .status.routingMode
+      name: Routing
+      type: string
+    - jsonPath: .status.endpoint
+      name: Endpoint
+      priority: 1
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Degraded")].status
+      name: Degraded
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: TopologyGateway is a highly available, stateless LLM gateway.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: TopologyGatewaySpec is the desired state of a gateway.
+            properties:
+              adminAPI:
+                default: {}
+                description: AdminAPI configures the headless admin port.
+                properties:
+                  authSecretRef:
+                    description: AuthSecretRef holds the bearer key of /api/v1/*.
+                      Health probes stay open.
+                    properties:
+                      key:
+                        description: Key inside the Secret.
+                        maxLength: 253
+                        pattern: ^[-._a-zA-Z0-9]*$
+                        type: string
+                      name:
+                        description: Name of the Secret.
+                        maxLength: 253
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: name and key must be set together
+                      rule: (!has(self.name) || size(self.name) == 0) == (!has(self.key)
+                        || size(self.key) == 0)
+                  corsOrigins:
+                    description: CORSOrigins allowed to call the admin API from a
+                      browser. "*" allows any origin.
+                    items:
+                      pattern: ^(\*|https?://[^\s/]+)$
+                      type: string
+                    maxItems: 64
+                    type: array
+                type: object
+              autoscaling:
+                default: {}
+                description: GatewayAutoscaling configures the HorizontalPodAutoscaler.
+                properties:
+                  enabled:
+                    type: boolean
+                  maxReplicas:
+                    default: 10
+                    format: int32
+                    maximum: 500
+                    minimum: 1
+                    type: integer
+                  minReplicas:
+                    default: 2
+                    format: int32
+                    maximum: 50
+                    minimum: 1
+                    type: integer
+                  targetCPUUtilizationPercentage:
+                    default: 75
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: minReplicas must not exceed maxReplicas
+                  rule: self.minReplicas <= self.maxReplicas
+              backends:
+                description: Backends available to this gateway.
+                items:
+                  description: GatewayBackendRef points at an InferenceBackend of
+                    the same namespace.
+                  properties:
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    priority:
+                      default: 1
+                      description: Priority, lowest first, among the backends of the
+                        same tier.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                  required:
+                  - name
+                  type: object
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              domainSelector:
+                description: DomainSelector picks the Domains of the namespace. Omitted
+                  or empty selects all of them.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              endpoints:
+                default: {}
+                description: GatewayEndpoints selects the exposed APIs.
+                properties:
+                  batch:
+                    default: {}
+                    description: BatchEndpoints configures asynchronous work.
+                    properties:
+                      enabled:
+                        description: Enabled exposes /v1/batches (provider passthrough)
+                          and /v1/batch/tasks.
+                        type: boolean
+                      offpeak:
+                        default: {}
+                        description: OffpeakBatch deploys the light task store.
+                        properties:
+                          enabled:
+                            type: boolean
+                          schedule:
+                            default: 30 0 * * *
+                            description: Schedule of the CronJob that drains the store.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                          storageClassName:
+                            description: StorageClassName of the volume. Empty uses
+                              the cluster default.
+                            maxLength: 253
+                            type: string
+                          storageSize:
+                            default: 2Gi
+                            description: StorageSize of the persistent volume, as
+                              a Kubernetes quantity.
+                            pattern: ^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$
+                            type: string
+                        type: object
+                    type: object
+                  chat:
+                    default: true
+                    type: boolean
+                  images:
+                    default: true
+                    type: boolean
+                  systemOne:
+                    default: true
+                    type: boolean
+                type: object
+              factualCardSelector:
+                description: FactualCardSelector picks the FactualCards of the namespace.
+                  Omitted or empty selects all of them.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              gatewayAuth:
+                default: {}
+                description: GatewayAuth protects the data-plane port.
+                properties:
+                  apiKeySecretRef:
+                    description: APIKeySecretRef holds the accepted bearer keys, one
+                      per line.
+                    properties:
+                      key:
+                        description: Key inside the Secret.
+                        maxLength: 253
+                        pattern: ^[-._a-zA-Z0-9]*$
+                        type: string
+                      name:
+                        description: Name of the Secret.
+                        maxLength: 253
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: name and key must be set together
+                      rule: (!has(self.name) || size(self.name) == 0) == (!has(self.key)
+                        || size(self.key) == 0)
+                  enabled:
+                    type: boolean
+                type: object
+                x-kubernetes-validations:
+                - message: apiKeySecretRef is required when gatewayAuth.enabled is
+                    true
+                  rule: '!has(self.enabled) || !self.enabled || (has(self.apiKeySecretRef)
+                    && has(self.apiKeySecretRef.name) && size(self.apiKeySecretRef.name)
+                    > 0)'
+              image:
+                default: {}
+                description: GatewayImage selects the data-plane image.
+                properties:
+                  pullPolicy:
+                    default: IfNotPresent
+                    description: PullPolicy describes a policy for if/when to pull
+                      a container image
+                    enum:
+                    - Always
+                    - IfNotPresent
+                    - Never
+                    type: string
+                  repository:
+                    default: ghcr.io/theunixroot/topology-gateway
+                    minLength: 1
+                    type: string
+                  tag:
+                    default: latest
+                    description: Tag of the image, or a digest when it starts with
+                      "sha256:".
+                    minLength: 1
+                    type: string
+                type: object
+              loraSelector:
+                description: LoRASelector picks LoRAAdapters, in addition to the ones
+                  referenced by the selected Domains.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              metrics:
+                default: {}
+                description: GatewayMetrics configures Prometheus scraping.
+                properties:
+                  enabled:
+                    default: true
+                    description: Enabled adds the prometheus.io scrape annotations.
+                    type: boolean
+                  serviceMonitor:
+                    description: ServiceMonitor creates a ServiceMonitor when the
+                      Prometheus Operator CRD is installed.
+                    type: boolean
+                type: object
+              networkPolicy:
+                default: {}
+                description: GatewayNetworkPolicy configures the NetworkPolicy.
+                properties:
+                  allowExternalEgress:
+                    default: true
+                    description: AllowExternalEgress lets the gateway reach any address.
+                      When false only cluster-internal destinations are allowed.
+                    type: boolean
+                  enabled:
+                    type: boolean
+                type: object
+              pdb:
+                default: {}
+                description: GatewayPDB configures the PodDisruptionBudget.
+                properties:
+                  enabled:
+                    default: true
+                    type: boolean
+                  minAvailable:
+                    default: 1
+                    format: int32
+                    maximum: 500
+                    minimum: 0
+                    type: integer
+                type: object
+              policyRef:
+                description: PolicyRef is the name of a GuardPolicy. Without it the
+                  fail-closed defaults apply.
+                maxLength: 253
+                type: string
+              replicas:
+                default: 2
+                description: Replicas of the stateless data plane. Ignored while autoscaling
+                  is enabled.
+                format: int32
+                maximum: 50
+                minimum: 0
+                type: integer
+              resources:
+                description: ResourceRequirements describes the compute resource requirements.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.
+                    type: object
+                type: object
+              routing:
+                default: {}
+                description: GatewayRouting configures the System 0 router.
+                properties:
+                  cacheMaxEntries:
+                    default: 2048
+                    description: CacheMaxEntries of the tenant-isolated embedding
+                      cache. 0 disables it.
+                    format: int32
+                    maximum: 1000000
+                    minimum: 0
+                    type: integer
+                  defaultDomain:
+                    default: general
+                    description: DefaultDomain is reported when no domain matches.
+                    maxLength: 253
+                    type: string
+                  embeddingBackendRef:
+                    description: EmbeddingBackendRef is the InferenceBackend used
+                      for embeddings. Defaults to the first one with that capability.
+                    maxLength: 253
+                    type: string
+                  hybridMargin:
+                    default: 0.06
+                    description: HybridMargin is the score gap under which the two
+                      best domains are combined.
+                    maximum: 1
+                    minimum: 0
+                    type: number
+                  maxCardTokensPerRequest:
+                    default: 1200
+                    description: MaxCardTokensPerRequest is the budget shared by all
+                      the cards of one request.
+                    format: int32
+                    maximum: 1000000
+                    minimum: 0
+                    type: integer
+                  mode:
+                    default: auto
+                    description: 'Mode: "auto" uses embeddings when a backend offers
+                      them and falls back to keywords, "lexical" never calls embeddings.'
+                    enum:
+                    - auto
+                    - semantic
+                    - lexical
+                    type: string
+                  sessionPinningTTLSeconds:
+                    default: 1800
+                    description: SessionPinningTTLSeconds keeps a conversation on
+                      its domain. 0 disables pinning.
+                    format: int32
+                    maximum: 604800
+                    minimum: 0
+                    type: integer
+                  systemIdentityPrompt:
+                    description: SystemIdentityPrompt opens every system message.
+                    maxLength: 32768
+                    type: string
+                  vsrEnabled:
+                    default: true
+                    description: VSREnabled turns on the signal-driven tier selector.
+                    type: boolean
+                type: object
+              service:
+                default: {}
+                description: GatewayService configures the Service.
+                properties:
+                  adminPort:
+                    default: 9090
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                  port:
+                    default: 8080
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                  type:
+                    default: ClusterIP
+                    description: Service Type string describes ingress methods for
+                      a service
+                    enum:
+                    - ClusterIP
+                    - NodePort
+                    - LoadBalancer
+                    type: string
+                type: object
+            required:
+            - backends
+            type: object
+          status:
+            description: TopologyGatewayStatus is the observed state of a gateway.
+              It never holds secret material.
+            properties:
+              adminEndpoint:
+                description: AdminEndpoint of the headless admin API inside the cluster.
+                type: string
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              configHash:
+                description: ConfigHash of the rendered gateway.yaml. It matches X-Topology-Config-Hash
+                  once the pods reloaded it.
+                type: string
+              desiredReplicas:
+                format: int32
+                type: integer
+              endpoint:
+                description: Endpoint of the data plane inside the cluster.
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              readyReplicas:
+                format: int32
+                type: integer
+              resolvedBackends:
+                format: int32
+                type: integer
+              resolvedCards:
+                format: int32
+                type: integer
+              resolvedDomains:
+                format: int32
+                type: integer
+              resolvedLoRAs:
+                format: int32
+                type: integer
+              routingMode:
+                description: 'RoutingMode in effect: "semantic" when an embeddings
+                  backend is available, otherwise "lexical".'
+                type: string
+              secretHash:
+                description: SecretHash is a salted digest that changes when a referenced
+                  Secret changes.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

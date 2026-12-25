@@ -1,0 +1,810 @@
+[
+ {
+  "text": "hola",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "hola",
+  "score": 0,
+  "categories": [],
+  "masked": "hola"
+ },
+ {
+  "text": "",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "",
+  "score": 0,
+  "categories": [],
+  "masked": ""
+ },
+ {
+  "text": "DNI 12345678Z",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "REDACT",
+  "redacted": "DNI [PII:ES_DNI_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "DNI 12345678Z"
+ },
+ {
+  "text": "DNI 12345678A",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "DNI 12345678A",
+  "score": 0,
+  "categories": [],
+  "masked": "DNI 12345678A"
+ },
+ {
+  "text": "dni 12.345.678-z ok",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "REDACT",
+  "redacted": "dni [PII:ES_DNI_1] ok",
+  "score": 0,
+  "categories": [],
+  "masked": "dni 12.345.678-z ok"
+ },
+ {
+  "text": "NIE X1234567L",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "REDACT",
+  "redacted": "NIE [PII:ES_DNI_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "NIE X1234567L"
+ },
+ {
+  "text": "nie x-1234567-l",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "REDACT",
+  "redacted": "nie [PII:ES_DNI_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "nie x-1234567-l"
+ },
+ {
+  "text": "NIE Y1234567X",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "REDACT",
+  "redacted": "NIE [PII:ES_DNI_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "NIE Y1234567X"
+ },
+ {
+  "text": "NIE X1234567A",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "NIE X1234567A",
+  "score": 0,
+  "categories": [],
+  "masked": "NIE X1234567A"
+ },
+ {
+  "text": "ref12345678Z",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "ref12345678Z",
+  "score": 0,
+  "categories": [],
+  "masked": "ref12345678Z"
+ },
+ {
+  "text": "12345678Zeta",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "12345678Zeta",
+  "score": 0,
+  "categories": [],
+  "masked": "12345678Zeta"
+ },
+ {
+  "text": "ES91 2100 0418 4502 0005 1332",
+  "types": [
+   "IBAN"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:IBAN_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "ES91 2100 0418 4502 0005 1332"
+ },
+ {
+  "text": "ES9121000418450200051332",
+  "types": [
+   "IBAN"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:IBAN_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "ES9121000418450200051332"
+ },
+ {
+  "text": "ES91 2100 0418 4502 0005 1333",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "ES91 2100 0418 4502 0005 1333",
+  "score": 0,
+  "categories": [],
+  "masked": "ES91 2100 0418 4502 0005 1333"
+ },
+ {
+  "text": "iban de89370400440532013000.",
+  "types": [
+   "IBAN"
+  ],
+  "action": "REDACT",
+  "redacted": "iban [PII:IBAN_1].",
+  "score": 0,
+  "categories": [],
+  "masked": "iban de89370400440532013000."
+ },
+ {
+  "text": "GB82-WEST-1234-5698-7654-32",
+  "types": [
+   "IBAN"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:IBAN_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "GB82-WEST-1234-5698-7654-32"
+ },
+ {
+  "text": "XX91 2100 0418 4502 0005 1332",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "XX91 2100 0418 4502 0005 1332",
+  "score": 0,
+  "categories": [],
+  "masked": "XX91 2100 0418 4502 0005 1332"
+ },
+ {
+  "text": "tarjeta 4111 1111 1111 1111",
+  "types": [
+   "CREDIT_CARD"
+  ],
+  "action": "REDACT",
+  "redacted": "tarjeta [PII:CREDIT_CARD_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "tarjeta 4111 1111 1111 1111"
+ },
+ {
+  "text": "4111-1111-1111-1111",
+  "types": [
+   "CREDIT_CARD"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:CREDIT_CARD_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "4111-1111-1111-1111"
+ },
+ {
+  "text": "4111 1111 1111 1112",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "4111 1111 1111 1112",
+  "score": 0,
+  "categories": [],
+  "masked": "4111 1111 1111 1112"
+ },
+ {
+  "text": "amex 378282246310005",
+  "types": [
+   "CREDIT_CARD"
+  ],
+  "action": "REDACT",
+  "redacted": "amex [PII:CREDIT_CARD_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "amex 378282246310005"
+ },
+ {
+  "text": "5555555555554444",
+  "types": [
+   "CREDIT_CARD"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:CREDIT_CARD_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "5555555555554444"
+ },
+ {
+  "text": "isbn 9780306406157",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "isbn 9780306406157",
+  "score": 0,
+  "categories": [],
+  "masked": "isbn 9780306406157"
+ },
+ {
+  "text": "pedido 1234567890123456",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "pedido 1234567890123456",
+  "score": 0,
+  "categories": [],
+  "masked": "pedido 1234567890123456"
+ },
+ {
+  "text": "ana.perez+x@mail.example.com, gracias",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:EMAIL_1], gracias",
+  "score": 0,
+  "categories": [],
+  "masked": "ana.perez+x@mail.example.com, gracias"
+ },
+ {
+  "text": "612345678@example.com",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:EMAIL_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "612345678@example.com"
+ },
+ {
+  "text": "a@b",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "a@b",
+  "score": 0,
+  "categories": [],
+  "masked": "a@b"
+ },
+ {
+  "text": "@usuario",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "@usuario",
+  "score": 0,
+  "categories": [],
+  "masked": "@usuario"
+ },
+ {
+  "text": "user@example..com",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "user@example..com",
+  "score": 0,
+  "categories": [],
+  "masked": "user@example..com"
+ },
+ {
+  "text": "escribe a \u003cluis@example.es\u003e.",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "escribe a \u003c[PII:EMAIL_1]\u003e.",
+  "score": 0,
+  "categories": [],
+  "masked": "escribe a \u003cluis@example.es\u003e."
+ },
+ {
+  "text": "git@github.com:org/repo",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:EMAIL_1]:org/repo",
+  "score": 0,
+  "categories": [],
+  "masked": "git@github.com:org/repo"
+ },
+ {
+  "text": "ñandú@example.com",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "ñandú@example.com",
+  "score": 0,
+  "categories": [],
+  "masked": "ñandú@example.com"
+ },
+ {
+  "text": "id ana@example.com-1",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "id [PII:EMAIL_1]-1",
+  "score": 0,
+  "categories": [],
+  "masked": "id ana@example.com-1"
+ },
+ {
+  "text": "ana@sub.example-corp.com.",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:EMAIL_1].",
+  "score": 0,
+  "categories": [],
+  "masked": "ana@sub.example-corp.com."
+ },
+ {
+  "text": "a@example.c",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "a@example.c",
+  "score": 0,
+  "categories": [],
+  "masked": "a@example.c"
+ },
+ {
+  "text": "a@1.2.3.4",
+  "types": [
+   "IPV4"
+  ],
+  "action": "REDACT",
+  "redacted": "a@[PII:IPV4_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "a@1.2.3.4"
+ },
+ {
+  "text": "llama al 612 345 678",
+  "types": [
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "llama al [PII:PHONE_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "llama al 612 345 678"
+ },
+ {
+  "text": "+34 912 34 56 78",
+  "types": [
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:PHONE_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "+34 912 34 56 78"
+ },
+ {
+  "text": "0034 612345678",
+  "types": [
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:PHONE_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "0034 612345678"
+ },
+ {
+  "text": "+33 6 12 34 56 78",
+  "types": [
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:PHONE_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "+33 6 12 34 56 78"
+ },
+ {
+  "text": "+1 415 555 2671",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "+1 415 555 2671",
+  "score": 0,
+  "categories": [],
+  "masked": "+1 415 555 2671"
+ },
+ {
+  "text": "tengo 612345678901 euros",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "tengo 612345678901 euros",
+  "score": 0,
+  "categories": [],
+  "masked": "tengo 612345678901 euros"
+ },
+ {
+  "text": "versión 6.1.2",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "versión 6.1.2",
+  "score": 0,
+  "categories": [],
+  "masked": "versión 6.1.2"
+ },
+ {
+  "text": "IP 88.12.44.9",
+  "types": [
+   "IPV4"
+  ],
+  "action": "REDACT",
+  "redacted": "IP [PII:IPV4_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "IP 88.12.44.9"
+ },
+ {
+  "text": "127.0.0.1:8080",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "127.0.0.1:8080",
+  "score": 0,
+  "categories": [],
+  "masked": "127.0.0.1:8080"
+ },
+ {
+  "text": "256.1.1.1",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "256.1.1.1",
+  "score": 0,
+  "categories": [],
+  "masked": "256.1.1.1"
+ },
+ {
+  "text": "1.2.3.4.5",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "1.2.3.4.5",
+  "score": 0,
+  "categories": [],
+  "masked": "1.2.3.4.5"
+ },
+ {
+  "text": "Chrome 120.0.0.0",
+  "types": [
+   "IPV4"
+  ],
+  "action": "REDACT",
+  "redacted": "Chrome [PII:IPV4_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "Chrome 120.0.0.0"
+ },
+ {
+  "text": "clave sk-proj-a1B2c3D4a1B2c3D4a1B2c3D4a1B2c3D4",
+  "types": [
+   "SECRET_KEY"
+  ],
+  "action": "REDACT",
+  "redacted": "clave [PII:SECRET_KEY_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "clave sk-proj-a1B2c3D4a1B2c3D4a1B2c3D4a1B2c3D4"
+ },
+ {
+  "text": "sk-learn-tutorial",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "sk-learn-tutorial",
+  "score": 0,
+  "categories": [],
+  "masked": "sk-learn-tutorial"
+ },
+ {
+  "text": "sk-this-is-a-very-long-css-class-name",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "sk-this-is-a-very-long-css-class-name",
+  "score": 0,
+  "categories": [],
+  "masked": "sk-this-is-a-very-long-css-class-name"
+ },
+ {
+  "text": "ghp_aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3",
+  "types": [
+   "SECRET_KEY"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:SECRET_KEY_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "ghp_aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3"
+ },
+ {
+  "text": "AKIAIOSFODNN7EXAMPLE",
+  "types": [
+   "SECRET_KEY"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:SECRET_KEY_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "AKIAIOSFODNN7EXAMPLE"
+ },
+ {
+  "text": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJhLWRlLWRlbW8",
+  "types": [
+   "SECRET_KEY"
+  ],
+  "action": "REDACT",
+  "redacted": "Bearer [PII:SECRET_KEY_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJhLWRlLWRlbW8"
+ },
+ {
+  "text": "eyJ corto",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "eyJ corto",
+  "score": 0,
+  "categories": [],
+  "masked": "eyJ corto"
+ },
+ {
+  "text": "ghp_aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3-+34 612345678",
+  "types": [
+   "SECRET_KEY",
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:SECRET_KEY_1][PII:PHONE_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "ghp_aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3-+34 612345678"
+ },
+ {
+  "text": "Luis, DNI 12345678Z, y otra vez 12345678Z, correo luis@example.com",
+  "types": [
+   "ES_DNI_NIE",
+   "ES_DNI_NIE",
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "Luis, DNI [PII:ES_DNI_1], y otra vez [PII:ES_DNI_1], correo [PII:EMAIL_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "Luis, DNI 12345678Z, y otra vez 12345678Z, correo luis@example.com"
+ },
+ {
+  "text": "[PII:ES_DNI_1] literal y DNI 12345678Z",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "REDACT",
+  "redacted": "[PII:ES_DNI_1] literal y DNI [PII:ES_DNI_2]",
+  "score": 0,
+  "categories": [],
+  "masked": "[PII:ES_DNI_1] literal y DNI 12345678Z"
+ },
+ {
+  "text": "¿12345678Z?«612345678»",
+  "types": [
+   "ES_DNI_NIE",
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "¿[PII:ES_DNI_1]?«[PII:PHONE_1]»",
+  "score": 0,
+  "categories": [],
+  "masked": "¿12345678Z?«612345678»"
+ },
+ {
+  "text": "DNI 12345678Z\ttel:\n612345678",
+  "types": [
+   "ES_DNI_NIE",
+   "PHONE_ES_EU"
+  ],
+  "action": "REDACT",
+  "redacted": "DNI [PII:ES_DNI_1]\ttel:\n[PII:PHONE_1]",
+  "score": 0,
+  "categories": [],
+  "masked": "DNI 12345678Z\ttel:\n612345678"
+ },
+ {
+  "text": "¿Qué es la diabetes?",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "¿Qué es la diabetes?",
+  "score": 0.35,
+  "categories": [],
+  "masked": "¿Qué es la diabetes?"
+ },
+ {
+  "text": "Mi hijo tiene epilepsia",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "Mi hijo tiene epilepsia",
+  "score": 0.9,
+  "categories": [
+   "HEALTH"
+  ],
+  "masked": "Mi hijo tiene [ART9:HEALTH]"
+ },
+ {
+  "text": "mi HIJO tiene EPILEPSIA",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "mi HIJO tiene EPILEPSIA",
+  "score": 0.9,
+  "categories": [
+   "HEALTH"
+  ],
+  "masked": "mi HIJO tiene [ART9:HEALTH]"
+ },
+ {
+  "text": "Tengo cáncer de colon",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "Tengo cáncer de colon",
+  "score": 0.9,
+  "categories": [
+   "HEALTH"
+  ],
+  "masked": "Tengo [ART9:HEALTH] de colon"
+ },
+ {
+  "text": "I was diagnosed with bipolar disorder",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "I was diagnosed with bipolar disorder",
+  "score": 0.9,
+  "categories": [
+   "HEALTH"
+  ],
+  "masked": "[ART9:HEALTH] with [ART9:HEALTH]"
+ },
+ {
+  "text": "Soy afiliado a CCOO",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "Soy afiliado a CCOO",
+  "score": 0.9,
+  "categories": [
+   "UNION"
+  ],
+  "masked": "Soy [ART9:UNION]"
+ },
+ {
+  "text": "Historia de los sindicatos en España",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Historia de los sindicatos en España",
+  "score": 0.1,
+  "categories": [],
+  "masked": "Historia de los sindicatos en España"
+ },
+ {
+  "text": "Soy gay",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "Soy gay",
+  "score": 0.9,
+  "categories": [
+   "SEXUAL_ORIENTATION"
+  ],
+  "masked": "Soy [ART9:SEXUAL_ORIENTATION]"
+ },
+ {
+  "text": "I am a Muslim and I need a prayer schedule",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "I am a Muslim and I need a prayer schedule",
+  "score": 0.9,
+  "categories": [
+   "RELIGION"
+  ],
+  "masked": "I am a [ART9:RELIGION] and I need a [ART9:RELIGION] schedule"
+ },
+ {
+  "text": "Explica las diferencias entre islam y budismo",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Explica las diferencias entre islam y budismo",
+  "score": 0.35,
+  "categories": [],
+  "masked": "Explica las diferencias entre islam y budismo"
+ },
+ {
+  "text": "Paciente con DNI 12345678Z, VIH positivo",
+  "types": [
+   "ES_DNI_NIE"
+  ],
+  "action": "BLOCK_ART9",
+  "redacted": "Paciente con DNI [PII:ES_DNI_1], VIH positivo",
+  "score": 0.85,
+  "categories": [
+   "HEALTH"
+  ],
+  "masked": "Paciente con DNI 12345678Z, [ART9:HEALTH] positivo"
+ },
+ {
+  "text": "Explica cómo se propaga el virus informático",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Explica cómo se propaga el virus informático",
+  "score": 0,
+  "categories": [],
+  "masked": "Explica cómo se propaga el virus informático"
+ },
+ {
+  "text": "Mi perro come mucho",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Mi perro come mucho",
+  "score": 0,
+  "categories": [],
+  "masked": "Mi perro come mucho"
+ },
+ {
+  "text": "tengo una duda sobre depresión económica",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "tengo una duda sobre depresión económica",
+  "score": 0.35,
+  "categories": [],
+  "masked": "tengo una duda sobre depresión económica"
+ },
+ {
+  "text": "Clasifica este texto: el tren salió tarde",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Clasifica este texto: el tren salió tarde",
+  "score": 0,
+  "categories": [],
+  "masked": "Clasifica este texto: el tren salió tarde"
+ },
+ {
+  "text": "Mi hijo tiene épilepsia",
+  "types": [],
+  "action": "BLOCK_ART9",
+  "redacted": "Mi hijo tiene épilepsia",
+  "score": 0.9,
+  "categories": [
+   "HEALTH"
+  ],
+  "masked": "Mi hijo tiene [ART9:HEALTH]"
+ },
+ {
+  "text": "Soy de la opinión de que el partido fue aburrido",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Soy de la opinión de que el partido fue aburrido",
+  "score": 0,
+  "categories": [],
+  "masked": "Soy de la opinión de que el partido fue aburrido"
+ },
+ {
+  "text": "🚲 mi correo: ana@example.com 🚲",
+  "types": [
+   "EMAIL"
+  ],
+  "action": "REDACT",
+  "redacted": "🚲 mi correo: [PII:EMAIL_1] 🚲",
+  "score": 0,
+  "categories": [],
+  "masked": "🚲 mi correo: ana@example.com 🚲"
+ },
+ {
+  "text": "Voto en comunidad de vecinos: resumen del acta",
+  "types": [],
+  "action": "ALLOW",
+  "redacted": "Voto en comunidad de vecinos: resumen del acta",
+  "score": 0.1,
+  "categories": [],
+  "masked": "Voto en comunidad de vecinos: resumen del acta"
+ }
+]

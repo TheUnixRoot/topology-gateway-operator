@@ -1,0 +1,10 @@
+/bin/
+/dist/
+*.db
+*.db-*
+*.out
+*.test
+.env
+.idea/
+.vscode/
+kubeconfig*

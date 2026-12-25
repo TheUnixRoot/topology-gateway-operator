@@ -1,0 +1,780 @@
+// Package config defines gateway.yaml, the contract between the operator (which renders it) and the data plane
+// (which loads it). It never holds credentials: every backend names a file of the secrets directory instead.
+package config
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/yaml"
+)
+
+// Version of the schema written by this release.
+const Version = "v1alpha1"
+
+// Names of the files of the secrets directory that do not belong to a backend. A leading underscore cannot appear in the
+// name of a Kubernetes object, so they never collide with a backend.
+const (
+	GatewayKeysFile = "_gateway-api-keys"
+	AdminKeyFile    = "_admin-api-key"
+)
+
+// Tiers, from cheapest to most capable.
+const (
+	TierS    = "s"
+	TierBase = "base"
+	TierXL   = "xl"
+	TierXXL  = "xxl"
+)
+
+// Tiers is the ladder in ascending order.
+var Tiers = []string{TierS, TierBase, TierXL, TierXXL}
+
+// TierRank returns the position of a tier in the ladder, or -1.
+func TierRank(t string) int {
+	for i, x := range Tiers {
+		if x == t {
+			return i
+		}
+	}
+	return -1
+}
+
+// Capabilities of a backend.
+const (
+	CapChat       = "chat"
+	CapVision     = "vision"
+	CapDiffusion  = "diffusion"
+	CapEmbeddings = "embeddings"
+	CapDecision   = "decision"
+	CapBatch      = "batch"
+)
+
+// Authentication modes of a backend.
+const (
+	AuthSecret      = "secret"
+	AuthPassthrough = "passthrough"
+	AuthNone        = "none"
+)
+
+// Batch modes of a backend.
+const (
+	BatchProvider = "provider-batch-api"
+	BatchOffpeak  = "offpeak-window"
+	BatchBoth     = "both"
+)
+
+// Card slots.
+const (
+	SlotSystemPrefix = "system-prefix"
+	SlotSystemSuffix = "system-suffix"
+	SlotUserContext  = "user-context"
+)
+
+// Card trigger modes.
+const (
+	TriggerAlways   = "always"
+	TriggerKeyword  = "keyword"
+	TriggerSemantic = "semantic"
+	TriggerHybrid   = "hybrid"
+)
+
+// Execution modes.
+const (
+	ModeLive  = "live"
+	ModeBatch = "batch"
+)
+
+// Routing modes.
+const (
+	RoutingAuto     = "auto"
+	RoutingSemantic = "semantic"
+	RoutingLexical  = "lexical"
+)
+
+// Art9Categories is the closed list of special categories the detector knows.
+var Art9Categories = []string{"BIOMETRIC_GENETIC", "HEALTH", "POLITICAL", "RELIGION", "SEXUAL_ORIENTATION", "UNION"}
+
+// GatewayConfig is the root of gateway.yaml.
+type GatewayConfig struct {
+	Version   string    `json:"version"`
+	Name      string    `json:"name"`
+	Namespace string    `json:"namespace,omitempty"`
+	Backends  []Backend `json:"backends"`
+	LoRAs     []LoRA    `json:"loras,omitempty"`
+	Domains   []Domain  `json:"domains,omitempty"`
+	Cards     []Card    `json:"cards,omitempty"`
+	Policy    Policy    `json:"policy"`
+	Routing   Routing   `json:"routing"`
+	Endpoints Endpoints `json:"endpoints"`
+	Auth      Auth      `json:"auth"`
+	Admin     Admin     `json:"admin"`
+}
+
+// Backend is one OpenAI-compatible endpoint.
+type Backend struct {
+	Name    string `json:"name"`
+	BaseURL string `json:"baseURL"`
+	// Auth is secret, passthrough or none. With "secret" the token is the content of TokenFile in the secrets directory.
+	Auth      string `json:"auth"`
+	TokenFile string `json:"tokenFile,omitempty"`
+	Local     bool   `json:"local,omitempty"`
+	Tier      string `json:"tier"`
+	Priority  int    `json:"priority"`
+
+	Capabilities []string  `json:"capabilities"`
+	Models       Models    `json:"models"`
+	Decision     Decision  `json:"decision"`
+	Diffusion    Diffusion `json:"diffusion"`
+	Batch        Batch     `json:"batch"`
+	Pricing      Pricing   `json:"pricing"`
+
+	TimeoutSeconds int     `json:"timeoutSeconds"`
+	Breaker        Breaker `json:"circuitBreaker"`
+}
+
+// Models per capability.
+type Models struct {
+	Chat       string `json:"chat,omitempty"`
+	Vision     string `json:"vision,omitempty"`
+	Diffusion  string `json:"diffusion,omitempty"`
+	Embeddings string `json:"embeddings,omitempty"`
+	Decision   string `json:"decision,omitempty"`
+}
+
+// Decision (System 1) settings.
+type Decision struct {
+	Endpoint       string `json:"endpoint,omitempty"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+}
+
+// Diffusion settings.
+type Diffusion struct {
+	Endpoint    string `json:"endpoint,omitempty"`
+	DefaultSize string `json:"defaultSize,omitempty"`
+	MaxSteps    int    `json:"maxSteps,omitempty"`
+}
+
+// Batch settings.
+type Batch struct {
+	Mode             string `json:"mode,omitempty"`
+	ProviderEndpoint string `json:"providerEndpoint,omitempty"`
+	WindowUTC        string `json:"windowUTC,omitempty"`
+	MaxConcurrency   int    `json:"maxConcurrency,omitempty"`
+	RetentionHours   int    `json:"retentionHours,omitempty"`
+	// DiscountFactor multiplies the price of batch work. Unset means 1 (no discount).
+	DiscountFactor *float64 `json:"discountFactor,omitempty"`
+}
+
+// Pricing in USD per million tokens, and per thousand System 1 calls.
+type Pricing struct {
+	InputPer1M         float64 `json:"inputPer1M,omitempty"`
+	CachedPer1M        float64 `json:"cachedPer1M,omitempty"`
+	OutputPer1M        float64 `json:"outputPer1M,omitempty"`
+	DecisionPer1KCalls float64 `json:"decisionPer1KCalls,omitempty"`
+}
+
+// Breaker settings.
+type Breaker struct {
+	FailureThreshold    int `json:"failureThreshold"`
+	OpenDurationSeconds int `json:"openDurationSeconds"`
+}
+
+// LoRA is one adapter.
+type LoRA struct {
+	Name          string `json:"name"`
+	Backend       string `json:"backend"`
+	AdapterName   string `json:"adapterName"`
+	InjectionMode string `json:"injectionMode"` // header | model-name
+	HeaderName    string `json:"headerName,omitempty"`
+	Version       string `json:"version,omitempty"`
+	Fallback      string `json:"fallbackPolicy"` // base-model | fail
+}
+
+// Domain is one routing target.
+type Domain struct {
+	Name          string      `json:"name"`
+	Description   string      `json:"description,omitempty"`
+	Keywords      []string    `json:"keywords,omitempty"`
+	Examples      []string    `json:"examples,omitempty"`
+	PreferredTier string      `json:"preferredTier,omitempty"`
+	LoRA          string      `json:"lora,omitempty"`
+	SystemPrompt  string      `json:"systemPrompt,omitempty"`
+	Subdomains    []Subdomain `json:"subdomains,omitempty"`
+}
+
+// Subdomain is the second level.
+type Subdomain struct {
+	Name         string   `json:"name"`
+	Description  string   `json:"description,omitempty"`
+	Keywords     []string `json:"keywords,omitempty"`
+	Examples     []string `json:"examples,omitempty"`
+	LoRA         string   `json:"lora,omitempty"`
+	SystemPrompt string   `json:"systemPrompt,omitempty"`
+}
+
+// Card is one FactualCard.
+type Card struct {
+	Name           string   `json:"name"`
+	Domains        []string `json:"domains"` // names, or "*"
+	Subdomains     []string `json:"subdomains,omitempty"`
+	Tiers          []string `json:"tiers,omitempty"`
+	ExecutionModes []string `json:"executionModes,omitempty"`
+	Trigger        string   `json:"trigger"`
+	Keywords       []string `json:"keywords,omitempty"`
+	Examples       []string `json:"examples,omitempty"`
+	MinScore       float64  `json:"minScore"`
+	Slot           string   `json:"slot"`
+	Priority       int      `json:"priority"`
+	MaxTokens      int      `json:"maxTokenBudget"`
+	Content        string   `json:"content"`
+}
+
+// Policy is the effective GuardPolicy. The zero value is NOT safe: start from DefaultPolicy.
+type Policy struct {
+	Name      string     `json:"name,omitempty"`
+	FailMode  string     `json:"failMode"` // closed | audit
+	PII       PIIPolicy  `json:"pii"`
+	Art9      Art9Policy `json:"art9"`
+	FinOps    FinOps     `json:"finops"`
+	LoopGuard LoopGuard  `json:"loopGuard"`
+}
+
+// PIIPolicy configures redaction.
+type PIIPolicy struct {
+	Redact               bool `json:"redact"`
+	Rehydrate            bool `json:"rehydrateResponse"`
+	SkipForLocalBackends bool `json:"skipForLocalBackends"`
+}
+
+// Art9Policy configures the special-category detector.
+type Art9Policy struct {
+	Block                bool       `json:"block"`
+	Threshold            float64    `json:"threshold"`
+	AllowOnLocalBackends bool       `json:"allowOnLocalBackends"`
+	DisabledCategories   []string   `json:"disabledCategories,omitempty"`
+	ExtraRules           []Art9Rule `json:"extraRules,omitempty"`
+}
+
+// Art9Rule is one user-defined term.
+type Art9Rule struct {
+	Category string  `json:"category"`
+	Term     string  `json:"term"`
+	Weight   float64 `json:"weight"`
+}
+
+// FinOps caps.
+type FinOps struct {
+	MaxReqCostUSD float64 `json:"maxReqCostUSD"`
+}
+
+// LoopGuard limits. 0 disables a check.
+type LoopGuard struct {
+	MaxToolRepeats        int  `json:"maxToolRepeats"`
+	MaxIdenticalRequests  int  `json:"maxIdenticalRequests"`
+	WindowSeconds         int  `json:"windowSeconds"`
+	DetectTextStreamLoops bool `json:"detectTextStreamLoops"`
+}
+
+// Routing configures the System 0 router.
+type Routing struct {
+	Mode                    string  `json:"mode"`
+	EmbeddingBackend        string  `json:"embeddingBackend,omitempty"`
+	VSREnabled              bool    `json:"vsrEnabled"`
+	HybridMargin            float64 `json:"hybridMargin"`
+	SessionPinningTTL       int     `json:"sessionPinningTTLSeconds"`
+	CacheMaxEntries         int     `json:"cacheMaxEntries"`
+	DefaultDomain           string  `json:"defaultDomain"`
+	SystemIdentityPrompt    string  `json:"systemIdentityPrompt,omitempty"`
+	MaxCardTokensPerRequest int     `json:"maxCardTokensPerRequest"`
+}
+
+// Endpoints exposed by the data plane.
+type Endpoints struct {
+	Chat      bool         `json:"chat"`
+	SystemOne bool         `json:"systemOne"`
+	Images    bool         `json:"images"`
+	Batch     BatchService `json:"batch"`
+}
+
+// BatchService configures the batch endpoints.
+type BatchService struct {
+	Enabled bool `json:"enabled"`
+	// StoreURL of the internal batch-store service. Empty when off-peak tasks are disabled.
+	StoreURL string `json:"storeURL,omitempty"`
+}
+
+// Auth of the data-plane port. When required and no key can be read, every request is refused.
+type Auth struct {
+	Required bool `json:"required"`
+}
+
+// Admin API settings. When AuthRequired and no key can be read, /api/v1/* refuses every request.
+type Admin struct {
+	CORSOrigins  []string `json:"corsOrigins,omitempty"`
+	AuthRequired bool     `json:"authRequired"`
+}
+
+// DefaultPolicy is the fail-closed policy used when a gateway names none.
+func DefaultPolicy() Policy {
+	return Policy{
+		FailMode:  "closed",
+		PII:       PIIPolicy{Redact: true, Rehydrate: true},
+		Art9:      Art9Policy{Block: true, Threshold: 0.7},
+		FinOps:    FinOps{MaxReqCostUSD: 1},
+		LoopGuard: LoopGuard{MaxToolRepeats: 5, MaxIdenticalRequests: 5, WindowSeconds: 60, DetectTextStreamLoops: true},
+	}
+}
+
+// Default returns a configuration with every default set and no backends.
+func Default() GatewayConfig {
+	return GatewayConfig{
+		Version: Version,
+		Name:    "gateway",
+		Policy:  DefaultPolicy(),
+		Routing: Routing{Mode: RoutingAuto, VSREnabled: true, HybridMargin: 0.06, SessionPinningTTL: 1800, CacheMaxEntries: 2048,
+			DefaultDomain: "general", MaxCardTokensPerRequest: 1200},
+		Endpoints: Endpoints{Chat: true, SystemOne: true, Images: true},
+	}
+}
+
+// Has reports whether the backend serves a capability.
+func (b *Backend) Has(capability string) bool {
+	for _, c := range b.Capabilities {
+		if c == capability {
+			return true
+		}
+	}
+	return false
+}
+
+// Model configured for a capability.
+func (b *Backend) Model(capability string) string {
+	switch capability {
+	case CapVision:
+		if b.Models.Vision != "" {
+			return b.Models.Vision
+		}
+		return b.Models.Chat
+	case CapDiffusion:
+		return b.Models.Diffusion
+	case CapEmbeddings:
+		return b.Models.Embeddings
+	case CapDecision:
+		return b.Models.Decision
+	}
+	return b.Models.Chat
+}
+
+// Timeout of a whole JSON call or of the silence between two stream events.
+func (b *Backend) Timeout() time.Duration { return time.Duration(b.TimeoutSeconds) * time.Second }
+
+// Backend returns the backend with that name, or nil.
+func (c *GatewayConfig) Backend(name string) *Backend {
+	for i := range c.Backends {
+		if c.Backends[i].Name == name {
+			return &c.Backends[i]
+		}
+	}
+	return nil
+}
+
+// LoRA returns the adapter with that name, or nil.
+func (c *GatewayConfig) LoRA(name string) *LoRA {
+	for i := range c.LoRAs {
+		if c.LoRAs[i].Name == name {
+			return &c.LoRAs[i]
+		}
+	}
+	return nil
+}
+
+// Domain returns the domain with that name, or nil.
+func (c *GatewayConfig) Domain(name string) *Domain {
+	for i := range c.Domains {
+		if c.Domains[i].Name == name {
+			return &c.Domains[i]
+		}
+	}
+	return nil
+}
+
+// Subdomain returns the subdomain with that name, or nil.
+func (d *Domain) Subdomain(name string) *Subdomain {
+	if d == nil {
+		return nil
+	}
+	for i := range d.Subdomains {
+		if d.Subdomains[i].Name == name {
+			return &d.Subdomains[i]
+		}
+	}
+	return nil
+}
+
+// EmbeddingBackend returns the backend used by the semantic router, or nil when the gateway routes lexically.
+func (c *GatewayConfig) EmbeddingBackend() *Backend {
+	if c.Routing.Mode == RoutingLexical {
+		return nil
+	}
+	if c.Routing.EmbeddingBackend != "" {
+		if b := c.Backend(c.Routing.EmbeddingBackend); b != nil && b.Has(CapEmbeddings) {
+			return b
+		}
+		return nil
+	}
+	var best *Backend
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		if b.Has(CapEmbeddings) && (best == nil || b.Priority < best.Priority) {
+			best = b
+		}
+	}
+	return best
+}
+
+// Normalize fills the defaults of optional nested settings and orders the lists, so that equal configurations render equal bytes.
+func (c *GatewayConfig) Normalize() {
+	def := func(p *string, v string) {
+		if *p == "" {
+			*p = v
+		}
+	}
+	defi := func(p *int, v int) {
+		if *p == 0 {
+			*p = v
+		}
+	}
+	def(&c.Version, Version)
+	def(&c.Name, "gateway")
+	def(&c.Policy.FailMode, "closed")
+	defi(&c.Policy.LoopGuard.WindowSeconds, 60)
+	def(&c.Routing.Mode, RoutingAuto)
+	def(&c.Routing.DefaultDomain, "general")
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		b.BaseURL = strings.TrimRight(b.BaseURL, "/")
+		def(&b.Auth, AuthNone)
+		if b.Auth == AuthSecret {
+			def(&b.TokenFile, b.Name)
+		}
+		def(&b.Tier, TierBase)
+		defi(&b.TimeoutSeconds, 60)
+		defi(&b.Breaker.FailureThreshold, 3)
+		defi(&b.Breaker.OpenDurationSeconds, 30)
+		if b.Has(CapDecision) {
+			def(&b.Decision.Endpoint, "/systemone")
+			defi(&b.Decision.TimeoutSeconds, 10)
+		}
+		if b.Has(CapDiffusion) {
+			def(&b.Diffusion.Endpoint, "/images/generations")
+			def(&b.Diffusion.DefaultSize, "1024x1024")
+			defi(&b.Diffusion.MaxSteps, 28)
+		}
+		if b.Has(CapBatch) {
+			def(&b.Batch.Mode, BatchOffpeak)
+			def(&b.Batch.ProviderEndpoint, "/batches")
+			def(&b.Batch.WindowUTC, "00:30-08:30")
+			defi(&b.Batch.MaxConcurrency, 8)
+			defi(&b.Batch.RetentionHours, 72)
+		}
+	}
+	for i := range c.LoRAs {
+		l := &c.LoRAs[i]
+		def(&l.InjectionMode, "header")
+		if l.InjectionMode == "header" {
+			def(&l.HeaderName, "X-LoRA-Adapter")
+		}
+		def(&l.Fallback, "base-model")
+	}
+	for i := range c.Cards {
+		k := &c.Cards[i]
+		def(&k.Trigger, TriggerAlways)
+		def(&k.Slot, SlotSystemSuffix)
+		defi(&k.MaxTokens, 350)
+	}
+	sort.SliceStable(c.Backends, func(i, j int) bool {
+		a, b := &c.Backends[i], &c.Backends[j]
+		return a.Priority < b.Priority || (a.Priority == b.Priority && a.Name < b.Name)
+	})
+	sort.SliceStable(c.LoRAs, func(i, j int) bool { return c.LoRAs[i].Name < c.LoRAs[j].Name })
+	sort.SliceStable(c.Domains, func(i, j int) bool { return c.Domains[i].Name < c.Domains[j].Name })
+	sort.SliceStable(c.Cards, func(i, j int) bool {
+		a, b := &c.Cards[i], &c.Cards[j]
+		return a.Priority < b.Priority || (a.Priority == b.Priority && a.Name < b.Name)
+	})
+}
+
+// Validate reports every problem that would make the data plane misbehave.
+func (c *GatewayConfig) Validate() error {
+	var errs []error
+	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	if c.Version != Version {
+		bad("version: unsupported %q", c.Version)
+	}
+	oneOf := func(field, v string, allowed ...string) {
+		for _, a := range allowed {
+			if v == a {
+				return
+			}
+		}
+		bad("%s: %q is not one of %s", field, v, strings.Join(allowed, ", "))
+	}
+	seen := map[string]bool{}
+	unique := func(kind, name string) {
+		if name == "" {
+			bad("%s: empty name", kind)
+		}
+		if seen[kind+"/"+name] {
+			bad("%s %s: duplicated", kind, name)
+		}
+		seen[kind+"/"+name] = true
+	}
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		p := "backend " + b.Name
+		unique("backend", b.Name)
+		if u, err := url.Parse(b.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+			bad("%s: baseURL must be an http(s) URL without credentials or query", p)
+		}
+		oneOf(p+": auth", b.Auth, AuthSecret, AuthPassthrough, AuthNone)
+		if b.Auth == AuthSecret && (b.TokenFile == "" || b.TokenFile != filepath.Base(b.TokenFile) || strings.HasPrefix(b.TokenFile, ".")) {
+			bad("%s: tokenFile must be a plain file name", p)
+		}
+		if TierRank(b.Tier) < 0 {
+			bad("%s: unknown tier %q", p, b.Tier)
+		}
+		if len(b.Capabilities) == 0 {
+			bad("%s: no capabilities", p)
+		}
+		for _, k := range b.Capabilities {
+			oneOf(p+": capability", k, CapChat, CapVision, CapDiffusion, CapEmbeddings, CapDecision, CapBatch)
+		}
+		if b.Has(CapBatch) {
+			oneOf(p+": batch.mode", b.Batch.Mode, BatchProvider, BatchOffpeak, BatchBoth)
+			if _, err := ParseWindow(b.Batch.WindowUTC); err != nil {
+				bad("%s: %v", p, err)
+			}
+		}
+		if b.Pricing.InputPer1M < 0 || b.Pricing.OutputPer1M < 0 || b.Pricing.CachedPer1M < 0 || b.Pricing.DecisionPer1KCalls < 0 {
+			bad("%s: negative price", p)
+		}
+	}
+	for i := range c.LoRAs {
+		l := &c.LoRAs[i]
+		unique("lora", l.Name)
+		if c.Backend(l.Backend) == nil {
+			bad("lora %s: unknown backend %q", l.Name, l.Backend)
+		}
+		if l.AdapterName == "" {
+			bad("lora %s: empty adapterName", l.Name)
+		}
+		oneOf("lora "+l.Name+": injectionMode", l.InjectionMode, "header", "model-name")
+		oneOf("lora "+l.Name+": fallbackPolicy", l.Fallback, "base-model", "fail")
+	}
+	for i := range c.Domains {
+		d := &c.Domains[i]
+		unique("domain", d.Name)
+		if d.PreferredTier != "" && TierRank(d.PreferredTier) < 0 {
+			bad("domain %s: unknown tier %q", d.Name, d.PreferredTier)
+		}
+		if d.LoRA != "" && c.LoRA(d.LoRA) == nil {
+			bad("domain %s: unknown lora %q", d.Name, d.LoRA)
+		}
+		for j := range d.Subdomains {
+			s := &d.Subdomains[j]
+			unique("subdomain "+d.Name, s.Name)
+			if s.LoRA != "" && c.LoRA(s.LoRA) == nil {
+				bad("subdomain %s/%s: unknown lora %q", d.Name, s.Name, s.LoRA)
+			}
+		}
+	}
+	for i := range c.Cards {
+		k := &c.Cards[i]
+		p := "card " + k.Name
+		unique("card", k.Name)
+		oneOf(p+": trigger", k.Trigger, TriggerAlways, TriggerKeyword, TriggerSemantic, TriggerHybrid)
+		oneOf(p+": slot", k.Slot, SlotSystemPrefix, SlotSystemSuffix, SlotUserContext)
+		if k.MinScore < 0 || k.MinScore > 1 {
+			bad("%s: minScore out of range", p)
+		}
+		for _, t := range k.Tiers {
+			if TierRank(t) < 0 {
+				bad("%s: unknown tier %q", p, t)
+			}
+		}
+		for _, m := range k.ExecutionModes {
+			oneOf(p+": executionMode", m, ModeLive, ModeBatch)
+		}
+	}
+	oneOf("policy.failMode", c.Policy.FailMode, "closed", "audit")
+	if t := c.Policy.Art9.Threshold; t < 0 || t > 1 {
+		bad("policy.art9.threshold out of range")
+	}
+	for _, k := range c.Policy.Art9.DisabledCategories {
+		oneOf("policy.art9.disabledCategories", k, Art9Categories...)
+	}
+	for _, r := range c.Policy.Art9.ExtraRules {
+		oneOf("policy.art9.extraRules", r.Category, Art9Categories...)
+		if strings.TrimSpace(r.Term) == "" || r.Weight < 0 || r.Weight > 1 {
+			bad("policy.art9.extraRules: invalid term or weight")
+		}
+	}
+	if c.Policy.FinOps.MaxReqCostUSD < 0 || c.Policy.LoopGuard.MaxToolRepeats < 0 || c.Policy.LoopGuard.MaxIdenticalRequests < 0 {
+		bad("policy: negative limit")
+	}
+	oneOf("routing.mode", c.Routing.Mode, RoutingAuto, RoutingSemantic, RoutingLexical)
+	if h := c.Routing.HybridMargin; h < 0 || h > 1 {
+		bad("routing.hybridMargin out of range")
+	}
+	if c.Endpoints.Batch.StoreURL != "" {
+		if u, err := url.Parse(c.Endpoints.Batch.StoreURL); err != nil || u.Host == "" {
+			bad("endpoints.batch.storeURL: invalid URL")
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Marshal renders the canonical YAML of a configuration. Equal configurations give equal bytes.
+func Marshal(c *GatewayConfig) ([]byte, error) {
+	c.Normalize()
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return yaml.Marshal(c)
+}
+
+// Parse reads gateway.yaml. Unknown fields are an error: a typo must not silently disable a control. Fields that are missing
+// keep the safe values of Default.
+func Parse(raw []byte) (*GatewayConfig, error) {
+	c := Default()
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errors.New("config: empty document")
+	}
+	if err := yaml.UnmarshalStrict(raw, &c); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	c.Normalize()
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return &c, nil
+}
+
+// Hash of the raw bytes of gateway.yaml. The operator publishes it in Status.ConfigHash, the data plane in X-Topology-Config-Hash.
+func Hash(raw []byte) string {
+	h := sha256.Sum256(raw)
+	return hex.EncodeToString(h[:])[:16]
+}
+
+// Loaded is a configuration together with the credentials read from the secrets directory.
+type Loaded struct {
+	Config *GatewayConfig
+	Hash   string
+	// Tokens by backend name. A backend with auth "secret" and no entry must not be called.
+	Tokens map[string]string
+	// GatewayKeys accepted on the data-plane port.
+	GatewayKeys []string
+	// AdminKey of the admin API.
+	AdminKey string
+	// Missing lists the secret files that could not be read (names only).
+	Missing []string
+}
+
+// Load reads a configuration file and the secrets it names.
+func Load(path, secretsDir string) (*Loaded, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return LoadBytes(raw, secretsDir)
+}
+
+// LoadBytes is Load for a document already in memory.
+func LoadBytes(raw []byte, secretsDir string) (*Loaded, error) {
+	c, err := Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	l := &Loaded{Config: c, Hash: Hash(raw), Tokens: map[string]string{}}
+	read := func(name string) string {
+		if secretsDir == "" {
+			l.Missing = append(l.Missing, name)
+			return ""
+		}
+		b, err := os.ReadFile(filepath.Join(secretsDir, name))
+		v := strings.TrimSpace(string(b))
+		if err != nil || v == "" {
+			l.Missing = append(l.Missing, name)
+			return ""
+		}
+		return v
+	}
+	for i := range c.Backends {
+		if b := &c.Backends[i]; b.Auth == AuthSecret {
+			if t := read(b.TokenFile); t != "" {
+				l.Tokens[b.Name] = t
+			}
+		}
+	}
+	if c.Auth.Required {
+		for _, k := range strings.Split(read(GatewayKeysFile), "\n") {
+			if k = strings.TrimSpace(k); k != "" {
+				l.GatewayKeys = append(l.GatewayKeys, k)
+			}
+		}
+	}
+	if c.Admin.AuthRequired {
+		l.AdminKey = read(AdminKeyFile)
+	}
+	return l, nil
+}
+
+// Window is a daily interval in minutes of the UTC day.
+type Window struct{ Start, End int }
+
+// ParseWindow reads HH:MM-HH:MM.
+func ParseWindow(s string) (Window, error) {
+	a, b, ok := strings.Cut(s, "-")
+	x, err1 := minutes(a)
+	y, err2 := minutes(b)
+	if !ok || err1 != nil || err2 != nil {
+		return Window{}, fmt.Errorf("invalid window %q, want HH:MM-HH:MM", s)
+	}
+	return Window{x, y}, nil
+}
+
+func minutes(s string) (int, error) {
+	if len(s) != 5 || s[2] != ':' {
+		return 0, errors.New("want HH:MM")
+	}
+	h, err1 := strconv.ParseUint(s[:2], 10, 8)
+	m, err2 := strconv.ParseUint(s[3:], 10, 8)
+	if err1 != nil || err2 != nil || h > 23 || m > 59 {
+		return 0, errors.New("want HH:MM")
+	}
+	return int(h*60 + m), nil
+}
+
+// Contains reports whether the window is open at t. The end is exclusive; equal ends mean the whole day.
+func (w Window) Contains(t time.Time) bool {
+	t = t.UTC()
+	m := t.Hour()*60 + t.Minute()
+	switch {
+	case w.Start == w.End:
+		return true
+	case w.Start < w.End:
+		return m >= w.Start && m < w.End
+	}
+	return m >= w.Start || m < w.End
+}
