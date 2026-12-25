@@ -1,0 +1,545 @@
+package gateway
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/cards"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/upstream"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/vsr"
+)
+
+// DataHandler is the OpenAI-compatible port.
+func (s *Server) DataHandler() http.Handler {
+	mux := http.NewServeMux()
+	on := func(pattern string, enabled func(config.Endpoints) bool, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if !enabled(s.snap.Load().cfg.Endpoints) {
+				writeError(w, &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "endpoint_disabled", Message: "This endpoint is disabled on this gateway."})
+				return
+			}
+			h(w, r)
+		})
+	}
+	chat := func(e config.Endpoints) bool { return e.Chat }
+	one := func(e config.Endpoints) bool { return e.SystemOne }
+	images := func(e config.Endpoints) bool { return e.Images }
+	batches := func(e config.Endpoints) bool { return e.Batch.Enabled }
+	tasks := func(e config.Endpoints) bool { return e.Batch.Enabled && e.Batch.StoreURL != "" }
+	on("POST /v1/chat/completions", chat, s.handleChat)
+	on("POST /v1/chat/routing-preview", chat, s.handlePreview)
+	on("POST /v1/systemone", one, s.handleSystemOne)
+	on("POST /v1/decisions", one, s.handleSystemOne)
+	on("POST /v1/images/generations", images, s.handleImages)
+	on("POST /v1/batches", batches, s.handleBatchCreate)
+	on("GET /v1/batches", batches, s.handleBatchList)
+	on("GET /v1/batches/{id}", batches, s.handleBatchGet)
+	on("POST /v1/batches/{id}/cancel", batches, s.handleBatchCancel)
+	on("POST /v1/batch/tasks", tasks, s.handleTaskCreate)
+	on("GET /v1/batch/tasks", tasks, s.handleTaskList)
+	on("GET /v1/batch/tasks/{id}", tasks, s.handleTaskGet)
+	on("DELETE /v1/batch/tasks/{id}", tasks, s.handleTaskDelete)
+	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "not_found", Message: "Unknown endpoint or method."})
+	})
+	return s.recovered(s.authenticated(mux))
+}
+
+func (s *Server) recovered(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				// The value may quote the request, so only its type and the stack are logged.
+				s.log.Error("panic while serving a request", "path", r.Pattern, "type", typeName(v), "stack", string(debug.Stack()))
+				writeError(w, &oai.Error{Status: http.StatusInternalServerError, Type: "server_error", Code: "internal_error", Message: "Internal error."})
+			}
+		}()
+		h.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) authenticated(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sn := s.snap.Load()
+		if sn.cfg.Auth.Required && !validBearer(r, sn.loaded.GatewayKeys) {
+			unauthorized(w)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="topology-gateway"`)
+	writeError(w, &oai.Error{Status: http.StatusUnauthorized, Type: "authentication_error", Code: "unauthorized", Message: "Missing or invalid API key."})
+}
+
+// validBearer compares in constant time. No keys means that nobody gets in.
+func validBearer(r *http.Request, keys []string) bool {
+	scheme, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "bearer") {
+		return false
+	}
+	got, ok := sha256.Sum256([]byte(strings.TrimSpace(tok))), 0
+	for _, k := range keys {
+		want := sha256.Sum256([]byte(k))
+		ok |= subtle.ConstantTimeCompare(got[:], want[:])
+	}
+	return ok == 1
+}
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	dry := strings.EqualFold(r.Header.Get("X-Dry-Run"), "true")
+	t, body, ok := s.chatTurn(w, r)
+	if !ok {
+		return
+	}
+	if dry {
+		s.preview(w, r, t, body)
+		return
+	}
+	if m := strings.ToLower(r.Header.Get("X-Execution-Mode")); (m == "offpeak" || m == "batch") && t.sn.store != nil {
+		s.enqueue(w, r, t, body, 0)
+		return
+	}
+	if e := t.guardRequest(body, true); e != nil {
+		t.fail(w, e)
+		return
+	}
+	s.answer(w, r, t)
+}
+
+// chatTurn reads and validates a chat body.
+func (s *Server) chatTurn(w http.ResponseWriter, r *http.Request) (*turn, map[string]any, bool) {
+	t := s.newTurn(guard.EndpointChat, config.CapChat)
+	body, e := readBody(w, r)
+	if e == nil {
+		e = validateChat(body)
+	}
+	if e != nil {
+		t.fail(w, e)
+		return nil, nil, false
+	}
+	if isVision(body) {
+		t.capability = config.CapVision
+	}
+	t.fromHTTP(r, body)
+	return t, body, true
+}
+
+func validateChat(body map[string]any) *oai.Error {
+	if l, ok := body["messages"].([]any); !ok || len(l) == 0 || len(oai.Messages(body)) != len(l) {
+		return &oai.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "invalid_messages", Message: "messages must be a non-empty array of message objects."}
+	}
+	return nil
+}
+
+func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
+	s.simple(w, r, guard.EndpointSystemOne, config.CapDecision, func(b map[string]any) *oai.Error { return asError(upstream.ValidateDecision(b)) })
+}
+
+func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
+	s.simple(w, r, guard.EndpointImages, config.CapDiffusion, validateImage)
+}
+
+func validateImage(b map[string]any) *oai.Error {
+	if p, _ := b["prompt"].(string); strings.TrimSpace(p) == "" {
+		return &oai.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "invalid_prompt", Message: "prompt must be a non-empty string."}
+	}
+	return nil
+}
+
+func asError(err error) *oai.Error {
+	if err == nil {
+		return nil
+	}
+	var e *oai.Error
+	if errors.As(err, &e) {
+		return e
+	}
+	return &oai.Error{Status: http.StatusBadGateway, Type: "server_error", Code: "internal_error", Message: "Internal error."}
+}
+
+// simple serves the endpoints that answer with one JSON document.
+func (s *Server) simple(w http.ResponseWriter, r *http.Request, ep guard.Endpoint, capability string, validate func(map[string]any) *oai.Error) {
+	t := s.newTurn(ep, capability)
+	body, e := readBody(w, r)
+	if e == nil {
+		e = validate(body)
+	}
+	if e != nil {
+		t.fail(w, e)
+		return
+	}
+	t.fromHTTP(r, body)
+	t.stream = false
+	if e := t.guardRequest(body, true); e != nil {
+		t.fail(w, e)
+		return
+	}
+	s.answer(w, r, t)
+}
+
+// answer runs steps 4 to 7 for a request that passed the guard.
+func (s *Server) answer(w http.ResponseWriter, r *http.Request, t *turn) {
+	t.routeRequest(r.Context())
+	res, e := t.call(r.Context())
+	if e != nil {
+		if r.Context().Err() != nil {
+			t.finish(499) // the client left; nobody reads an answer
+			return
+		}
+		t.fail(w, e)
+		return
+	}
+	t.headers(w.Header(), res)
+	if res.Stream != nil {
+		s.streamAnswer(w, r, t, res)
+		return
+	}
+	out, usage := t.rehydrate(res.Status, res.Body)
+	t.account(res.Backend, usage)
+	w.Header().Set("Content-Type", "application/json")
+	if ra := res.Header.Get("Retry-After"); ra != "" && res.Status >= 400 {
+		w.Header().Set("Retry-After", ra)
+	}
+	w.WriteHeader(res.Status)
+	_, _ = w.Write(out)
+	t.finish(res.Status)
+}
+
+// rehydrate is step 6 for JSON answers.
+func (t *turn) rehydrate(status int, raw []byte) ([]byte, map[string]any) {
+	m, err := oai.DecodeObject(raw)
+	if err != nil {
+		return raw, nil
+	}
+	usage, _ := m["usage"].(map[string]any)
+	if status >= 400 || !t.rehydrates() {
+		return raw, usage
+	}
+	return oai.Encode(guard.RehydrateJSON(t.insp.Redactor, m)), usage
+}
+
+func (t *turn) rehydrates() bool {
+	return t.sn.cfg.Policy.PII.Rehydrate && t.insp != nil && len(t.insp.Redactor.Map) > 0
+}
+
+// account records tokens and cost when the upstream reported them.
+func (t *turn) account(b *config.Backend, u map[string]any) {
+	num := func(m map[string]any, keys ...string) int64 {
+		for _, k := range keys {
+			if n, ok := oai.Int(m[k]); ok {
+				return max(n, 0)
+			}
+		}
+		return 0
+	}
+	in, out := num(u, "prompt_tokens", "input_tokens"), num(u, "completion_tokens", "output_tokens")
+	cached := num(u, "cache_read_input_tokens", "prompt_cache_hit_tokens")
+	for _, k := range []string{"prompt_tokens_details", "input_tokens_details"} {
+		if d, ok := u[k].(map[string]any); ok {
+			cached = max(cached, num(d, "cached_tokens"))
+		}
+	}
+	cached = min(cached, in)
+	if in+out > 0 {
+		t.srv.metrics.Tokens(b.Name, in, out, cached)
+	}
+	discount := 1.0
+	if t.mode == config.ModeBatch && b.Batch.DiscountFactor != nil {
+		discount = *b.Batch.DiscountFactor
+	}
+	usd := guard.Cost(b.Pricing, t.ep, guard.Usage{InputTokens: in - cached, OutputTokens: out}, discount)
+	cachedPrice := b.Pricing.CachedPer1M
+	if cachedPrice == 0 {
+		cachedPrice = b.Pricing.InputPer1M
+	}
+	usd += float64(cached) * cachedPrice / 1e6 * discount
+	if usd > 0 {
+		t.srv.metrics.CostUSD(b.Name, usd)
+	}
+}
+
+// streamAnswer relays an SSE stream event by event, rehydrating markers that arrive split across events.
+func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, res *upstream.Result) {
+	defer func() { _ = res.Stream.Close() }()
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	send := func(data []byte) error {
+		buf := make([]byte, 0, len(data)+8)
+		buf = append(append(append(buf, "data: "...), data...), "\n\n"...)
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+	var reh *guard.StreamRehydrator
+	if t.rehydrates() {
+		reh = guard.NewStreamRehydrator(t.insp.Redactor)
+	}
+	var loops map[string]*vsr.TextLoop
+	if t.sn.cfg.Policy.LoopGuard.DetectTextStreamLoops {
+		loops = map[string]*vsr.TextLoop{}
+	}
+	var usage map[string]any
+	last := map[string]any{} // id, model... of the stream, for the events the gateway adds
+	first, status, loopSeen := true, http.StatusOK, false
+	own := func(finish string, extra map[string]any) []byte {
+		c := map[string]any{"object": "chat.completion.chunk", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}}
+		maps.Copy(c, last)
+		maps.Copy(c, extra)
+		return oai.Encode(c)
+	}
+	flush := func() error {
+		if reh == nil {
+			return nil
+		}
+		for _, c := range reh.Flush() {
+			maps.Copy(c, last)
+			if err := send(oai.Encode(c)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	end := func(status int) {
+		t.account(res.Backend, usage)
+		t.finish(status)
+	}
+	for {
+		data, err := res.Stream.Next()
+		if errors.Is(err, io.EOF) {
+			if flush() == nil {
+				_ = send([]byte("[DONE]"))
+			}
+			end(status)
+			return
+		}
+		if err != nil {
+			if r.Context().Err() != nil {
+				end(499)
+				return
+			}
+			code, msg := "stream_interrupted", "The upstream closed the stream before it finished."
+			if errors.Is(err, upstream.ErrStalled) {
+				code, msg = "stream_stalled", "The upstream stopped sending data."
+			}
+			t.ev.Detail = code
+			// The 200 is already on the wire: the error travels as the last event.
+			if flush() == nil && send(own("error", map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error", "param": nil, "code": code}})) == nil {
+				_ = send([]byte("[DONE]"))
+			}
+			end(http.StatusBadGateway)
+			return
+		}
+		if first {
+			first = false
+			ttft := time.Since(t.start)
+			t.ev.TTFTMS = float64(ttft.Microseconds()) / 1000
+			s.metrics.TTFT(string(t.ep), t.ev.Tier, res.Backend.Name, ttft)
+		}
+		chunk, derr := oai.DecodeObject(data)
+		if derr != nil {
+			if send(data) != nil {
+				end(499)
+				return
+			}
+			continue
+		}
+		for _, k := range []string{"id", "model", "created", "system_fingerprint"} {
+			if v, ok := chunk[k]; ok && v != nil {
+				last[k] = v
+			}
+		}
+		if u, ok := chunk["usage"].(map[string]any); ok {
+			usage = u
+		}
+		reason := ""
+		if loops != nil && !loopSeen {
+			reason = textLoop(loops, chunk)
+		}
+		if reh != nil && reh.Event(chunk) {
+			data = oai.Encode(chunk)
+		}
+		if send(data) != nil {
+			end(499)
+			return
+		}
+		if reason != "" {
+			loopSeen = true
+			s.metrics.StreamLoop(reason)
+			t.ev.Rule = "text_stream_loop"
+			t.ev.Detail = reason
+			if t.sn.cfg.Policy.FailMode == "audit" {
+				continue
+			}
+			t.action = guard.BlockLoop
+			if flush() == nil && send(own("stop", map[string]any{"topology_notice": map[string]any{"code": "text_stream_loop", "reason": reason, "message": "The answer was cut because the model was repeating itself."}})) == nil {
+				_ = send([]byte("[DONE]"))
+			}
+			end(status)
+			return
+		}
+	}
+}
+
+// textLoop feeds the detectors of every choice and returns the reason the first time one fires.
+func textLoop(loops map[string]*vsr.TextLoop, chunk map[string]any) string {
+	cs, _ := chunk["choices"].([]any)
+	for _, c := range cs {
+		ch, _ := c.(map[string]any)
+		d, _ := ch["delta"].(map[string]any)
+		idx, _ := oai.Int(ch["index"])
+		for _, f := range []string{"content", "reasoning_content", "reasoning"} {
+			txt, _ := d[f].(string)
+			if txt == "" || idx < 0 || idx > 127 {
+				continue
+			}
+			key := f + string(rune('0'+idx))
+			l := loops[key]
+			if l == nil {
+				l = vsr.NewTextLoop()
+				loops[key] = l
+			}
+			if l.Push(txt) {
+				return l.Reason()
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	sn := s.snap.Load()
+	caps := map[string]bool{}
+	tiers := map[string]map[string]bool{}
+	for i := range sn.cfg.Backends {
+		b := &sn.cfg.Backends[i]
+		for _, c := range b.Capabilities {
+			caps[c] = true
+			if c == config.CapChat || c == config.CapVision {
+				if tiers[b.Tier] == nil {
+					tiers[b.Tier] = map[string]bool{}
+				}
+				tiers[b.Tier][c] = true
+			}
+		}
+	}
+	created := sn.loadedAt.Unix()
+	model := func(id string, cs []string) map[string]any {
+		return map[string]any{"id": id, "object": "model", "created": created, "owned_by": "topology-gateway", "capabilities": cs}
+	}
+	data := []any{}
+	if len(tiers) > 0 {
+		all := map[string]bool{}
+		for _, m := range tiers {
+			maps.Copy(all, m)
+		}
+		data = append(data, model("topology-auto", slices.Sorted(maps.Keys(all))))
+	}
+	for _, t := range config.Tiers {
+		if m := tiers[t]; m != nil {
+			data = append(data, model("topology-"+t, slices.Sorted(maps.Keys(m))))
+		}
+	}
+	for _, v := range []struct{ id, capability string }{{"topology-systemone", config.CapDecision}, {"topology-diffusion", config.CapDiffusion}} {
+		if caps[v.capability] {
+			data = append(data, model(v.id, []string{v.capability}))
+		}
+	}
+	w.Header().Set("X-Topology-Config-Hash", sn.loaded.Hash)
+	oai.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "capabilities": slices.Sorted(maps.Keys(caps))})
+}
+
+func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	if t, body, ok := s.chatTurn(w, r); ok {
+		s.preview(w, r, t, body)
+	}
+}
+
+// preview runs the guard and the router without calling any chat backend. The messages it returns are the redacted ones.
+func (s *Server) preview(w http.ResponseWriter, r *http.Request, t *turn, body map[string]any) {
+	t.ev.Endpoint = "routing-preview"
+	t.stream = false
+	if e := t.guardRequest(body, false); e != nil {
+		t.fail(w, e)
+		return
+	}
+	t.routeRequest(r.Context())
+	breakers := map[string]string{}
+	for _, b := range t.sn.client.Status() {
+		breakers[b.Name] = b.Breaker
+	}
+	var chosen *config.Backend
+	cands := []any{}
+	for _, b := range t.candidates() {
+		cands = append(cands, map[string]any{"backend": b.Name, "tier": b.Tier, "local": b.Local, "breaker": breakers[b.Name]})
+		if chosen == nil && breakers[b.Name] != "open" {
+			chosen = b
+		}
+	}
+	list := []any{}
+	for _, c := range t.sel.Cards {
+		list = append(list, map[string]any{"name": c.Name, "slot": c.Slot, "tokens": c.Tokens, "truncated": c.Truncated, "reason": c.Reason})
+	}
+	final := oai.Clone(t.insp.Redacted).(map[string]any)
+	cards.Compose(final, t.prompt, t.sel)
+	pii := map[string]int{}
+	maps.Copy(pii, t.insp.PII)
+	out := map[string]any{
+		"domain": t.route.Domain, "subdomain": t.route.Subdomain, "secondary": t.route.Secondary, "hybrid": t.route.Hybrid,
+		"tier": t.vsr.Tier, "tierReason": t.vsr.Reason, "difficultyScore": t.vsr.Score, "signals": nonNil(t.vsr.Signals), "vision": t.vsr.Vision, "agentic": t.vsr.Agentic,
+		"routingMode": t.route.Mode, "routingFallback": t.route.Fallback, "score": t.route.Score, "margin": t.route.Margin, "pinned": t.route.Pinned, "cache": t.route.Cache,
+		"candidates": cands, "lora": "", "cards": list, "cardsDropped": append([]string{}, t.sel.Dropped...), "cardTokens": t.sel.Tokens,
+		"guard": map[string]any{"action": t.action, "piiRedacted": t.ev.PIIRedacted, "pii": pii, "art9": t.insp.Art9,
+			"art9Categories": append([]string{}, t.insp.Art9Categories...), "localOnly": t.localOnly},
+		"backend": "", "model": "", "estimatedCostUSD": 0.0, "messages": final["messages"], "configHash": t.sn.loaded.Hash,
+	}
+	if chosen != nil {
+		t.ev.Backend = chosen.Name
+		out["backend"], out["model"], out["estimatedCostUSD"] = chosen.Name, chosen.Model(t.capability), t.worstCase(chosen)
+		if l := t.sn.cfg.LoRA(t.lora); l != nil && l.Backend == chosen.Name {
+			out["lora"] = l.Name
+			if l.InjectionMode == "model-name" {
+				out["model"] = l.AdapterName
+			}
+		}
+	}
+	t.headers(w.Header(), nil)
+	oai.WriteJSON(w, http.StatusOK, out)
+	t.finish(http.StatusOK)
+}
+
+func nonNil[V any](m map[string]V) map[string]V {
+	if m == nil {
+		return map[string]V{}
+	}
+	return m
+}
+
+func sortedKeys(m map[string]any) []string { return slices.Sorted(maps.Keys(m)) }
+
+func typeName(v any) string { return fmt.Sprintf("%T", v) }
+
+func isVision(body map[string]any) bool { return vsr.Vision(body) }

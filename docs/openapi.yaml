@@ -1,0 +1,1742 @@
+openapi: 3.1.0
+info:
+  title: Topology Gateway API
+  version: v1alpha1
+  summary: OpenAI-compatible data plane and headless admin API of the Topology Gateway.
+  description: |
+    The gateway listens on two ports.
+
+    **Data plane (8080).** OpenAI-compatible endpoints. Every request goes through the same pipeline before anything leaves the
+    process: special-category check (GDPR Art. 9), redaction of personal data, loop and cost guards, routing. Routing is
+    deterministic: keywords and, when a backend offers them, embeddings of the *redacted* text. No language model takes part in it.
+
+    **Admin API (9090).** Read-only state for dashboards, plus a reload. It never returns credentials, prompts or card contents.
+    Browsers may call it from the origins listed in `adminAPI.corsOrigins`.
+
+    Bodies must be uncompressed JSON of at most 32 MiB: what cannot be inspected is refused. Client headers are never forwarded to
+    a backend; the token of `X-Upstream-Authorization` only reaches backends with `passthrough` authentication.
+
+    Every error uses the envelope of the `Error` schema. An error found after a stream started travels as its last event, because
+    the status 200 is already on the wire.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://{host}:8080
+    description: Data plane
+    variables:
+      host:
+        default: localhost
+        description: Address of the gateway Service.
+security:
+  - gatewayKey: []
+  - {}
+tags:
+  - name: Data plane
+    description: OpenAI-compatible endpoints on port 8080.
+  - name: Admin
+    description: Headless admin API on port 9090.
+
+paths:
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      tags: [Data plane]
+      summary: Create a chat completion
+      description: |
+        Accepts the OpenAI chat format, including tools and images. `model` is optional: `topology-auto` or an unknown name lets the
+        gateway decide, `topology-s`, `topology-base`, `topology-xl` and `topology-xxl` ask for a tier, and the id of a configured
+        upstream model prefers the backends that serve it.
+
+        With `stream: true` the answer is a server-sent event stream closed by `data: [DONE]`. Redacted personal data is restored in
+        the answer when the policy says so, also when a marker is split across events. A stream that starts repeating itself is cut
+        with `finish_reason: "stop"` and a `topology_notice` object.
+
+        `X-Dry-Run: true` returns the routing decision instead of an answer and calls no chat backend.
+        `X-Execution-Mode: offpeak` queues the request, when off-peak tasks are enabled, and answers with the task.
+      parameters:
+        - $ref: '#/components/parameters/DryRun'
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/ExecutionMode'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatRequest'}
+            examples:
+              simple:
+                summary: Automatic routing
+                value:
+                  model: topology-auto
+                  messages: [{role: user, content: 'Why was my card charged twice?'}]
+              stream:
+                summary: Stream from a fixed tier
+                value:
+                  model: topology-xl
+                  stream: true
+                  stream_options: {include_usage: true}
+                  messages:
+                    - {role: system, content: Answer in one paragraph.}
+                    - {role: user, content: Compare optimistic and pessimistic locking.}
+      responses:
+        '200':
+          description: The completion, or the routing decision of a dry run.
+          headers:
+            X-Topology-Domain: {$ref: '#/components/headers/X-Topology-Domain'}
+            X-Topology-Subdomain: {$ref: '#/components/headers/X-Topology-Subdomain'}
+            X-Topology-Tier: {$ref: '#/components/headers/X-Topology-Tier'}
+            X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
+            X-Topology-LoRA: {$ref: '#/components/headers/X-Topology-LoRA'}
+            X-Topology-Cards: {$ref: '#/components/headers/X-Topology-Cards'}
+            X-Topology-Fallback: {$ref: '#/components/headers/X-Topology-Fallback'}
+            X-Topology-Routing-Mode: {$ref: '#/components/headers/X-Topology-Routing-Mode'}
+            X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+            X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ChatCompletion'
+                  - $ref: '#/components/schemas/RoutingPreview'
+            text/event-stream:
+              schema:
+                type: string
+                description: '`data:` events, each with a `ChatCompletionChunk`, and a final `data: [DONE]`.'
+              example: |
+                data: {"id":"c1","object":"chat.completion.chunk","created":1767225600,"model":"m","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+                data: {"id":"c1","object":"chat.completion.chunk","created":1767225600,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                data: [DONE]
+        '202': {$ref: '#/components/responses/TaskAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/chat/routing-preview:
+    post:
+      operationId: previewRouting
+      tags: [Data plane]
+      summary: Explain the routing of a chat request
+      description: |
+        Runs the guard and the router on a chat request and returns every decision, together with the exact messages a backend would
+        get: redacted and with the cards injected. No chat backend is called. Same as `X-Dry-Run: true`. It does not count for the
+        identical-request limit.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatRequest'}
+      responses:
+        '200':
+          description: The routing decision.
+          headers:
+            X-Topology-Domain: {$ref: '#/components/headers/X-Topology-Domain'}
+            X-Topology-Subdomain: {$ref: '#/components/headers/X-Topology-Subdomain'}
+            X-Topology-Tier: {$ref: '#/components/headers/X-Topology-Tier'}
+            X-Topology-Cards: {$ref: '#/components/headers/X-Topology-Cards'}
+            X-Topology-Routing-Mode: {$ref: '#/components/headers/X-Topology-Routing-Mode'}
+            X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+            X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RoutingPreview'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+
+  /v1/models:
+    get:
+      operationId: listModels
+      tags: [Data plane]
+      summary: List the virtual models
+      description: The tiers and capabilities this gateway can serve, as OpenAI model objects. Upstream model ids are not listed.
+      responses:
+        '200':
+          description: The models.
+          headers:
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ModelList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/systemone:
+    post:
+      operationId: createDecision
+      tags: [Data plane]
+      summary: Ask a System 1 model for typed decisions
+      description: |
+        Sends a state and up to 256 typed questions to a decision backend, which answers with calibrated values instead of text.
+        Matching cards are added to the state as facts.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody: {$ref: '#/components/requestBodies/Decision'}
+      responses:
+        '200': {$ref: '#/components/responses/Decision'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/decisions:
+    post:
+      operationId: createDecisionAlias
+      tags: [Data plane]
+      summary: Alias of /v1/systemone
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody: {$ref: '#/components/requestBodies/Decision'}
+      responses:
+        '200': {$ref: '#/components/responses/Decision'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/images/generations:
+    post:
+      operationId: createImage
+      tags: [Data plane]
+      summary: Generate images
+      description: |
+        Forwards the request to a diffusion backend. A missing `size` takes the default of the backend, and the number of steps is
+        limited to its maximum.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ImageRequest'}
+            example: {prompt: A lighthouse in the fog, size: 1024x1024}
+      responses:
+        '200':
+          description: The images.
+          headers:
+            X-Topology-Domain: {$ref: '#/components/headers/X-Topology-Domain'}
+            X-Topology-Subdomain: {$ref: '#/components/headers/X-Topology-Subdomain'}
+            X-Topology-Tier: {$ref: '#/components/headers/X-Topology-Tier'}
+            X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
+            X-Topology-LoRA: {$ref: '#/components/headers/X-Topology-LoRA'}
+            X-Topology-Fallback: {$ref: '#/components/headers/X-Topology-Fallback'}
+            X-Topology-Routing-Mode: {$ref: '#/components/headers/X-Topology-Routing-Mode'}
+            X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+            X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ImageResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/batches:
+    post:
+      operationId: createBatch
+      tags: [Data plane]
+      summary: Create a batch at the provider
+      description: |
+        Passes the batch to the Batch API of a backend with provider batches enabled. Inline requests are inspected and redacted like
+        live ones; the contents of a file that was uploaded to the provider beforehand are out of reach of the gateway.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchRequest'}
+      responses:
+        '200': {$ref: '#/components/responses/Batch'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+    get:
+      operationId: listBatches
+      tags: [Data plane]
+      summary: List the batches of the providers
+      description: Merges the lists of every backend with provider batches. A backend that fails is named in `unavailable_backends`.
+      parameters:
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/After'
+      responses:
+        '200':
+          description: The batches.
+          headers:
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchPage'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+
+  /v1/batches/{id}:
+    parameters:
+      - $ref: '#/components/parameters/BatchId'
+    get:
+      operationId: getBatch
+      tags: [Data plane]
+      summary: Get a batch of the provider
+      parameters:
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      responses:
+        '200': {$ref: '#/components/responses/Batch'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/BatchNotFound'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/batches/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/BatchId'
+    post:
+      operationId: cancelBatch
+      tags: [Data plane]
+      summary: Cancel a batch of the provider
+      parameters:
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      responses:
+        '200': {$ref: '#/components/responses/Batch'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/BatchNotFound'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/batch/tasks:
+    post:
+      operationId: createBatchTask
+      tags: [Data plane]
+      summary: Queue an off-peak task
+      description: |
+        Stores the *redacted* request and runs it while the price window of a backend is open. Because the store never sees the
+        original text, the result keeps the redaction markers. A finished task is kept for the retention time of the backend.
+
+        Fields other than the documented ones are refused.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TaskRequest'}
+            example:
+              endpoint: chat
+              priority: -10
+              body:
+                messages: [{role: user, content: Summarise the open incidents of this week.}]
+      responses:
+        '202': {$ref: '#/components/responses/TaskAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+    get:
+      operationId: listBatchTasks
+      tags: [Data plane]
+      summary: List the off-peak tasks of the tenant
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/After'
+      responses:
+        '200':
+          description: The tasks, newest first.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
+
+  /v1/batch/tasks/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      operationId: getBatchTask
+      tags: [Data plane]
+      summary: Get an off-peak task with its result
+      responses:
+        '200':
+          description: The task.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Task'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/TaskNotFound'}
+        '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
+    delete:
+      operationId: deleteBatchTask
+      tags: [Data plane]
+      summary: Delete an off-peak task and its result
+      responses:
+        '200':
+          description: The task is gone.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskDeleted'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/TaskNotFound'}
+        '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
+
+  /healthz:
+    servers: &admin
+      - url: http://{host}:9090
+        description: Admin API
+        variables:
+          host:
+            default: localhost
+            description: Address of the gateway Service.
+    get:
+      operationId: getHealth
+      tags: [Admin]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/Probe'}
+
+  /readyz:
+    servers: *admin
+    get:
+      operationId: getReadiness
+      tags: [Admin]
+      summary: Readiness probe
+      description: Fails while the process drains before a shutdown. Missing centroids do not make a gateway unready, it routes by keywords meanwhile.
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/Probe'}
+        '503':
+          description: The gateway does not take traffic.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Probe'}
+
+  /metrics:
+    servers: *admin
+    get:
+      operationId: getMetrics
+      tags: [Admin]
+      summary: Prometheus metrics
+      description: Series start with `topology_gateway_`. Labels are names of the configuration and enums, never data of a request.
+      security: []
+      responses:
+        '200':
+          description: The metrics in the Prometheus text or OpenMetrics format, by content negotiation.
+          content:
+            text/plain:
+              schema: {type: string}
+            application/openmetrics-text:
+              schema: {type: string}
+
+  /api/v1/openapi.json:
+    servers: *admin
+    get:
+      operationId: getOpenAPI
+      tags: [Admin]
+      summary: This document
+      security: &adminSecurity
+        - adminKey: []
+        - {}
+      responses:
+        '200':
+          description: The OpenAPI document.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/status:
+    servers: *admin
+    get:
+      operationId: getStatus
+      tags: [Admin]
+      summary: Overview of the gateway
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The status of this replica. Counters start at zero with the process.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Status'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/backends:
+    servers: *admin
+    get:
+      operationId: listBackends
+      tags: [Admin]
+      summary: Backends with their circuit breakers
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The backends in the order of their priority.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BackendList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/domains:
+    servers: *admin
+    get:
+      operationId: listDomains
+      tags: [Admin]
+      summary: Domains and subdomains
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The domains.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DomainList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/cards:
+    servers: *admin
+    get:
+      operationId: listCards
+      tags: [Admin]
+      summary: Factual cards
+      description: The content of a card is not returned, only its hash and size.
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The cards in the order they are injected.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/loras:
+    servers: *admin
+    get:
+      operationId: listLoRAs
+      tags: [Admin]
+      summary: LoRA adapters
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The adapters.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoRAList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/guard:
+    servers: *admin
+    get:
+      operationId: getGuard
+      tags: [Admin]
+      summary: Effective guard policy and its counters
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The policy. The terms of user-defined rules are not returned, only their number.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Guard'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/batch/stats:
+    servers: *admin
+    get:
+      operationId: getBatchStats
+      tags: [Admin]
+      summary: State of the off-peak task store
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The statistics over all tenants. `available` is false when the store does not answer.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/events/stream:
+    servers: *admin
+    get:
+      operationId: streamEvents
+      tags: [Admin]
+      summary: Live stream of routing events
+      description: |
+        Server-sent events. The stream first replays the remembered events after `Last-Event-ID`, or all of them without it, and then
+        follows live, with a comment line as heartbeat. IDs are consecutive within one process: a gap means that this client was too
+        slow and lost events, a lower ID that it reached another replica or a restarted one.
+
+        Events carry metadata only, never text of a request. The `EventSource` of a browser cannot send the bearer key; use `fetch`
+        and read the body as a stream when the admin API requires one.
+      security: *adminSecurity
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          description: ID of the last event the client got. Wins over `lastEventId`.
+          schema: {type: string, pattern: '^[0-9]+$'}
+        - name: lastEventId
+          in: query
+          description: Same as the header, for clients that cannot set it.
+          schema: {type: string, pattern: '^[0-9]+$'}
+      responses:
+        '200':
+          description: The stream. The `event:` field repeats the type and `data:` holds one `Event`.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events whose data is an `Event`.
+              example: |
+                id: 42
+                event: request
+                data: {"id":42,"time":"2026-01-02T03:04:05Z","type":"request","endpoint":"chat","domain":"billing","tier":"base","backend":"local","routingMode":"semantic","status":200,"latencyMs":812.4,"guardAction":"ALLOW"}
+
+                : heartbeat
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503':
+          description: Too many subscribers, or the gateway is shutting down. Code `event_stream_unavailable`.
+          headers:
+            Retry-After: {$ref: '#/components/headers/Retry-After'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+
+  /api/v1/reload:
+    servers: *admin
+    post:
+      operationId: reloadConfig
+      tags: [Admin]
+      summary: Read the configuration again
+      description: |
+        Reloads the mounted configuration and credentials without waiting for the file watcher. Requests in flight finish on the
+        configuration they started with. A configuration that does not validate is rejected and the running one stays active.
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The configuration was read. `changed` is false when it equals the running one.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReloadResult'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422':
+          description: The configuration was rejected; `ok` is false and `error` says why.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReloadResult'}
+
+components:
+  securitySchemes:
+    gatewayKey:
+      type: http
+      scheme: bearer
+      description: A key of the Secret named by `gatewayAuth.apiKeySecretRef`. Not needed when gateway authentication is disabled.
+    adminKey:
+      type: http
+      scheme: bearer
+      description: The key of the Secret named by `adminAPI.authSecretRef`. Not needed when none is configured.
+
+  parameters:
+    DryRun:
+      name: X-Dry-Run
+      in: header
+      description: '`true` returns the routing decision (`RoutingPreview`) without calling a chat backend.'
+      schema: {type: string, enum: ['true', 'false'], default: 'false'}
+    TenantId:
+      name: X-Tenant-Id
+      in: header
+      description: |
+        Isolates caches, conversation pins, loop counters and off-peak tasks. Only a digest of it is kept. Without it the bearer key
+        identifies the tenant.
+      schema: {type: string}
+      example: acme
+    SessionId:
+      name: X-Session-Id
+      in: header
+      description: Groups the turns of one conversation for pinning and loop detection. Defaults to a digest of the first user message.
+      schema: {type: string}
+    ExecutionMode:
+      name: X-Execution-Mode
+      in: header
+      description: |
+        `offpeak` (or its synonym `batch`) queues the request for the next price window when off-peak tasks are enabled. Otherwise the
+        request is answered live.
+      schema: {type: string, enum: [live, offpeak, batch], default: live}
+    UpstreamAuthorization:
+      name: X-Upstream-Authorization
+      in: header
+      description: |
+        Value of the `Authorization` header for backends with `passthrough` authentication, for example `Bearer <token>`. When gateway
+        authentication is disabled, `Authorization` itself is used as a fallback.
+      schema: {type: string, format: password}
+    Limit:
+      name: limit
+      in: query
+      description: Size of the page.
+      schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+    After:
+      name: after
+      in: query
+      description: ID of the last object of the previous page.
+      schema: {type: string}
+    BatchId:
+      name: id
+      in: path
+      required: true
+      description: ID as returned by this gateway, which is `backend~id` with the name of the backend and the ID of the provider.
+      schema: {type: string}
+    TaskId:
+      name: id
+      in: path
+      required: true
+      description: ID of the task.
+      schema: {type: string}
+
+  headers:
+    X-Topology-Domain:
+      description: Domain chosen by the router; the default domain when none matched.
+      schema: {type: string}
+      example: billing
+    X-Topology-Subdomain:
+      description: Subdomain, when one matched.
+      schema: {type: string}
+    X-Topology-Tier:
+      description: Tier chosen for the request.
+      schema: {$ref: '#/components/schemas/Tier'}
+    X-Topology-Backend:
+      description: Backend that answered.
+      schema: {type: string}
+    X-Topology-LoRA:
+      description: LoRA adapter that was applied.
+      schema: {type: string}
+    X-Topology-Cards:
+      description: Names of the injected cards, separated by commas.
+      schema: {type: string}
+      example: refund-policy,opening-hours
+    X-Topology-Fallback:
+      description: |
+        Backends that failed before the one that answered, as `name=outcome` separated by commas. `lora=name` means that the base model
+        answered instead of the adapter. Absent when the first attempt succeeded.
+      schema: {type: string}
+      example: cloud-a=timeout,cloud-b=rate_limited
+    X-Topology-Routing-Mode:
+      description: How the domain was chosen.
+      schema: {type: string, enum: [semantic, lexical]}
+    X-Topology-PII-Redacted:
+      description: Whether personal data was replaced before the request left the gateway.
+      schema: {type: string, enum: ['true', 'false']}
+    X-Topology-Guard-Action:
+      description: Verdict of the guard.
+      schema: {$ref: '#/components/schemas/GuardAction'}
+    X-Topology-Config-Hash:
+      description: Hash of the active configuration. It matches `status.configHash` of the TopologyGateway once the replica reloaded.
+      schema: {type: string}
+      example: 9f86d081884c7d65
+    Retry-After:
+      description: Seconds to wait before trying again.
+      schema: {type: integer, minimum: 1}
+
+  requestBodies:
+    Decision:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DecisionRequest'}
+          example:
+            state: {subject: Charged twice, body: I see two payments for the same order.}
+            questions:
+              team:
+                type: choice
+                instructions: Which team owns this ticket?
+                criteria: {billing: Payments and invoices, support: Anything else}
+              urgent:
+                type: noul
+                instructions: Does the customer need an answer today?
+              severity:
+                type: score
+                instructions: How severe is the problem?
+                criteria: [cosmetic, annoying, blocking]
+
+  responses:
+    Decision:
+      description: One answer per question.
+      headers:
+        X-Topology-Domain: {$ref: '#/components/headers/X-Topology-Domain'}
+        X-Topology-Subdomain: {$ref: '#/components/headers/X-Topology-Subdomain'}
+        X-Topology-Tier: {$ref: '#/components/headers/X-Topology-Tier'}
+        X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
+        X-Topology-LoRA: {$ref: '#/components/headers/X-Topology-LoRA'}
+        X-Topology-Cards: {$ref: '#/components/headers/X-Topology-Cards'}
+        X-Topology-Fallback: {$ref: '#/components/headers/X-Topology-Fallback'}
+        X-Topology-Routing-Mode: {$ref: '#/components/headers/X-Topology-Routing-Mode'}
+        X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+        X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DecisionResponse'}
+          example:
+            answers:
+              team: {type: choice, choice: billing, confidence: 0.93, probabilities: {billing: 0.93, support: 0.07}}
+              urgent: {type: noul, noul: 0.81}
+              severity: {type: score, score: 1.6}
+            usage: {input_tokens: 128, output_tokens: 0}
+    Batch:
+      description: The batch, as the provider returned it.
+      headers:
+        X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Batch'}
+    TaskAccepted:
+      description: The request was queued for the next price window.
+      headers:
+        Location:
+          description: Path of the task.
+          schema: {type: string}
+        X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+        X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Task'}
+    Probe:
+      description: The check passed.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Probe'}
+    BadRequest:
+      description: The body is not valid JSON (`invalid_json`) or a field is wrong.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: The request body is not a valid JSON object., type: invalid_request_error, param: null, code: invalid_json}}
+    Unauthorized:
+      description: The bearer key is missing or wrong (`unauthorized`).
+      headers:
+        WWW-Authenticate:
+          description: Always the Bearer scheme.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: Missing or invalid API key., type: authentication_error, param: null, code: unauthorized}}
+    EndpointDisabled:
+      description: The endpoint is disabled on this gateway (`endpoint_disabled`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: This endpoint is disabled on this gateway., type: invalid_request_error, param: null, code: endpoint_disabled}}
+    BatchNotFound:
+      description: No backend owns this batch (`batch_not_found`), or the endpoint is disabled (`endpoint_disabled`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: Unknown batch., type: invalid_request_error, param: null, code: batch_not_found}}
+    TaskNotFound:
+      description: The tenant has no such task (`task_not_found`), or off-peak tasks are disabled (`endpoint_disabled`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: no such task, type: invalid_request_error, param: null, code: task_not_found}}
+    RequestTooLarge:
+      description: The body is over 32 MiB (`request_too_large`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: The request body is over 32 MiB., type: invalid_request_error, param: null, code: request_too_large}}
+    UnsupportedMediaType:
+      description: The body is compressed (`unsupported_encoding`) or not JSON (`unsupported_media_type`), so it cannot be inspected.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: Compressed bodies cannot be inspected; send the request uncompressed., type: invalid_request_error, param: null, code: unsupported_encoding}}
+    GuardLimit:
+      description: |
+        A limit of the guard policy: the conversation repeats a tool call (`tool_loop_detected`), the same request came too often
+        (`identical_request_loop`), or the worst-case cost is over the cap (`request_cost_exceeded`). A 429 of the backend is only
+        relayed when no other backend could answer.
+      headers:
+        Retry-After: {$ref: '#/components/headers/Retry-After'}
+        X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples:
+            toolLoop:
+              value: {error: {message: The conversation repeats the same tool call 5 times; the limit is 5., type: topology_policy_violation, param: null, code: tool_loop_detected, rule: max_tool_repeats, limit: 5, observed: 5, retry_after: 60}}
+            identicalRequests:
+              value: {error: {message: The same request was sent 6 times within the window; the limit is 5., type: topology_policy_violation, param: null, code: identical_request_loop, rule: max_identical_requests, limit: 5, observed: 6, retry_after: 42}}
+            cost:
+              value: {error: {message: The worst-case cost of $1.2000 is over the limit of $1.0000 per request., type: topology_policy_violation, param: null, code: request_cost_exceeded, rule: max_req_cost_usd, limit_usd: 1, estimated_usd: 1.2}}
+    Art9Blocked:
+      description: |
+        The request holds special-category personal data (GDPR Art. 9) and nothing was sent to a backend (`gdpr_art9_blocked`). When the
+        policy allows local backends, it means that none of them could take it.
+      headers:
+        X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: The request contains special-category personal data (GDPR Art. 9) and was not sent to any provider., type: topology_policy_violation, param: null, code: gdpr_art9_blocked, categories: [HEALTH], score: 0.92, reason: block}}
+    UpstreamFailed:
+      description: Every candidate failed (`upstream_failed`), or an adapter without fallback could not be used (`lora_adapter_unavailable`).
+      headers:
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples:
+            failed:
+              value: {error: {message: The upstream call failed., type: upstream_error, param: null, code: upstream_failed}}
+            lora:
+              value: {error: {message: The LoRA adapter is not available., type: upstream_error, param: null, code: lora_adapter_unavailable}}
+    NoBackend:
+      description: |
+        No configured backend can serve the request (`no_backend_available`), or the circuit breakers of all of them are open
+        (`backends_unavailable`, with `retry_after`).
+      headers:
+        Retry-After: {$ref: '#/components/headers/Retry-After'}
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples:
+            none:
+              value: {error: {message: No backend can serve this request., type: upstream_error, param: null, code: no_backend_available}}
+            open:
+              value: {error: {message: All backends are temporarily unavailable., type: upstream_error, param: null, code: backends_unavailable, retry_after: 30}}
+    UpstreamTimeout:
+      description: The last candidate did not answer in time (`upstream_timeout`).
+      headers:
+        X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: The upstream did not answer in time., type: upstream_error, param: null, code: upstream_timeout}}
+    BatchStoreUnavailable:
+      description: The task store does not answer (`batch_store_unavailable`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: The batch store is not available., type: server_error, param: null, code: batch_store_unavailable}}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          description: Some codes add fields of their own, such as `retry_after`, `rule`, `limit`, `observed` or `categories`.
+          required: [message, type, param, code]
+          additionalProperties: true
+          properties:
+            message:
+              type: string
+              description: For people. It never quotes the request.
+            type:
+              type: string
+              examples: [invalid_request_error, authentication_error, topology_policy_violation, upstream_error, server_error]
+            param: {type: [string, 'null']}
+            code:
+              type: string
+              description: |
+                For programs. New codes may appear and a backend may add its own, so treat an unknown one by its HTTP status.
+
+                | Status | Codes |
+                |---|---|
+                | 400 | `invalid_json` and one code per invalid field |
+                | 401 | `unauthorized` |
+                | 404 | `endpoint_disabled`, `task_not_found`, `batch_not_found`, `not_found` |
+                | 413 | `request_too_large` |
+                | 415 | `unsupported_encoding`, `unsupported_media_type` |
+                | 429 | `tool_loop_detected`, `identical_request_loop`, `request_cost_exceeded` |
+                | 451 | `gdpr_art9_blocked` |
+                | 500 | `internal_error` |
+                | 502 | `upstream_failed`, `lora_adapter_unavailable`, `batch_store_unavailable` |
+                | 503 | `no_backend_available`, `backends_unavailable`, `event_stream_unavailable` |
+                | 504 | `upstream_timeout` |
+              examples:
+                - invalid_json
+                - unauthorized
+                - request_too_large
+                - unsupported_encoding
+                - gdpr_art9_blocked
+                - tool_loop_detected
+                - identical_request_loop
+                - request_cost_exceeded
+                - no_backend_available
+                - backends_unavailable
+                - upstream_failed
+                - upstream_timeout
+                - lora_adapter_unavailable
+                - endpoint_disabled
+                - task_not_found
+                - batch_store_unavailable
+            retry_after:
+              type: integer
+              description: Seconds to wait, also in the `Retry-After` header.
+
+    Tier:
+      type: string
+      description: Step of the model ladder, from cheapest to most capable.
+      enum: [s, base, xl, xxl]
+    BreakerState:
+      type: string
+      enum: [closed, half-open, open]
+    RoutingMode:
+      type: string
+      enum: [auto, semantic, lexical]
+    GuardAction:
+      type: string
+      description: |
+        `ALLOW`, `REDACT` (personal data replaced), `BLOCK_ART9`, `BLOCK_LOOP`, `BLOCK_COST`, `ART9_LOCAL_ONLY` (kept on local
+        backends), `ALLOW_UNINSPECTED` (input nobody can read, such as token ids), or `AUDIT_*` for a violation that a policy in audit
+        mode let through.
+      examples: [ALLOW, REDACT, BLOCK_ART9, BLOCK_LOOP, BLOCK_COST]
+    CentroidState:
+      type: object
+      description: Embedding of the examples. Without it the item only matches by keywords.
+      required: [ready, dimensions]
+      properties:
+        ready: {type: boolean}
+        dimensions: {type: integer, minimum: 0, description: 0 while it is not ready.}
+
+    ChatRequest:
+      type: object
+      description: The OpenAI chat request. Fields that are not listed are passed through.
+      required: [messages]
+      additionalProperties: true
+      properties:
+        model: {type: string, default: topology-auto, examples: [topology-auto, topology-base, topology-xl]}
+        messages:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/ChatMessage'}
+        stream: {type: boolean, default: false}
+        stream_options: {type: object, additionalProperties: true}
+        max_tokens: {type: integer, minimum: 1, description: Used for the worst-case cost. 4096 is assumed when no limit is given.}
+        max_completion_tokens: {type: integer, minimum: 1}
+        n: {type: integer, minimum: 1}
+        temperature: {type: number}
+        top_p: {type: number}
+        stop:
+          anyOf:
+            - {type: string}
+            - {type: array, items: {type: string}}
+        tools: {type: array, items: {type: object, additionalProperties: true}}
+        tool_choice:
+          anyOf:
+            - {type: string}
+            - {type: object, additionalProperties: true}
+        response_format: {type: object, additionalProperties: true}
+        session_id: {type: string, description: Same as `X-Session-Id`.}
+    ChatMessage:
+      type: object
+      required: [role]
+      additionalProperties: true
+      properties:
+        role: {type: string, enum: [system, developer, user, assistant, tool]}
+        content:
+          description: Text, or a list of text and image parts.
+          anyOf:
+            - {type: string}
+            - {type: array, items: {type: object, additionalProperties: true, required: [type], properties: {type: {type: string}}}}
+            - {type: 'null'}
+        tool_calls: {type: array, items: {type: object, additionalProperties: true}}
+        tool_call_id: {type: string}
+    ChatCompletion:
+      type: object
+      required: [choices]
+      additionalProperties: true
+      properties:
+        id: {type: string}
+        object: {type: string, const: chat.completion}
+        created: {type: integer}
+        model: {type: string, description: Upstream model that answered.}
+        choices:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              index: {type: integer}
+              message: {$ref: '#/components/schemas/ChatMessage'}
+              finish_reason: {type: [string, 'null']}
+        usage: {$ref: '#/components/schemas/Usage'}
+    ChatCompletionChunk:
+      type: object
+      description: One `data:` event of a stream.
+      required: [choices]
+      additionalProperties: true
+      properties:
+        id: {type: string}
+        object: {type: string, const: chat.completion.chunk}
+        created: {type: integer}
+        model: {type: string}
+        choices:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              index: {type: integer}
+              delta: {type: object, additionalProperties: true}
+              finish_reason:
+                type: [string, 'null']
+                description: '`error` when the upstream broke off; the event then has an `error` object.'
+        usage:
+          anyOf:
+            - $ref: '#/components/schemas/Usage'
+            - {type: 'null'}
+        error: {type: object, additionalProperties: true, description: Envelope of an error found after the stream started.}
+        topology_notice:
+          type: object
+          description: Present in the last event of a stream the gateway cut because the text was looping.
+          properties:
+            code: {type: string, const: text_stream_loop}
+            reason: {type: string, enum: [sentence_cycle, periodic_block]}
+            message: {type: string}
+    Usage:
+      type: object
+      additionalProperties: true
+      properties:
+        prompt_tokens: {type: integer}
+        completion_tokens: {type: integer}
+        total_tokens: {type: integer}
+
+    ModelList:
+      type: object
+      required: [object, data]
+      properties:
+        object: {type: string, const: list}
+        data:
+          type: array
+          items:
+            type: object
+            required: [id, object, created, owned_by]
+            properties:
+              id: {type: string, examples: [topology-auto, topology-xl, topology-systemone, topology-diffusion]}
+              object: {type: string, const: model}
+              created: {type: integer}
+              owned_by: {type: string}
+              capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
+        capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
+    Capability:
+      type: string
+      enum: [chat, vision, diffusion, embeddings, decision, batch]
+
+    DecisionRequest:
+      type: object
+      required: [state, questions]
+      additionalProperties: true
+      properties:
+        model: {type: string}
+        state:
+          description: What the model has to judge.
+          type: [string, object, array]
+        questions:
+          type: object
+          description: Questions by id.
+          minProperties: 1
+          maxProperties: 256
+          propertyNames: {pattern: '^[A-Za-z0-9_.-]{1,64}$'}
+          additionalProperties: {$ref: '#/components/schemas/Question'}
+    Question:
+      type: object
+      required: [type, instructions]
+      additionalProperties: true
+      properties:
+        type:
+          type: string
+          enum: [choice, score, noul, box]
+          description: |
+            `choice` picks one option, `score` places the state on a scale, `noul` is a yes/no question answered with a calibrated
+            probability, and `box` locates something; its fields are left to the backend.
+        instructions: {type: string, minLength: 1}
+        criteria:
+          description: |
+            `choice`: required, an object of 2 to 255 option ids with a description or null. `score`: a list of 2 to 10 strings or an
+            object. `noul`: optional.
+      allOf:
+        - if:
+            required: [type]
+            properties: {type: {const: choice}}
+          then:
+            required: [criteria]
+            properties:
+              criteria: {type: object, minProperties: 2, maxProperties: 255, additionalProperties: {type: [string, 'null']}}
+        - if:
+            required: [type]
+            properties: {type: {const: score}}
+          then:
+            properties:
+              criteria:
+                anyOf:
+                  - {type: array, minItems: 2, maxItems: 10, items: {type: string}}
+                  - {type: object}
+    DecisionResponse:
+      type: object
+      required: [answers]
+      additionalProperties: true
+      properties:
+        answers:
+          type: object
+          description: Answers by the id of the question.
+          additionalProperties: {$ref: '#/components/schemas/Answer'}
+        usage: {type: object, additionalProperties: true}
+    Answer:
+      type: object
+      required: [type]
+      additionalProperties: true
+      properties:
+        type: {type: string, enum: [choice, score, noul, box]}
+        choice: {type: string}
+        confidence: {type: number, minimum: 0, maximum: 1}
+        probabilities: {type: object, additionalProperties: {type: number}}
+        noul: {type: number, minimum: 0, maximum: 1}
+        score: {type: number}
+
+    ImageRequest:
+      type: object
+      required: [prompt]
+      additionalProperties: true
+      properties:
+        model: {type: string}
+        prompt: {type: string, minLength: 1}
+        n: {type: integer, minimum: 1}
+        size: {type: string, pattern: '^[0-9]+x[0-9]+$', examples: [1024x1024]}
+        num_inference_steps: {type: integer, minimum: 1, description: Limited to the maximum of the backend.}
+        response_format: {type: string, enum: [url, b64_json]}
+    ImageResponse:
+      type: object
+      required: [data]
+      additionalProperties: true
+      properties:
+        created: {type: integer}
+        data:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              url: {type: string}
+              b64_json: {type: string}
+
+    BatchRequest:
+      type: object
+      description: The batch request of the provider. Fields that are not listed are passed through.
+      additionalProperties: true
+      properties:
+        input_file_id: {type: string, description: File uploaded to the provider beforehand. The gateway cannot inspect it.}
+        requests: {type: array, description: 'Inline requests, for providers that take them.', items: {type: object, additionalProperties: true}}
+        endpoint: {type: string, examples: [/v1/chat/completions]}
+        completion_window: {type: string, examples: [24h]}
+        metadata: {type: object, additionalProperties: true}
+    Batch:
+      type: object
+      additionalProperties: true
+      properties:
+        id: {type: string, examples: [cloud~batch_abc123]}
+        object: {type: string}
+        status: {type: string}
+        created_at: {type: integer}
+    BatchPage:
+      type: object
+      additionalProperties: true
+      properties:
+        object: {type: string}
+        data: {type: array, items: {$ref: '#/components/schemas/Batch'}}
+        has_more: {type: boolean}
+        unavailable_backends: {type: array, items: {type: string}}
+
+    TaskRequest:
+      type: object
+      required: [body]
+      additionalProperties: false
+      properties:
+        endpoint:
+          type: string
+          description: Target of the request, by short name or by path.
+          enum: [chat, systemone, images, /v1/chat/completions, /v1/systemone, /v1/decisions, /v1/images/generations]
+          default: chat
+        url: {type: string, description: Same as `endpoint` for clients that write batch lines.}
+        body:
+          type: object
+          description: Request body of that endpoint. `stream` is ignored.
+          additionalProperties: true
+        priority: {type: integer, default: 0, minimum: -1000, maximum: 1000, description: Tasks with a lower number run first.}
+    Task:
+      type: object
+      description: The stored request is never returned.
+      required: [id, object, endpoint, status, attempts, priority, createdAt]
+      properties:
+        id: {type: string}
+        object: {type: string, const: batch.task}
+        endpoint: {type: string, enum: [chat, systemone, images]}
+        status: {type: string, enum: [pending, running, completed, failed]}
+        result: {description: 'Response body of the backend, with the redaction markers in place. Left out of lists.'}
+        httpStatus: {type: integer, description: Status the backend answered with.}
+        backend: {type: string}
+        error: {type: string}
+        attempts: {type: integer}
+        priority: {type: integer}
+        createdAt: {type: string, format: date-time}
+        startedAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time}
+    TaskDeleted:
+      type: object
+      required: [id, object, deleted]
+      properties:
+        id: {type: string}
+        object: {type: string, const: batch.task}
+        deleted: {type: boolean, const: true}
+    TaskPage:
+      type: object
+      required: [object, data, has_more]
+      properties:
+        object: {type: string, const: list}
+        data: {type: array, items: {$ref: '#/components/schemas/Task'}}
+        has_more: {type: boolean}
+
+    RoutingPreview:
+      type: object
+      description: Every decision the gateway takes for a chat request. The domain, card and guard fields only hold names from the configuration.
+      required: [domain, subdomain, secondary, hybrid, tier, tierReason, difficultyScore, signals, routingMode, routingFallback, score, margin,
+        pinned, cache, vision, agentic, backend, model, candidates, lora, cards, cardsDropped, cardTokens, guard, estimatedCostUSD, messages, configHash]
+      properties:
+        domain: {type: string}
+        subdomain: {type: string, description: Empty when none matched.}
+        secondary: {type: string, description: Second domain of a hybrid match.}
+        hybrid: {type: boolean, description: The two best domains were too close and are combined.}
+        tier: {$ref: '#/components/schemas/Tier'}
+        tierReason: {type: string}
+        difficultyScore: {type: number, minimum: 0, maximum: 1}
+        signals:
+          type: object
+          description: Contribution of each signal to the difficulty.
+          additionalProperties: {type: number}
+        routingMode: {type: string, enum: [semantic, lexical]}
+        routingFallback:
+          type: string
+          description: Why embeddings were not used. Empty when they were, or when nothing asked for them.
+          enum: ['', no_embedding_backend, embedding_error, centroids_not_ready, local_only]
+        score: {type: number, description: Score of the chosen domain.}
+        margin: {type: number, description: Distance to the next domain.}
+        pinned: {type: boolean, description: The conversation stayed on its previous domain.}
+        cache: {type: string, enum: [hit, miss, bypass]}
+        vision: {type: boolean}
+        agentic: {type: boolean}
+        backend: {type: string, description: First candidate whose breaker is not open. Empty when there is none.}
+        model: {type: string}
+        candidates:
+          type: array
+          description: Backends in the order they would be tried.
+          items:
+            type: object
+            required: [backend, tier, local, breaker]
+            properties:
+              backend: {type: string}
+              tier: {$ref: '#/components/schemas/Tier'}
+              local: {type: boolean}
+              breaker: {$ref: '#/components/schemas/BreakerState'}
+        lora: {type: string, description: Adapter that would be applied. Empty when there is none.}
+        cards:
+          type: array
+          items:
+            type: object
+            required: [name, slot, tokens, truncated, reason]
+            properties:
+              name: {type: string}
+              slot: {$ref: '#/components/schemas/CardSlot'}
+              tokens: {type: integer}
+              truncated: {type: boolean}
+              reason: {type: string, enum: [always, keyword, semantic]}
+        cardsDropped: {type: array, description: Cards that matched but did not fit the shared budget., items: {type: string}}
+        cardTokens: {type: integer}
+        guard:
+          type: object
+          required: [action, piiRedacted, pii, art9, art9Categories, localOnly]
+          properties:
+            action: {$ref: '#/components/schemas/GuardAction'}
+            piiRedacted: {type: boolean}
+            pii: {type: object, description: Findings by type., additionalProperties: {type: integer}}
+            art9: {type: boolean}
+            art9Categories: {type: array, items: {$ref: '#/components/schemas/Art9Category'}}
+            localOnly: {type: boolean}
+        estimatedCostUSD: {type: number, description: Worst case on the chosen backend.}
+        messages:
+          type: array
+          description: The redacted messages as the backend would get them.
+          items: {$ref: '#/components/schemas/ChatMessage'}
+        configHash: {type: string}
+
+    Probe:
+      type: object
+      required: [status]
+      additionalProperties: true
+      properties:
+        status: {type: string, examples: [ok]}
+
+    Status:
+      type: object
+      required: [name, namespace, version, configHash, loadedAt, uptimeSeconds, routing, endpoints, counts, cache, requests, lastReload, degraded]
+      properties:
+        name: {type: string}
+        namespace: {type: string}
+        version: {type: string, description: Version of the gateway binary.}
+        configHash: {type: string}
+        loadedAt: {type: string, format: date-time}
+        uptimeSeconds: {type: integer}
+        routing:
+          type: object
+          required: [mode, effectiveMode, embeddingBackend, embeddingModel, vsrEnabled, centroidsReady, centroidsTotal]
+          properties:
+            mode: {$ref: '#/components/schemas/RoutingMode'}
+            effectiveMode: {type: string, enum: [semantic, lexical], description: What requests get right now.}
+            embeddingBackend: {type: string}
+            embeddingModel: {type: string}
+            vsrEnabled: {type: boolean}
+            centroidsReady: {type: integer}
+            centroidsTotal: {type: integer}
+        endpoints:
+          type: object
+          required: [chat, systemOne, images, batch, offpeak]
+          properties:
+            chat: {type: boolean}
+            systemOne: {type: boolean}
+            images: {type: boolean}
+            batch: {type: boolean}
+            offpeak: {type: boolean}
+        counts:
+          type: object
+          required: [backends, domains, cards, loras]
+          properties:
+            backends: {type: integer}
+            domains: {type: integer}
+            cards: {type: integer}
+            loras: {type: integer}
+        cache:
+          type: object
+          description: Routing cache.
+          required: [hits, misses, entries, pins]
+          properties:
+            hits: {type: integer}
+            misses: {type: integer}
+            entries: {type: integer}
+            pins: {type: integer}
+        requests:
+          type: object
+          required: [total, byStatus]
+          properties:
+            total: {type: integer}
+            byStatus:
+              type: object
+              description: Requests by status class.
+              additionalProperties: {type: integer}
+              examples: [{2xx: 1200, 4xx: 31, 5xx: 2}]
+        lastReload:
+          type: object
+          required: [ok, time]
+          properties:
+            ok: {type: boolean}
+            time: {type: string, format: date-time}
+            error: {type: string}
+        degraded:
+          type: array
+          description: |
+            Codes of what does not work as configured; empty when all is well. `missing_secret:<file>`, `no_backends`,
+            `centroids_not_ready` (requests are routed by keywords meanwhile) or `last_reload_failed`.
+          items: {type: string}
+
+    BackendList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Backend'}
+    Backend:
+      type: object
+      required: [name, host, local, tier, priority, auth, capabilities, models, credentialReady, breaker, requests, failures, failoversFrom]
+      properties:
+        name: {type: string}
+        host: {type: string, description: Host and port of the base URL.}
+        local: {type: boolean}
+        tier: {$ref: '#/components/schemas/Tier'}
+        priority: {type: integer}
+        auth: {type: string, enum: [secret, passthrough, none]}
+        capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
+        models:
+          type: object
+          description: Upstream model per capability.
+          properties:
+            chat: {type: string}
+            vision: {type: string}
+            diffusion: {type: string}
+            embeddings: {type: string}
+            decision: {type: string}
+        credentialReady: {type: boolean, description: False when the backend needs a token that could not be read. It is then never called.}
+        breaker:
+          type: object
+          required: [state, consecutiveFailures]
+          properties:
+            state: {$ref: '#/components/schemas/BreakerState'}
+            consecutiveFailures: {type: integer}
+            openUntil: {type: [string, 'null'], format: date-time}
+        requests: {type: integer}
+        failures: {type: integer}
+        failoversFrom: {type: integer, description: Requests that left this backend for another one.}
+
+    DomainList:
+      type: object
+      required: [defaultDomain, items]
+      properties:
+        defaultDomain: {type: string}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Domain'}
+    Domain:
+      type: object
+      required: [name, description, keywords, preferredTier, lora, centroid, requests, subdomains]
+      properties:
+        name: {type: string}
+        description: {type: string}
+        keywords: {type: array, items: {type: string}}
+        preferredTier: {type: string, enum: ['', s, base, xl, xxl]}
+        lora: {type: string}
+        centroid: {$ref: '#/components/schemas/CentroidState'}
+        requests: {type: integer}
+        subdomains:
+          type: array
+          items: {$ref: '#/components/schemas/Subdomain'}
+    Subdomain:
+      type: object
+      required: [name, description, keywords, lora, centroid]
+      properties:
+        name: {type: string}
+        description: {type: string}
+        keywords: {type: array, items: {type: string}}
+        lora: {type: string}
+        centroid: {$ref: '#/components/schemas/CentroidState'}
+
+    CardSlot:
+      type: string
+      enum: [system-prefix, system-suffix, user-context]
+    CardList:
+      type: object
+      required: [maxTokensPerRequest, items]
+      properties:
+        maxTokensPerRequest: {type: integer, description: Budget shared by all the cards of one request.}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Card'}
+    Card:
+      type: object
+      required: [name, scope, trigger, slot, priority, maxTokenBudget, estimatedTokens, contentHash, centroid, activations]
+      properties:
+        name: {type: string}
+        scope:
+          type: object
+          description: An empty list does not restrict.
+          required: [domains, subdomains, tiers, executionModes]
+          properties:
+            domains: {type: array, items: {type: string}, description: '`*` stands for every domain.'}
+            subdomains: {type: array, items: {type: string}}
+            tiers: {type: array, items: {$ref: '#/components/schemas/Tier'}}
+            executionModes: {type: array, items: {type: string, enum: [live, batch]}}
+        trigger:
+          type: object
+          required: [mode, keywords, minScore, examples]
+          properties:
+            mode: {type: string, enum: [always, keyword, semantic, hybrid]}
+            keywords: {type: array, items: {type: string}}
+            minScore: {type: number, minimum: 0, maximum: 1}
+            examples: {type: integer, description: Number of examples.}
+        slot: {$ref: '#/components/schemas/CardSlot'}
+        priority: {type: integer}
+        maxTokenBudget: {type: integer}
+        estimatedTokens: {type: integer}
+        contentHash: {type: string}
+        centroid: {$ref: '#/components/schemas/CentroidState'}
+        activations: {type: integer}
+
+    LoRAList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LoRA'}
+    LoRA:
+      type: object
+      required: [name, backend, adapterName, injectionMode, headerName, version, fallbackPolicy, uses, fallbacks]
+      properties:
+        name: {type: string}
+        backend: {type: string}
+        adapterName: {type: string}
+        injectionMode: {type: string, enum: [header, model-name]}
+        headerName: {type: string}
+        version: {type: string}
+        fallbackPolicy: {type: string, enum: [base-model, fail]}
+        uses: {type: integer, description: Requests for the adapter.}
+        fallbacks: {type: integer, description: Those that the base model answered instead.}
+
+    Art9Category:
+      type: string
+      enum: [BIOMETRIC_GENETIC, HEALTH, POLITICAL, RELIGION, SEXUAL_ORIENTATION, UNION]
+    Guard:
+      type: object
+      required: [name, failMode, pii, art9, finops, loopGuard, counters]
+      properties:
+        name: {type: string, description: Name of the GuardPolicy. Empty for the built-in one.}
+        failMode: {type: string, enum: [closed, audit]}
+        pii:
+          type: object
+          required: [redact, rehydrateResponse, skipForLocalBackends]
+          properties:
+            redact: {type: boolean}
+            rehydrateResponse: {type: boolean}
+            skipForLocalBackends: {type: boolean}
+        art9:
+          type: object
+          required: [block, threshold, allowOnLocalBackends, disabledCategories, extraRules]
+          properties:
+            block: {type: boolean}
+            threshold: {type: number, minimum: 0, maximum: 1}
+            allowOnLocalBackends: {type: boolean}
+            disabledCategories: {type: array, items: {$ref: '#/components/schemas/Art9Category'}}
+            extraRules: {type: integer, description: Number of user-defined rules.}
+        finops:
+          type: object
+          required: [maxReqCostUSD]
+          properties:
+            maxReqCostUSD: {type: number, description: 0 disables the limit.}
+        loopGuard:
+          type: object
+          required: [maxToolRepeats, maxIdenticalRequests, windowSeconds, detectTextStreamLoops]
+          properties:
+            maxToolRepeats: {type: integer}
+            maxIdenticalRequests: {type: integer}
+            windowSeconds: {type: integer}
+            detectTextStreamLoops: {type: boolean}
+        counters:
+          type: object
+          required: [piiRedactions, art9Blocks, blocks, streamLoops]
+          properties:
+            piiRedactions: {type: object, description: By type., additionalProperties: {type: integer}}
+            art9Blocks: {type: object, description: By category., additionalProperties: {type: integer}}
+            blocks: {type: object, description: By rule. `audit_*` rules were let through., additionalProperties: {type: integer}}
+            streamLoops: {type: integer}
+
+    BatchStats:
+      type: object
+      required: [enabled, offpeak, available, pending, running, completed, failed, oldestPendingSeconds, lastDrain, draining, windowOpen]
+      properties:
+        enabled: {type: boolean, description: The batch endpoints are enabled.}
+        offpeak: {type: boolean, description: Off-peak tasks are enabled.}
+        available: {type: boolean, description: The store answered.}
+        pending: {type: integer}
+        running: {type: integer}
+        completed: {type: integer}
+        failed: {type: integer}
+        oldestPendingSeconds: {type: number}
+        lastDrain: {type: [string, 'null'], format: date-time}
+        draining: {type: boolean}
+        windowOpen: {type: boolean}
+
+    Event:
+      type: object
+      description: Metadata of one event. Fields that do not apply are left out.
+      required: [id, time, type]
+      properties:
+        id: {type: integer, minimum: 1}
+        time: {type: string, format: date-time}
+        type: {type: string, enum: [request, block, failover, breaker, reload]}
+        endpoint: {type: string, examples: [chat, systemone, images, batches, batch_task, routing-preview]}
+        domain: {type: string}
+        subdomain: {type: string}
+        tier: {$ref: '#/components/schemas/Tier'}
+        backend: {type: string}
+        routingMode: {type: string, enum: [semantic, lexical]}
+        mode: {type: string, enum: [live, batch]}
+        status: {type: integer, description: HTTP status. 499 when the client left first.}
+        latencyMs: {type: number}
+        ttftMs: {type: number, description: Time to the first event of a stream.}
+        cards: {type: array, items: {type: string}}
+        lora: {type: string}
+        piiRedacted: {type: boolean}
+        guardAction: {$ref: '#/components/schemas/GuardAction'}
+        rule: {type: string}
+        detail: {type: string, description: 'Short code: outcome of a failed attempt, loop reason or configuration hash.'}
+        stream: {type: boolean}
+        from: {type: string, description: Backend that was left or previous breaker state.}
+        to: {type: string, description: Backend that took over or new breaker state.}
+
+    ReloadResult:
+      type: object
+      required: [ok, changed, configHash]
+      properties:
+        ok: {type: boolean}
+        changed: {type: boolean}
+        configHash: {type: string, description: Hash of the configuration that is active now.}
+        error: {type: string}

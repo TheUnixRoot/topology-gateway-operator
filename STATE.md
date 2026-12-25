@@ -7,7 +7,7 @@ Resume here: read this file, continue with the first milestone that is not done.
 | H0 Workspace and toolchain | done |
 | H1 `internal/guard` | done |
 | H2 `router`, `vsr`, `cards`, `upstream` | done |
-| H3 Data plane, batch, admin API | in progress |
+| H3 Data plane, batch, admin API | done |
 | H4 API types, CRDs, RBAC | in progress (types and CRDs generated) |
 | H5 Reconcilers, webhooks, operator | in progress |
 | H6 envtest suite | pending |
