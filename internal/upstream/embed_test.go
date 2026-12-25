@@ -1,0 +1,113 @@
+package upstream
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+)
+
+func embedBackend(url, auth string) config.Backend {
+	return backend("e", url, 0, func(b *config.Backend) {
+		b.Capabilities, b.Models.Embeddings, b.Auth, b.Local = []string{config.CapEmbeddings}, "embed-1", auth, true
+	})
+}
+
+func TestEmbed(t *testing.T) {
+	var sizes []int
+	var a *upstreamServer
+	a = serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _, body := a.last()
+		in := body["input"].([]any)
+		sizes = append(sizes, len(in))
+		var l []string
+		for i := len(in) - 1; i >= 0; i-- { // the order of the list does not matter, the index does
+			l = append(l, fmt.Sprintf(`{"index":%d,"embedding":[%s,0.5]}`, i, strings.TrimPrefix(in[i].(string), "t")))
+		}
+		answer(200, `{"data":[`+strings.Join(l, ",")+`]}`)(w, nil)
+	})
+	c := client(t, PoolOptions{}, embedBackend(a.URL, config.AuthSecret))
+	e := c.Embedder(&c.cfg.Backends[0])
+	texts := make([]string, 150)
+	for i := range texts {
+		texts[i] = fmt.Sprintf("t%d", i)
+	}
+	vecs, err := e.Embed(context.Background(), texts)
+	if err != nil || len(vecs) != 150 || fmt.Sprint(sizes) != "[64 64 22]" {
+		t.Fatal(err, len(vecs), sizes)
+	}
+	for i, v := range vecs {
+		if len(v) != 2 || v[0] != float32(i) || v[1] != 0.5 {
+			t.Fatalf("%d: %v", i, v)
+		}
+	}
+	h, path, body := a.last()
+	if path != "/v1/embeddings" || body["model"] != "embed-1" || body["encoding_format"] != "float" || len(body) != 3 || h.Get("Authorization") != "Bearer "+secret {
+		t.Error(path, h, body["model"])
+	}
+	if e.Model() != "embed-1" || !e.Local() {
+		t.Error("model or local")
+	}
+	if v, err := e.Embed(context.Background(), nil); err != nil || len(v) != 0 || len(sizes) != 3 {
+		t.Error("no texts must mean no call")
+	}
+	c = client(t, PoolOptions{}, embedBackend(a.URL, config.AuthPassthrough))
+	if _, err := c.Embedder(&c.cfg.Backends[0]).Embed(context.Background(), []string{"t1"}); err != nil {
+		t.Fatal(err)
+	}
+	if h, _, _ := a.last(); h.Get("Authorization") != "" {
+		t.Error("credential sent to a passthrough backend")
+	}
+}
+
+func TestEmbedInvalidResponses(t *testing.T) {
+	for _, body := range []string{
+		`{"data":[]}`,
+		`{"data":[{"index":0,"embedding":[1]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[1]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":2,"embedding":[1]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":-1,"embedding":[1]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"embedding":[1]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[1,2]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[1e39]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[null]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[NaN]}]}`,
+		`{"data":[{"index":0,"embedding":"AACAPw=="},{"index":1,"embedding":"AACAPw=="}]}`,
+	} {
+		c := client(t, PoolOptions{}, embedBackend(serve(t, answer(200, body)).URL, config.AuthNone))
+		if v, err := c.Embedder(&c.cfg.Backends[0]).Embed(context.Background(), []string{"a", "b"}); err == nil {
+			t.Errorf("%s: accepted as %v", body, v)
+		} else {
+			wantErr(t, err, 502, "upstream_failed")
+		}
+	}
+}
+
+func TestEmbedBreaker(t *testing.T) {
+	a := serve(t, answer(500, `{}`))
+	c := client(t, PoolOptions{}, embedBackend(a.URL, config.AuthNone))
+	e := c.Embedder(&c.cfg.Backends[0])
+	for range 3 {
+		_, err := e.Embed(context.Background(), []string{"private prompt"})
+		wantErr(t, err, 502, "upstream_failed")
+	}
+	_, err := e.Embed(context.Background(), []string{"x"})
+	wantErr(t, err, 503, "backends_unavailable")
+	if a.hits.Load() != 3 {
+		t.Error("the open breaker let a call through")
+	}
+	a = serve(t, hang)
+	c = client(t, PoolOptions{Timeout: short(50 * time.Millisecond)}, embedBackend(a.URL, config.AuthNone))
+	_, err = c.Embedder(&c.cfg.Backends[0]).Embed(context.Background(), []string{"x"})
+	wantErr(t, err, 504, "upstream_timeout")
+	a = serve(t, answer(400, `{"error":{"message":"private prompt"}}`))
+	c = client(t, PoolOptions{}, embedBackend(a.URL, config.AuthNone))
+	_, err = c.Embedder(&c.cfg.Backends[0]).Embed(context.Background(), []string{"x"})
+	wantErr(t, err, 400, "upstream_rejected")
+}

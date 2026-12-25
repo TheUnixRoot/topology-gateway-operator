@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"sigs.k8s.io/yaml"
 )
@@ -626,8 +628,9 @@ func (c *GatewayConfig) Validate() error {
 	}
 	for _, r := range c.Policy.Art9.ExtraRules {
 		oneOf("policy.art9.extraRules", r.Category, Art9Categories...)
-		if strings.TrimSpace(r.Term) == "" || r.Weight < 0 || r.Weight > 1 {
-			bad("policy.art9.extraRules: invalid term or weight")
+		if !strings.ContainsFunc(r.Term, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) ||
+			len(strings.Fields(r.Term)) > 8 || utf8.RuneCountInString(r.Term) > 128 || !(r.Weight >= 0 && r.Weight <= 1) {
+			bad("policy.art9.extraRules: a term needs 1 to 8 words, up to 128 characters, and a weight between 0 and 1")
 		}
 	}
 	if c.Policy.FinOps.MaxReqCostUSD < 0 || c.Policy.LoopGuard.MaxToolRepeats < 0 || c.Policy.LoopGuard.MaxIdenticalRequests < 0 {
