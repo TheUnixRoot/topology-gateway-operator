@@ -201,7 +201,6 @@ func (s *Server) Background(ctx context.Context, watchEvery time.Duration) {
 			defer wg.Done()
 			config.Watch(ctx, s.opts.ConfigPath, s.opts.SecretsDir, watchEvery, func() { _, _ = s.Reload() })
 		}()
-		_, _ = s.Reload() // closes the gap between the first load and the first fingerprint of the watcher
 	}
 	wg.Wait()
 }

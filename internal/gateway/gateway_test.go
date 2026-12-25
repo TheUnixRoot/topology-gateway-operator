@@ -106,7 +106,7 @@ func TestFailoverAndBreaker(t *testing.T) {
 	})
 	res := r.post("/v1/chat/completions", chat("hello"))
 	if res.status < 500 {
-		t.Errorf("status %d", res.status)
+		t.Errorf("status %d %s", res.status, res.raw)
 	}
 	contains(t, "error", res.raw, secrets)
 }
@@ -362,7 +362,7 @@ func TestHotReloadUnderTraffic(t *testing.T) {
 				}
 				res := r.post("/v1/chat/completions", chat(private, "stream", i%2 == 0), "X-Tenant-Id", fmt.Sprint(i))
 				if res.status != 200 || strings.Contains(res.raw, "[PII:") {
-					t.Errorf("status %d", res.status)
+					t.Errorf("status %d %s", res.status, res.raw)
 					return
 				}
 			}

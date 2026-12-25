@@ -220,18 +220,16 @@ func (r *rig) write(cfg *config.GatewayConfig) {
 	}
 	r.file("secrets/"+config.GatewayKeysFile, gatewayKey)
 	r.file("secrets/"+config.AdminKeyFile, adminKey)
-	tmp := filepath.Join(r.dir, "tmp.yaml")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		r.t.Fatal(err)
-	}
-	if err := os.Rename(tmp, filepath.Join(r.dir, "gateway.yaml")); err != nil {
-		r.t.Fatal(err)
-	}
+	r.file("gateway.yaml", string(raw))
 }
 
 func (r *rig) file(name, content string) {
 	r.t.Helper()
-	if err := os.WriteFile(filepath.Join(r.dir, name), []byte(content), 0o600); err != nil {
+	p := filepath.Join(r.dir, name)
+	if err := os.WriteFile(p+".tmp", []byte(content), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.Rename(p+".tmp", p); err != nil { // atomic, like the kubelet
 		r.t.Fatal(err)
 	}
 }

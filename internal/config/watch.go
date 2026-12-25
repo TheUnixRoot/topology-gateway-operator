@@ -9,10 +9,12 @@ import (
 	"time"
 )
 
-// Watch calls changed when the content of the file or of the secrets directory differs from the last call. It polls, because
+// Watch calls changed once at the start, for whatever happened between the first load and the first look, and then every time the
+// content of the file or of the secrets directory differs from the last call. It polls, because
 // kubelet publishes ConfigMaps and Secrets by swapping symlinks and inotify misses that on some file systems.
 func Watch(ctx context.Context, path, secretsDir string, every time.Duration, changed func()) {
 	last := fingerprint(path, secretsDir)
+	changed()
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

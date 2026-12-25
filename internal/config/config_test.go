@@ -3,10 +3,10 @@ package config
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -128,22 +128,38 @@ func TestWindow(t *testing.T) {
 }
 
 func TestWatch(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, "gateway.yaml")
-	_ = os.WriteFile(f, []byte("a"), 0o600)
+	f, dir, staging := filepath.Join(t.TempDir(), "gateway.yaml"), t.TempDir(), filepath.Join(t.TempDir(), "new")
+	publish := func(path, content string) { // atomic, like the kubelet
+		if err := errors.Join(os.WriteFile(staging, []byte(content), 0o600), os.Rename(staging, path)); err != nil {
+			t.Error(err)
+		}
+	}
+	publish(f, "a")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var n atomic.Int32
-	go Watch(ctx, f, dir, 5*time.Millisecond, func() { n.Add(1) })
-	time.Sleep(30 * time.Millisecond)
-	if n.Load() != 0 {
-		t.Fatal("reported a change that did not happen")
+	calls, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		Watch(ctx, f, dir, 2*time.Millisecond, func() { calls <- struct{}{} })
+	}()
+	// The first call covers what changed before the watcher looked for the first time.
+	for _, step := range []string{"start", "rotated secret", "new configuration"} {
+		select {
+		case <-calls:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s was not noticed", step)
+		}
+		select {
+		case <-calls:
+			t.Fatalf("a second call for %s", step)
+		case <-time.After(20 * time.Millisecond):
+		}
+		switch step {
+		case "start":
+			publish(filepath.Join(dir, "token"), "b")
+		case "rotated secret":
+			publish(f, "c")
+		}
 	}
-	_ = os.WriteFile(filepath.Join(dir, "token"), []byte("b"), 0o600)
-	for i := 0; i < 400 && n.Load() == 0; i++ {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n.Load() == 0 {
-		t.Fatal("a rotated secret was not noticed")
-	}
+	cancel()
+	<-done
 }
