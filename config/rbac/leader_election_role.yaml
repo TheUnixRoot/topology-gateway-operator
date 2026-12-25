@@ -1,0 +1,36 @@
+# Only needed with --leader-elect. Leases live in the namespace of the operator.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: topology-gateway-operator-leader-election
+  namespace: topology-gateway-system
+rules:
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+  - get
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: topology-gateway-operator-leader-election
+  namespace: topology-gateway-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: topology-gateway-operator-leader-election
+subjects:
+- kind: ServiceAccount
+  name: topology-gateway-operator
+  namespace: topology-gateway-system

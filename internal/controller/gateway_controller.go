@@ -1,0 +1,531 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/validation"
+)
+
+const (
+	// maxConfigBytes is the most data the API server accepts in a ConfigMap.
+	maxConfigBytes = 1 << 20
+
+	retryConflict    = 500 * time.Millisecond // somebody else wrote first, or the cache is behind
+	retryTerminating = 5 * time.Second
+	retryNotOwned    = time.Minute      // objects of others are not watched
+	retryMissingCRD  = 10 * time.Minute // neither are CRDs
+)
+
+// TopologyGatewayReconciler renders the configuration of a gateway and keeps its Deployment, Service and the rest of its
+// objects in the desired state. The data plane reloads the configuration by itself: only a change of a Secret or of the shape
+// of the pods rolls them.
+type TopologyGatewayReconciler struct {
+	client.Client
+	// Live reads from the API server. Secrets are only ever read through it.
+	Live   client.Reader
+	Events events.EventRecorder
+	// DefaultImage replaces the image of the gateways that do not choose one. Optional.
+	DefaultImage string
+
+	ready readySet
+	// noCRD remembers the gateways that were told that the ServiceMonitor CRD is missing.
+	noCRD sync.Map
+}
+
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways;inferencebackends;loraadapters;domains;factualcards;guardpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/status;inferencebackends/status;loraadapters/status;domains/status;factualcards/status;guardpolicies/status,verbs=patch
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps;services;serviceaccounts;persistentvolumeclaims,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;create;update;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+// Reconcile implements reconcile.Reconciler.
+func (r *TopologyGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	live := &v1alpha1.TopologyGateway{}
+	if err := r.Get(ctx, req.NamespacedName, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.ready.set(req.NamespacedName, false)
+			r.noCRD.Delete(req.NamespacedName)
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if live.DeletionTimestamp != nil { // owner references take care of the children
+		r.ready.set(req.NamespacedName, false)
+		return ctrl.Result{}, nil
+	}
+	before := live.DeepCopy()
+	gw := live.DeepCopy()
+	validation.DefaultTopologyGateway(gw)
+
+	run := gatewayRun{r: r, gw: gw, n: namesFor(gw.Name), st: &live.Status}
+	err := run.converge(ctx)
+	if isConflict(err) {
+		return ctrl.Result{RequeueAfter: retryConflict}, nil
+	}
+	if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+		return ctrl.Result{}, nil
+	}
+	if isTransient(err) { // says nothing about the gateway: keep the status
+		return ctrl.Result{}, err
+	}
+	live.Status.ObservedGeneration = live.Generation
+	if !equality.Semantic.DeepEqual(before.Status, live.Status) {
+		if perr := patchStatus(ctx, r.Client, before, live); perr != nil {
+			if isConflict(perr) {
+				return ctrl.Result{RequeueAfter: retryConflict}, nil
+			}
+			return ctrl.Result{}, errors.Join(err, client.IgnoreNotFound(perr))
+		}
+		r.announce(before, live)
+	}
+	r.ready.set(req.NamespacedName, apimeta.IsStatusConditionTrue(live.Status.Conditions, v1alpha1.ConditionReady))
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: run.requeue}, nil
+}
+
+// gatewayRun is one reconciliation.
+type gatewayRun struct {
+	r  *TopologyGatewayReconciler
+	gw *v1alpha1.TopologyGateway // defaults filled
+	n  names
+	st *v1alpha1.TopologyGatewayStatus
+
+	issues  []Issue
+	errs    []error
+	requeue time.Duration
+}
+
+func (g *gatewayRun) condition(kind string, ok bool, reason, message string) {
+	setCondition(&g.st.Conditions, g.gw.Generation, kind, ok, reason, message)
+}
+
+func (g *gatewayRun) retryIn(d time.Duration) {
+	if g.requeue == 0 || d < g.requeue {
+		g.requeue = d
+	}
+}
+
+// failed records what happened to a child. One broken child never stops the others.
+func (g *gatewayRun) failed(err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, errNotOwned):
+		g.issues = append(g.issues, Issue{"NameConflict", err.Error()})
+		g.retryIn(retryNotOwned)
+	case errors.Is(err, errTerminating):
+		g.issues = append(g.issues, Issue{"Terminating", err.Error()})
+		g.retryIn(retryTerminating)
+	default:
+		g.issues = append(g.issues, Issue{"ChildError", err.Error()})
+		g.errs = append(g.errs, err)
+	}
+	return true
+}
+
+func (g *gatewayRun) converge(ctx context.Context) error {
+	gw, st := g.gw, g.st
+	if errs := validation.TopologyGateway(gw); len(errs) > 0 {
+		msg := errs.ToAggregate().Error()
+		g.condition(v1alpha1.ConditionReady, false, "InvalidSpec", msg)
+		g.condition(v1alpha1.ConditionDegraded, true, "InvalidSpec", "the last good state is kept: "+msg)
+		return nil
+	}
+	in, err := g.r.gather(ctx, gw)
+	if err != nil {
+		g.condition(v1alpha1.ConditionDegraded, true, "ReadError", "the last good state is kept: "+err.Error())
+		return err
+	}
+	files := secretFiles(gw, in.Backends)
+	secrets, err := readSecrets(ctx, g.r.Live, gw, files)
+	if err != nil {
+		g.condition(v1alpha1.ConditionDegraded, true, "ReadError", "the last good state is kept: "+err.Error())
+		return err
+	}
+	in.SecretProblem = secrets.problem
+	out := Render(in)
+	cfg := &out.Config
+	st.SecretHash = secrets.digest
+	st.ResolvedBackends, st.ResolvedDomains = int32(len(cfg.Backends)), int32(len(cfg.Domains))
+	st.ResolvedCards, st.ResolvedLoRAs = int32(len(cfg.Cards)), int32(len(cfg.LoRAs))
+	st.RoutingMode = config.RoutingLexical
+	if cfg.EmbeddingBackend() != nil {
+		st.RoutingMode = config.RoutingSemantic
+	}
+	st.Endpoint = fmt.Sprintf("http://%s.%s.svc:%d", g.n.Gateway, gw.Namespace, gw.Spec.Service.Port)
+	st.AdminEndpoint = fmt.Sprintf("http://%s.%s.svc:%d", g.n.Gateway, gw.Namespace, gw.Spec.Service.AdminPort)
+
+	if len(out.BackendIssues) > 0 {
+		g.condition(v1alpha1.ConditionBackendsSynced, false, out.BackendIssues[0].Reason, joinIssues(out.BackendIssues))
+	} else {
+		g.condition(v1alpha1.ConditionBackendsSynced, true, "Synced", fmt.Sprintf("%d backends in use", len(cfg.Backends)))
+	}
+	switch {
+	case len(out.PolicyIssues) > 0:
+		g.condition(v1alpha1.ConditionPolicySynced, false, out.PolicyIssues[0].Reason, joinIssues(out.PolicyIssues))
+	case gw.Spec.PolicyRef == "":
+		g.condition(v1alpha1.ConditionPolicySynced, true, "DefaultPolicy", "no policyRef: the fail-closed defaults apply")
+	default:
+		g.condition(v1alpha1.ConditionPolicySynced, true, "Synced", fmt.Sprintf("GuardPolicy %q applies", gw.Spec.PolicyRef))
+	}
+	g.issues = append(append(append(g.issues, out.BackendIssues...), out.PolicyIssues...), out.OtherIssues...)
+
+	deployment := g.children(ctx, cfg, gatewayPod{image: image(gw, g.r.DefaultImage), secretHash: secrets.digest, files: files})
+	for _, err := range g.errs { // retry at once without publishing a half-truth
+		if isConflict(err) || isTransient(err) || apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+			return err
+		}
+	}
+	g.readiness(deployment)
+	if len(g.issues) > 0 {
+		g.condition(v1alpha1.ConditionDegraded, true, g.issues[0].Reason, joinIssues(g.issues))
+	} else {
+		g.condition(v1alpha1.ConditionDegraded, false, "AsExpected", "")
+	}
+	return errors.Join(g.errs...)
+}
+
+func (g *gatewayRun) readiness(d *appsv1.Deployment) {
+	ready := func(ok bool, reason, format string, a ...any) {
+		g.condition(v1alpha1.ConditionReady, ok, reason, fmt.Sprintf(format, a...))
+	}
+	if d == nil {
+		g.st.ReadyReplicas, g.st.DesiredReplicas = 0, 0
+		ready(false, "DeploymentUnavailable", "the Deployment could not be written")
+		return
+	}
+	desired := int32(1)
+	if d.Spec.Replicas != nil {
+		desired = *d.Spec.Replicas
+	}
+	g.st.ReadyReplicas, g.st.DesiredReplicas = d.Status.ReadyReplicas, desired
+	switch {
+	case g.st.ResolvedBackends == 0:
+		ready(false, "NoUsableBackends", "none of the backends of the gateway can be used")
+	case desired == 0:
+		ready(true, "ScaledToZero", "the gateway is scaled to zero replicas")
+	case d.Status.ObservedGeneration >= d.Generation && d.Status.AvailableReplicas >= desired:
+		ready(true, "Available", "%d replicas available", desired)
+	default:
+		ready(false, "Progressing", "waiting for %d available replicas", desired)
+	}
+}
+
+// children writes every object of the gateway and returns its Deployment, or nil.
+func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, pod gatewayPod) *appsv1.Deployment {
+	r, gw, n, s := g.r, g.gw, g.n, &g.gw.Spec
+	log := ctrl.LoggerFrom(ctx)
+
+	_, err := apply(ctx, r, gw, &corev1.ServiceAccount{ObjectMeta: meta(n.ServiceAccount)}, mutateServiceAccount(gw))
+	usable := !g.failed(err)
+	if raw, hash := g.marshal(cfg); raw != nil {
+		changed, err := apply(ctx, r, gw, &corev1.ConfigMap{ObjectMeta: meta(n.Config)}, mutateConfigMap(gw, raw, hash))
+		if g.failed(err) {
+			usable = usable && !errors.Is(err, errNotOwned)
+		} else {
+			g.st.ConfigHash = hash
+		}
+		if changed {
+			configUpdates.Inc()
+			log.Info("configuration written", "hash", hash)
+		}
+	} else { // what the pods keep serving
+		cm := &corev1.ConfigMap{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: n.Config}, cm); err == nil && metav1.IsControlledBy(cm, gw) {
+			g.st.ConfigHash = config.Hash([]byte(cm.Data[configKey]))
+		}
+	}
+
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: meta(n.Gateway)}
+	hpaExists := false
+	if s.Autoscaling.Enabled {
+		hpaExists = r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: n.Gateway}, &autoscalingv2.HorizontalPodAutoscaler{}) == nil
+	} else {
+		g.failed(remove(ctx, r, gw, hpa)) // before the Deployment, so that they never fight over the replicas
+	}
+
+	// Pods never start with the ServiceAccount or the configuration of somebody else.
+	var deployment *appsv1.Deployment
+	if usable {
+		d, previous := &appsv1.Deployment{ObjectMeta: meta(n.Gateway)}, ""
+		mutate := mutateDeployment(gw, n, pod, hpaExists)
+		_, err = apply(ctx, r, gw, d, func(o *appsv1.Deployment) {
+			previous = o.Spec.Template.Annotations[annotationSecretHash]
+			mutate(o)
+		})
+		if !g.failed(err) {
+			deployment = d
+			if previous != "" && previous != pod.secretHash {
+				secretRollouts.Inc()
+				r.Events.Eventf(gw, nil, corev1.EventTypeNormal, "SecretRollout", "Rollout", "rolling the pods because a referenced Secret changed")
+			}
+		}
+	}
+
+	labels, sel := childLabels(gw.Name, componentGateway), selectorLabels(gw.Name, componentGateway)
+	_, err = apply(ctx, r, gw, &corev1.Service{ObjectMeta: meta(n.Gateway)}, mutateService(s.Service.Type, labels, sel,
+		servicePort{"http", s.Service.Port}, servicePort{"admin", s.Service.AdminPort}))
+	g.failed(err)
+	if s.Autoscaling.Enabled {
+		_, err = apply(ctx, r, gw, hpa, mutateHPA(gw, n))
+		g.failed(err)
+	}
+	pdb := &policyv1.PodDisruptionBudget{ObjectMeta: meta(n.Gateway)}
+	if *s.PDB.Enabled {
+		_, err = apply(ctx, r, gw, pdb, mutatePDB(gw))
+	} else {
+		err = remove(ctx, r, gw, pdb)
+	}
+	g.failed(err)
+	np := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.Gateway)}
+	if s.NetworkPolicy.Enabled {
+		_, err = apply(ctx, r, gw, np, mutateNetworkPolicy(gw, componentGateway, nil, dataPort, adminPort))
+	} else {
+		err = remove(ctx, r, gw, np)
+	}
+	g.failed(err)
+	g.serviceMonitor(ctx)
+	if batchStoreEnabled(gw) {
+		if usable {
+			g.batchStore(ctx, pod)
+		}
+	} else {
+		apimeta.RemoveStatusCondition(&g.st.Conditions, v1alpha1.ConditionBatchStoreReady)
+		g.removeBatchStore(ctx)
+	}
+	return deployment
+}
+
+// marshal returns nil when the configuration cannot be published. The last good ConfigMap then stays.
+func (g *gatewayRun) marshal(cfg *config.GatewayConfig) ([]byte, string) {
+	raw, err := config.Marshal(cfg)
+	if err != nil {
+		g.issues = append(g.issues, issuef("ConfigInvalid", "the last good configuration is kept: %v", err))
+		return nil, ""
+	}
+	if len(raw) > maxConfigBytes {
+		g.issues = append(g.issues, issuef("ConfigTooLarge", "the last good configuration is kept: gateway.yaml needs %d bytes and a ConfigMap holds %d; use fewer or smaller cards and prompts", len(raw), maxConfigBytes))
+		return nil, ""
+	}
+	return raw, config.Hash(raw)
+}
+
+func (g *gatewayRun) serviceMonitor(ctx context.Context) {
+	key := client.ObjectKeyFromObject(g.gw)
+	want := *g.gw.Spec.Metrics.Enabled && g.gw.Spec.Metrics.ServiceMonitor
+	o := newServiceMonitor(g.n.Gateway)
+	var err error
+	if want {
+		_, err = apply(ctx, g.r, g.gw, o, mutateServiceMonitor(g.gw))
+	} else {
+		err = remove(ctx, g.r, g.gw, o)
+	}
+	if !apimeta.IsNoMatchError(err) {
+		g.r.noCRD.Delete(key)
+		g.failed(err)
+		return
+	}
+	if want {
+		if _, told := g.r.noCRD.LoadOrStore(key, struct{}{}); !told {
+			g.r.Events.Eventf(g.gw, nil, corev1.EventTypeWarning, "ServiceMonitorUnavailable", "Monitor", "spec.metrics.serviceMonitor is set but the ServiceMonitor CRD is not installed")
+		}
+		g.retryIn(retryMissingCRD)
+	}
+}
+
+// batchStore writes the off-peak task store: volume, Deployment, Service and the CronJob that drains it.
+func (g *gatewayRun) batchStore(ctx context.Context, pod gatewayPod) {
+	r, gw, n := g.r, g.gw, g.n
+	state := func(ok bool, reason, message string) {
+		g.condition(v1alpha1.ConditionBatchStoreReady, ok, reason, message)
+	}
+	pvc, bad := &corev1.PersistentVolumeClaim{ObjectMeta: meta(n.BatchStore)}, false
+	if _, err := apply(ctx, r, gw, pvc, mutatePVC(gw)); err != nil {
+		if errors.Is(err, errTerminating) { // disabled and enabled again: wait for the old volume to go
+			state(false, "Terminating", err.Error())
+			g.retryIn(retryTerminating)
+			return
+		}
+		bad = g.failed(err)
+		if errors.Is(err, errNotOwned) {
+			state(false, "NameConflict", err.Error())
+			return
+		}
+	}
+	d := &appsv1.Deployment{ObjectMeta: meta(n.BatchStore)}
+	_, err := apply(ctx, r, gw, d, mutateBatchStore(gw, n, pod))
+	bad = g.failed(err) || bad
+	_, err = apply(ctx, r, gw, &corev1.Service{ObjectMeta: meta(n.BatchStore)}, mutateService(corev1.ServiceTypeClusterIP,
+		childLabels(gw.Name, componentBatchStore), selectorLabels(gw.Name, componentBatchStore), servicePort{"http", dataPort}))
+	bad = g.failed(err) || bad
+	_, err = apply(ctx, r, gw, &batchv1.CronJob{ObjectMeta: meta(n.BatchDrain)}, mutateBatchDrain(gw, n, pod))
+	bad = g.failed(err) || bad
+	np := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchStore)}
+	if gw.Spec.NetworkPolicy.Enabled {
+		var clients []networkingv1.NetworkPolicyPeer
+		for _, c := range []string{componentGateway, componentBatchDrain} {
+			clients = append(clients, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: selectorLabels(gw.Name, c)}})
+		}
+		_, err = apply(ctx, r, gw, np, mutateNetworkPolicy(gw, componentBatchStore, clients, dataPort))
+	} else {
+		err = remove(ctx, r, gw, np)
+	}
+	g.failed(err)
+
+	note := ""
+	if have, want := pvc.Spec.Resources.Requests[corev1.ResourceStorage], gw.Spec.Endpoints.Batch.Offpeak.StorageSize; !have.IsZero() {
+		switch c := have.Cmp(quantity(want)); {
+		case c > 0:
+			note = fmt.Sprintf("; the volume keeps its %s because volumes never shrink", have.String())
+		case c < 0:
+			note = fmt.Sprintf("; the volume grows to %s once it is bound", want)
+		}
+	}
+	switch {
+	case bad:
+		state(false, "ChildError", "an object of the store could not be written")
+	case d.Status.ObservedGeneration >= d.Generation && d.Status.AvailableReplicas >= 1:
+		state(true, "Available", "the store accepts tasks"+note)
+	default:
+		state(false, "Progressing", "waiting for the store to become available"+note)
+	}
+}
+
+// removeBatchStore deletes the store in the order that lets nothing fail on the way: first what calls it, last its volume. THE
+// STORED TASKS GO AWAY WITH THE VOLUME.
+func (g *gatewayRun) removeBatchStore(ctx context.Context) {
+	for _, o := range []client.Object{
+		&batchv1.CronJob{ObjectMeta: meta(g.n.BatchDrain)},
+		&appsv1.Deployment{ObjectMeta: meta(g.n.BatchStore)},
+		&corev1.Service{ObjectMeta: meta(g.n.BatchStore)},
+		&networkingv1.NetworkPolicy{ObjectMeta: meta(g.n.BatchStore)},
+		&corev1.PersistentVolumeClaim{ObjectMeta: meta(g.n.BatchStore)},
+	} {
+		if g.failed(remove(ctx, g.r, g.gw, o)) {
+			return
+		}
+	}
+}
+
+// gather reads the custom resources a gateway may use.
+func (r *TopologyGatewayReconciler) gather(ctx context.Context, gw *v1alpha1.TopologyGateway) (Inputs, error) {
+	in := Inputs{Gateway: gw, Backends: map[string]*v1alpha1.InferenceBackend{}, LoRAs: map[string]*v1alpha1.LoRAAdapter{}}
+	for _, ref := range gw.Spec.Backends {
+		b := &v1alpha1.InferenceBackend{}
+		switch err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: ref.Name}, b); {
+		case err == nil && b.DeletionTimestamp == nil:
+			in.Backends[ref.Name] = b
+		case client.IgnoreNotFound(err) != nil:
+			return in, err
+		}
+	}
+	if gw.Spec.PolicyRef != "" {
+		p := &v1alpha1.GuardPolicy{}
+		switch err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: gw.Spec.PolicyRef}, p); {
+		case err == nil:
+			in.Policy = p
+		case client.IgnoreNotFound(err) != nil:
+			return in, err
+		}
+	}
+	var loras v1alpha1.LoRAAdapterList
+	var domains v1alpha1.DomainList
+	var cards v1alpha1.FactualCardList
+	for _, l := range []client.ObjectList{&loras, &domains, &cards} {
+		if err := r.List(ctx, l, client.InNamespace(gw.Namespace), client.UnsafeDisableDeepCopy); err != nil { // Render copies what it uses
+			return in, err
+		}
+	}
+	for i := range loras.Items {
+		in.LoRAs[loras.Items[i].Name] = &loras.Items[i]
+	}
+	in.Domains, in.Cards = domains.Items, cards.Items
+	return in, nil
+}
+
+// announce emits one Event per transition: a gateway that degrades or degrades further, recovers, becomes ready or stops being so.
+func (r *TopologyGatewayReconciler) announce(before, after *v1alpha1.TopologyGateway) {
+	emit := func(kind, reason, action, message string) {
+		r.Events.Eventf(after, nil, kind, reason, action, "%s", cut(message, 1000))
+	}
+	get := func(g *v1alpha1.TopologyGateway, t string) metav1.Condition {
+		if c := apimeta.FindStatusCondition(g.Status.Conditions, t); c != nil {
+			return *c
+		}
+		return metav1.Condition{}
+	}
+	old, now := get(before, v1alpha1.ConditionDegraded), get(after, v1alpha1.ConditionDegraded)
+	switch {
+	case now.Status == metav1.ConditionTrue && (old.Status != now.Status || old.Reason != now.Reason || old.Message != now.Message):
+		emit(corev1.EventTypeWarning, now.Reason, "Degrade", now.Message)
+	case now.Status == metav1.ConditionFalse && old.Status == metav1.ConditionTrue:
+		emit(corev1.EventTypeNormal, "Recovered", "Recover", "everything the spec asks for is in use again")
+	}
+	old, now = get(before, v1alpha1.ConditionReady), get(after, v1alpha1.ConditionReady)
+	switch {
+	case now.Status == metav1.ConditionTrue && old.Status != metav1.ConditionTrue:
+		emit(corev1.EventTypeNormal, "Ready", "Serve", now.Message)
+	case now.Status == metav1.ConditionFalse && old.Status == metav1.ConditionTrue:
+		emit(corev1.EventTypeWarning, "NotReady", "Serve", now.Message)
+	}
+}
+
+const maxListedIssues = 10
+
+func joinIssues(l []Issue) string {
+	var b strings.Builder
+	for i, x := range l {
+		if i == maxListedIssues {
+			fmt.Fprintf(&b, "; and %d more", len(l)-i)
+			break
+		}
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(cut(x.Message, 1000))
+	}
+	return b.String()
+}
+
+// cut shortens s to at most n bytes without splitting a rune.
+func cut(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	n -= len("...")
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
