@@ -1,0 +1,22 @@
+{{ .Chart.Name }} {{ .Chart.Version }} is installed in namespace {{ .Release.Namespace }}, watching {{ if .Values.watchNamespaces }}{{ join ", " .Values.watchNamespaces }}{{ else }}every namespace{{ end }}.
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "tgo.fullname" . }}
+
+Create a gateway from the quickstart (edit the URL and the token first):
+
+  https://github.com/TheUnixRoot/topology-gateway-operator/blob/main/config/samples/01-quickstart-url-token.yaml
+
+  kubectl get topology            # every resource of the operator
+  kubectl get topologygateways -o wide
+
+Helm installs the CRDs once and never upgrades them. Before you upgrade the chart:
+
+  helm show crds CHART | kubectl apply --server-side --force-conflicts -f -
+{{- if and .Values.webhook.enabled (eq .Values.webhook.failurePolicy "Fail") }}
+
+The admission webhooks use failurePolicy Fail: writes to these resources are refused while the operator is down.
+{{- end }}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
+
+WARNING: {{ .Values.replicaCount }} replicas without leader election will fight over the same objects. Set leaderElection.enabled=true.
+{{- end }}

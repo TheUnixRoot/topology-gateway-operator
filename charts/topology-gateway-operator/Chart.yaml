@@ -1,0 +1,14 @@
+apiVersion: v2
+name: topology-gateway-operator
+description: Kubernetes operator that runs stateless, privacy-first LLM gateways.
+type: application
+version: 0.1.0
+appVersion: "latest"
+# Needs Kubernetes 1.29 or newer. Not enforced with kubeVersion: helm built with "go install" renders as 1.20.
+home: https://github.com/TheUnixRoot/topology-gateway-operator
+sources:
+  - https://github.com/TheUnixRoot/topology-gateway-operator
+keywords: [llm, gateway, operator, privacy, gdpr, finops, routing]
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/category: ai-machine-learning

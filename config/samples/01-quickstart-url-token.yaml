@@ -1,0 +1,27 @@
+# Quickstart: one OpenAI-compatible URL, one token, one gateway. PII redaction and GDPR Art. 9 blocking are on by default.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: llm-token
+stringData:
+  token: replace-me
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: llm
+spec:
+  baseURL: https://llm.example.com/v1
+  auth:
+    tokenSecretRef: {name: llm-token, key: token}
+  capabilities: [chat]
+  models:
+    chat: example-chat-model
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TopologyGateway
+metadata:
+  name: quickstart
+spec:
+  backends:
+    - name: llm

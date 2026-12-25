@@ -50,11 +50,13 @@ generate: controller-gen ## Generate the deepcopy code.
 	controller-gen object:headerFile=hack/boilerplate.go.txt paths=./api/...
 
 .PHONY: manifests
-manifests: controller-gen ## Generate CRDs, RBAC and webhook manifests, and sync the CRDs into the chart.
+manifests: controller-gen ## Generate CRDs, RBAC and webhook manifests, and sync them into the chart.
 	controller-gen crd:allowDangerousTypes=true,maxDescLen=300 paths=./api/... output:crd:dir=config/crd/bases
 	controller-gen rbac:roleName=topology-gateway-operator paths=./internal/controller/... output:rbac:dir=config/rbac
-	@if grep -rqs '+kubebuilder:webhook' internal/webhook; then controller-gen webhook paths=./internal/webhook/... output:webhook:dir=config/webhook; fi
-	@if [ -d $(CHART)/crds ]; then cp config/crd/bases/*.yaml $(CHART)/crds/; fi
+	controller-gen webhook paths=./internal/webhook/... output:webhook:dir=config/webhook
+	cp config/crd/bases/*.yaml $(CHART)/crds/
+	cp config/rbac/role.yaml $(CHART)/files/role.yaml
+	cp config/webhook/manifests.yaml $(CHART)/files/webhooks.yaml
 
 .PHONY: fmt
 fmt: ## Format the code.
@@ -74,7 +76,7 @@ check-fmt: ## Fail when a file is not formatted.
 
 .PHONY: check-drift
 check-drift: manifests generate ## Fail when the generated files are not committed.
-	git diff --exit-code -- api config $(CHART)/crds
+	git diff --exit-code -- api config $(CHART)
 
 .PHONY: check-leaks
 check-leaks: ## Fail when private identifiers slip into the tree.

@@ -1,0 +1,32 @@
+# Behind a TLS-intercepting proxy, pass its CA with --secret id=extra-ca,src=<bundle.pem> and the proxy with --build-arg HTTPS_PROXY=...
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
+WORKDIR /src
+ENV CGO_ENABLED=0
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=secret,id=extra-ca,required=false \
+    if [ -s /run/secrets/extra-ca ]; then export SSL_CERT_FILE=/run/secrets/extra-ca; fi; \
+    go mod download
+COPY api ./api
+COPY cmd ./cmd
+# The OpenAPI document that the admin API serves is embedded from here.
+COPY docs ./docs
+COPY internal ./internal
+ARG TARGETOS TARGETARCH
+ARG VERSION=dev
+# The module cache is a mount: it can be empty here although the layer above is cached, hence the same secret.
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build --mount=type=secret,id=extra-ca,required=false \
+    if [ -s /run/secrets/extra-ca ]; then export SSL_CERT_FILE=/run/secrets/extra-ca; fi; \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/gateway ./cmd/gateway
+
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="topology-gateway" \
+      org.opencontainers.image.description="Stateless, privacy-first LLM gateway with System 0 routing" \
+      org.opencontainers.image.source="https://github.com/TheUnixRoot/topology-gateway-operator" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$REVISION"
+COPY --from=build /out/gateway /gateway
+USER 65532:65532
+ENTRYPOINT ["/gateway"]

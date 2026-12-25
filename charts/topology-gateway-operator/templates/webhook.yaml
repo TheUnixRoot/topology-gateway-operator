@@ -1,0 +1,101 @@
+{{- /* files/webhooks.yaml is a copy of config/webhook/manifests.yaml; charts/chart_test.go fails when they differ. */ -}}
+{{- if .Values.webhook.enabled }}
+{{- $certManager := .Values.webhook.certManager }}
+{{- $service := include "tgo.webhookService" . }}
+{{- if not (or $certManager.enabled .Values.webhook.caBundle) }}
+{{- fail "webhook.caBundle is required when webhook.certManager.enabled is false" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $service }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tgo.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "tgo.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: webhook
+{{- if $certManager.enabled }}
+{{- if not $certManager.issuerRef.name }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $service }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tgo.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $service }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tgo.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "tgo.webhookSecret" . }}
+  dnsNames:
+    - {{ $service }}.{{ .Release.Namespace }}.svc
+    - {{ $service }}.{{ .Release.Namespace }}.svc.cluster.local
+  duration: {{ $certManager.duration }}
+  renewBefore: {{ $certManager.renewBefore }}
+  privateKey:
+    rotationPolicy: Always
+  issuerRef:
+    {{- if $certManager.issuerRef.name }}
+    {{- toYaml $certManager.issuerRef | nindent 4 }}
+    {{- else }}
+    name: {{ $service }}
+    kind: Issuer
+    {{- end }}
+{{- end }}
+{{- range $doc := splitList "\n---" (printf "\n%s" (.Files.Get "files/webhooks.yaml")) }}
+{{- $config := fromYaml $doc }}
+{{- if $config.webhooks }}
+---
+apiVersion: {{ $config.apiVersion }}
+kind: {{ $config.kind }}
+metadata:
+  name: {{ include "tgo.clusterName" $ }}
+  labels:
+    {{- include "tgo.labels" $ | nindent 4 }}
+  {{- if $certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ $.Release.Namespace }}/{{ $service }}
+  {{- end }}
+webhooks:
+  {{- range $config.webhooks }}
+  - name: {{ .name }}
+    admissionReviewVersions: {{ toJson .admissionReviewVersions }}
+    sideEffects: {{ .sideEffects }}
+    failurePolicy: {{ $.Values.webhook.failurePolicy }}
+    timeoutSeconds: {{ $.Values.webhook.timeoutSeconds }}
+    clientConfig:
+      service:
+        name: {{ $service }}
+        namespace: {{ $.Release.Namespace }}
+        path: {{ .clientConfig.service.path }}
+      {{- if not $certManager.enabled }}
+      caBundle: {{ $.Values.webhook.caBundle | nospace }}
+      {{- end }}
+    rules:
+      {{- toYaml .rules | nindent 6 }}
+    {{- with $.Values.watchNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: {{ toJson . }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

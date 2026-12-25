@@ -1,0 +1,252 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: mutating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-domain
+  failurePolicy: Fail
+  name: mdomain.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - domains
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-factualcard
+  failurePolicy: Fail
+  name: mfactualcard.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - factualcards
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-guardpolicy
+  failurePolicy: Fail
+  name: mguardpolicy.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - guardpolicies
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-inferencebackend
+  failurePolicy: Fail
+  name: minferencebackend.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - inferencebackends
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-loraadapter
+  failurePolicy: Fail
+  name: mloraadapter.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - loraadapters
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-topologygateway
+  failurePolicy: Fail
+  name: mtopologygateway.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - topologygateways
+  sideEffects: None
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-domain
+  failurePolicy: Fail
+  name: vdomain.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - domains
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-factualcard
+  failurePolicy: Fail
+  name: vfactualcard.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - factualcards
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-guardpolicy
+  failurePolicy: Fail
+  name: vguardpolicy.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - guardpolicies
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-inferencebackend
+  failurePolicy: Fail
+  name: vinferencebackend.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - inferencebackends
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-loraadapter
+  failurePolicy: Fail
+  name: vloraadapter.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - loraadapters
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-topologygateway
+  failurePolicy: Fail
+  name: vtopologygateway.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - topologygateways
+  sideEffects: None

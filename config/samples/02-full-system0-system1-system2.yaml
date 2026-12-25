@@ -1,0 +1,289 @@
+# The whole system in one namespace:
+#   System 0  semantic routing, cards, guard and tier selection, decided in the gateway without any language model
+#   System 1  fast calibrated decisions (/v1/systemone)
+#   System 2  chat and vision models in two tiers with failover, image generation and off-peak batch work
+#
+# Omitted selectors select every object of the namespace, so give each gateway a namespace of its own or use labels.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: backend-tokens
+stringData:
+  frontier: replace-me-frontier-token
+  images: replace-me-images-token
+  decisions: replace-me-decisions-token
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gateway-keys
+stringData:
+  # Keys accepted from clients, one per line: keep the old one next to the new one while you rotate.
+  api-keys: |
+    replace-me-client-key
+  admin-key: replace-me-admin-key
+---
+# Inside the trust boundary: the only kind of backend that may see special-category data.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: local-llm
+spec:
+  baseURL: http://vllm.inference.svc.cluster.local:8000/v1
+  auth:
+    mode: none
+  local: true
+  tier: base
+  capabilities: [chat, vision, batch]
+  models:
+    chat: example-local-chat
+    vision: example-local-vision
+  batch:
+    mode: offpeak-window
+    windowUTC: "00:30-08:30"
+    maxConcurrency: 4
+    retentionHours: 72
+  timeoutSeconds: 60
+  circuitBreaker:
+    failureThreshold: 3
+    openDurationSeconds: 30
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: local-embeddings
+spec:
+  baseURL: http://embeddings.inference.svc.cluster.local:8080/v1
+  auth:
+    mode: none
+  local: true
+  capabilities: [embeddings]
+  models:
+    embeddings: example-multilingual-embeddings
+  timeoutSeconds: 10
+---
+# Hard requests go here, and everything else when local-llm is down.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: frontier-llm
+spec:
+  baseURL: https://llm.example.com/v1
+  auth:
+    mode: secret
+    tokenSecretRef: {name: backend-tokens, key: frontier}
+  tier: xl
+  capabilities: [chat, vision, batch]
+  models:
+    chat: example-frontier-chat
+    vision: example-frontier-chat
+  batch:
+    mode: provider-batch-api
+    providerEndpoint: /batches
+    discountFactor: 0.5
+  pricing:
+    inputPer1M: 3
+    cachedPer1M: 0.3
+    outputPer1M: 15
+  timeoutSeconds: 120
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: image-studio
+spec:
+  baseURL: https://images.example.com/v1
+  auth:
+    tokenSecretRef: {name: backend-tokens, key: images}
+  capabilities: [diffusion]
+  models:
+    diffusion: example-diffusion
+  diffusion:
+    endpoint: /images/generations
+    defaultSize: 1024x1024
+    maxSteps: 28
+  timeoutSeconds: 180
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: system-one
+spec:
+  baseURL: https://decisions.example.com/v1
+  auth:
+    tokenSecretRef: {name: backend-tokens, key: decisions}
+  tier: s
+  capabilities: [decision]
+  models:
+    decision: example-system-one
+  decision:
+    endpoint: /systemone
+    timeoutSeconds: 5
+  pricing:
+    decisionPer1KCalls: 0.2
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: LoRAAdapter
+metadata:
+  name: support-tone
+spec:
+  backendRef: local-llm
+  adapterName: support-tone-v3
+  injectionMode: header
+  headerName: X-LoRA-Adapter
+  version: "3.1.0"
+  fallbackPolicy: base-model
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: Domain
+metadata:
+  name: customer-support
+spec:
+  description: Customer questions about orders, invoices, payments, refunds, parcels and deliveries.
+  keywords: [order, customer, invoice, refund, parcel, delivery]
+  examples:
+    - I was charged twice on my invoice and I want a refund
+    - Where is the parcel of my order, the delivery is late
+    - The customer wants to change the delivery address of an order
+  preferredTier: base
+  loraAdapterRef: support-tone
+  systemPrompt: You help customers of an online shop. Be brief, polite and concrete.
+  subdomains:
+    - name: billing
+      description: Invoices, charges, payments and refunds.
+      keywords: [invoice, refund, charged, payment]
+      examples:
+        - I was charged twice on my invoice
+        - When do I get the refund of my payment
+      systemPrompt: Never promise a refund date that is not in the facts you were given.
+    - name: shipping
+      description: Parcels, carriers, tracking and delivery dates.
+      keywords: [parcel, delivery, tracking, carrier]
+      examples:
+        - Where is my parcel
+        - The tracking of the carrier says the delivery is late
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: Domain
+metadata:
+  name: platform-engineering
+spec:
+  description: Kubernetes clusters, containers, deployments, networking and incident analysis.
+  keywords: [kubernetes, pod, container, deployment, ingress, helm]
+  examples:
+    - The pod of my Kubernetes deployment is in CrashLoopBackOff
+    - Write a Helm chart for a container with an ingress
+    - Why does the Kubernetes service not reach the container
+  systemPrompt: You are a senior platform engineer. Prefer commands and manifests over prose.
+---
+# Stable facts first: the prefix is identical for every request, so prompt caches of the backends keep working.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: FactualCard
+metadata:
+  name: company-facts
+spec:
+  scope:
+    domains: ["*"]
+  trigger:
+    mode: always
+  placement:
+    slot: system-prefix
+    priority: 10
+    maxTokenBudget: 200
+  content: |
+    Example Shop sells office furniture in the European Union.
+    Support hours are Monday to Friday, 09:00 to 17:00 CET.
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: FactualCard
+metadata:
+  name: refund-policy
+spec:
+  scope:
+    domains: [customer-support]
+    subdomains: [billing]
+    executionModes: [live, batch]
+  trigger:
+    mode: hybrid
+    keywords: [refund, money back, charged twice]
+    examples:
+      - I want a refund for a duplicated charge
+      - How long does a refund take
+    minScore: 0.72
+  placement:
+    slot: system-suffix
+    priority: 50
+    maxTokenBudget: 300
+  content: |
+    Refunds are paid to the original payment method within 14 days after the return is received.
+    Duplicated charges are refunded without a return.
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: GuardPolicy
+metadata:
+  name: eu-gdpr
+spec:
+  failMode: closed
+  pii:
+    redact: true
+    rehydrateResponse: true
+    skipForLocalBackends: false
+  art9:
+    block: true
+    threshold: 0.7
+    # Serve special-category data with local backends instead of answering 451. It never reaches a remote one.
+    allowOnLocalBackends: true
+    extraRules:
+      - {category: HEALTH, term: insulin pump, weight: 0.9}
+  finops:
+    maxReqCostUSD: 0.5
+  loopGuard:
+    maxToolRepeats: 5
+    maxIdenticalRequests: 5
+    windowSeconds: 60
+    detectTextStreamLoops: true
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TopologyGateway
+metadata:
+  name: full-system
+spec:
+  replicas: 2
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 512Mi}
+  backends:
+    - name: local-llm
+      priority: 1
+    - name: frontier-llm
+      priority: 2
+    - name: local-embeddings
+    - name: image-studio
+    - name: system-one
+  policyRef: eu-gdpr
+  routing:
+    mode: auto
+    embeddingBackendRef: local-embeddings
+    vsrEnabled: true
+    systemIdentityPrompt: You are the assistant of Example Shop.
+  endpoints:
+    chat: true
+    systemOne: true
+    images: true
+    batch:
+      enabled: true
+      offpeak:
+        enabled: true
+        schedule: "30 0 * * *"
+        storageSize: 1Gi
+  gatewayAuth:
+    enabled: true
+    apiKeySecretRef: {name: gateway-keys, key: api-keys}
+  adminAPI:
+    authSecretRef: {name: gateway-keys, key: admin-key}
+  pdb:
+    enabled: true
+    minAvailable: 1
+  networkPolicy:
+    enabled: true
+    allowExternalEgress: true

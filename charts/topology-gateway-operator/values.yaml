@@ -1,0 +1,98 @@
+# Default values of topology-gateway-operator. values.schema.json rejects unknown keys, so a typo fails the installation.
+
+# -- Overrides the chart name used in object names.
+nameOverride: ""
+# -- Overrides the full name of every object of the release.
+fullnameOverride: ""
+# -- Labels added to every object.
+commonLabels: {}
+
+# -- Operator replicas. Leader election keeps exactly one of them active.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/theunixroot/topology-gateway-operator
+  # -- Defaults to the appVersion of the chart. Ignored when digest is set.
+  tag: ""
+  # -- Pin by digest, for example "sha256:...".
+  digest: ""
+  pullPolicy: IfNotPresent
+# -- Names of image pull Secrets for the operator pod.
+imagePullSecrets: []
+
+# -- Data-plane image used by gateways that do not choose one (--default-gateway-image).
+gatewayImage:
+  repository: ghcr.io/theunixroot/topology-gateway
+  tag: ""
+  digest: ""
+
+# -- Namespaces to watch. Empty watches the whole cluster with a ClusterRole; otherwise the operator gets one Role per listed
+# namespace and no cluster-wide permission. The namespaces must exist.
+watchNamespaces: []
+
+serviceAccount:
+  create: true
+  # -- Defaults to the full name of the release.
+  name: ""
+  # -- For example a workload identity.
+  annotations: {}
+
+rbac:
+  # -- Create the roles and bindings.
+  create: true
+
+leaderElection:
+  enabled: true
+
+metrics:
+  # -- Create a Service for the metrics of the operator. The metrics hold no request data.
+  service:
+    enabled: true
+    port: 8080
+    annotations: {}
+  serviceMonitor:
+    # -- Requires the CRDs of the Prometheus Operator and metrics.service.enabled.
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    # -- Labels the Prometheus instance selects on.
+    labels: {}
+
+webhook:
+  # -- Admission webhooks: they report invalid references at apply time instead of in the status. Off by default because they
+  # need a certificate.
+  enabled: false
+  # -- Fail rejects writes while the operator is down, Ignore lets them through.
+  failurePolicy: Fail
+  timeoutSeconds: 10
+  certManager:
+    # -- Issue the certificate with cert-manager. When false, set existingSecret and caBundle.
+    enabled: true
+    # -- Existing issuer, for example {name: my-ca, kind: ClusterIssuer}. Empty creates a self-signed Issuer.
+    issuerRef: {}
+    duration: 2160h
+    renewBefore: 720h
+  # -- Secret of type kubernetes.io/tls valid for <fullname>-webhook.<namespace>.svc, without cert-manager.
+  existingSecret: ""
+  # -- Base64 PEM bundle that signed existingSecret.
+  caBundle: ""
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# -- Extra command-line arguments of the operator.
+extraArgs: []
+# -- Extra environment variables, as in a container spec.
+extraEnv: []
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+terminationGracePeriodSeconds: 20
