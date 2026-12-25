@@ -134,7 +134,8 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: minReplicas must not exceed maxReplicas
-                  rule: self.minReplicas <= self.maxReplicas
+                  rule: '!has(self.minReplicas) || !has(self.maxReplicas) || self.minReplicas
+                    <= self.maxReplicas'
               backends:
                 description: Backends available to this gateway.
                 items:

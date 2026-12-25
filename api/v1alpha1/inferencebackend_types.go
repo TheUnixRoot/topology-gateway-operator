@@ -171,10 +171,8 @@ type InferenceBackendSpec struct {
 	// +kubebuilder:validation:Pattern=`^https?://[^\s/?#@]+(/[^\s?#]*)?$`
 	// +kubebuilder:validation:MaxLength=2048
 	BaseURL string `json:"baseURL"`
-	// Auth against the backend.
-	// +kubebuilder:default={mode: secret}
-	// +optional
-	Auth BackendAuth `json:"auth,omitempty"`
+	// Auth against the backend. Required, so that a backend without credentials says so with mode "none".
+	Auth BackendAuth `json:"auth"`
 	// Local marks a backend that stays inside the trust boundary: it may serve GDPR Art. 9 traffic when the GuardPolicy allows it.
 	// +optional
 	Local bool `json:"local,omitempty"`

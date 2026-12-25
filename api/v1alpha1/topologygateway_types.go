@@ -181,7 +181,7 @@ type GatewayService struct {
 }
 
 // GatewayAutoscaling configures the HorizontalPodAutoscaler.
-// +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
+// +kubebuilder:validation:XValidation:rule="!has(self.minReplicas) || !has(self.maxReplicas) || self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
 type GatewayAutoscaling struct {
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`

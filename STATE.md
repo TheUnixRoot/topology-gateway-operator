@@ -8,7 +8,7 @@ Resume here: read this file, continue with the first milestone that is not done.
 | H1 `internal/guard` | done |
 | H2 `router`, `vsr`, `cards`, `upstream` | done |
 | H3 Data plane, batch, admin API | done |
-| H4 API types, CRDs, RBAC | in progress (types and CRDs generated) |
+| H4 API types, CRDs, RBAC | done |
 | H5 Reconcilers, webhooks, operator | in progress |
 | H6 envtest suite | pending |
 | H7 Images, chart, samples, CI, kind e2e | in progress |

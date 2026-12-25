@@ -64,9 +64,8 @@ spec:
             description: InferenceBackendSpec describes one OpenAI-compatible endpoint.
             properties:
               auth:
-                default:
-                  mode: secret
-                description: Auth against the backend.
+                description: Auth against the backend. Required, so that a backend
+                  without credentials says so with mode "none".
                 properties:
                   mode:
                     default: secret
@@ -285,6 +284,7 @@ spec:
                 minimum: 1
                 type: integer
             required:
+            - auth
             - baseURL
             - capabilities
             type: object
