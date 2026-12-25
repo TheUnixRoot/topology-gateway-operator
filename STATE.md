@@ -10,7 +10,7 @@ Resume here: read this file, continue with the first milestone that is not done.
 | H3 Data plane, batch, admin API | done |
 | H4 API types, CRDs, RBAC | done |
 | H5 Reconcilers, webhooks, operator | done |
-| H6 envtest suite | pending |
+| H6 envtest suite | done |
 | H7 Images, chart, samples, CI, kind e2e | in progress |
 | H8 Adversarial review, README, DONE.flag | pending |
 
