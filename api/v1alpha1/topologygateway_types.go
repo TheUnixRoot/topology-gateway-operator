@@ -135,19 +135,129 @@ type GatewayEndpoints struct {
 	// +kubebuilder:default=true
 	// +optional
 	Images *bool `json:"images,omitempty"`
+	// Responses exposes the OpenAI Responses API, POST /v1/responses.
+	// +kubebuilder:default=true
+	// +optional
+	Responses *bool `json:"responses,omitempty"`
+	// Messages exposes the Anthropic Messages API, POST /v1/messages.
+	// +kubebuilder:default=true
+	// +optional
+	Messages *bool `json:"messages,omitempty"`
 	// +kubebuilder:default={}
 	// +optional
 	Batch BatchEndpoints `json:"batch,omitempty"`
 }
 
+// JWTAlgorithm that may sign a token. Symmetric algorithms and "none" do not exist here on purpose: the keys of a provider are public.
+// +kubebuilder:validation:Enum=RS256;RS384;RS512;PS256;PS384;PS512;ES256;ES384;ES512;EdDSA
+type JWTAlgorithm string
+
+// OIDCAuth accepts the JSON Web Tokens of an OpenID Connect provider. The pods verify them in memory: no Secret, database or call
+// per user.
+// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || (has(self.issuerURL) && size(self.issuerURL) > 0 && has(self.audience) && size(self.audience) > 0)",message="issuerURL and audience are required when oidc.enabled is true"
+type OIDCAuth struct {
+	// Enabled requires a valid token on the data-plane port, also when gatewayAuth.enabled is false.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// IssuerURL must equal the "iss" claim, character by character.
+	// +kubebuilder:validation:Pattern=`^(https?://[^\s?#@]+)?$`
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	IssuerURL string `json:"issuerURL,omitempty"`
+	// JWKSURL of the public keys. Empty finds it through /.well-known/openid-configuration of the issuer.
+	// +kubebuilder:validation:Pattern=`^(https?://[^\s#@]+)?$`
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	JWKSURL string `json:"jwksURL,omitempty"`
+	// Audience that the "aud" claim must contain.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	Audience string `json:"audience,omitempty"`
+	// AllowedAlgorithms of the signature.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=10
+	// +kubebuilder:default={"RS256","ES256","EdDSA"}
+	// +listType=set
+	// +optional
+	AllowedAlgorithms []JWTAlgorithm `json:"allowedAlgorithms,omitempty"`
+	// UsernameClaim names the user. "sub" is used when the token does not have it.
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:default=email
+	// +optional
+	UsernameClaim string `json:"usernameClaim,omitempty"`
+	// GroupsClaim holds the groups that TeamPolicies match. A dotted path such as realm_access.roles reaches a nested claim.
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:default=groups
+	// +optional
+	GroupsClaim string `json:"groupsClaim,omitempty"`
+	// JWKSRefreshSeconds is how often the keys are read again.
+	// +kubebuilder:validation:Minimum=30
+	// +kubebuilder:validation:Maximum=86400
+	// +kubebuilder:default=300
+	// +optional
+	JWKSRefreshSeconds int32 `json:"jwksRefreshSeconds,omitempty"`
+	// ClockSkewSeconds tolerated in "exp" and "nbf".
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=300
+	// +kubebuilder:default=30
+	// +optional
+	ClockSkewSeconds *int32 `json:"clockSkewSeconds,omitempty"`
+	// AllowAPIKeyFallback also accepts the keys of apiKeySecretRef.
+	// +optional
+	AllowAPIKeyFallback bool `json:"allowAPIKeyFallback,omitempty"`
+}
+
 // GatewayAuth protects the data-plane port.
-// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || (has(self.apiKeySecretRef) && has(self.apiKeySecretRef.name) && size(self.apiKeySecretRef.name) > 0)",message="apiKeySecretRef is required when gatewayAuth.enabled is true"
+// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || (has(self.oidc) && has(self.oidc.enabled) && self.oidc.enabled) || (has(self.apiKeySecretRef) && has(self.apiKeySecretRef.name) && size(self.apiKeySecretRef.name) > 0)",message="apiKeySecretRef is required when gatewayAuth.enabled is true"
+// +kubebuilder:validation:XValidation:rule="!has(self.oidc) || !has(self.oidc.enabled) || !self.oidc.enabled || !has(self.oidc.allowAPIKeyFallback) || !self.oidc.allowAPIKeyFallback || (has(self.apiKeySecretRef) && has(self.apiKeySecretRef.name) && size(self.apiKeySecretRef.name) > 0)",message="apiKeySecretRef is required when oidc.allowAPIKeyFallback is true"
 type GatewayAuth struct {
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
-	// APIKeySecretRef holds the accepted bearer keys, one per line.
+	// APIKeySecretRef holds the accepted bearer keys, one per line. With OIDC they only open the port when oidc.allowAPIKeyFallback is
+	// set, and the off-peak store needs them in any case: they are what it shares with the gateway.
 	// +optional
 	APIKeySecretRef *OptionalSecretKeyRef `json:"apiKeySecretRef,omitempty"`
+	// OIDC is single sign-on with the identity provider of the company.
+	// +optional
+	OIDC *OIDCAuth `json:"oidc,omitempty"`
+}
+
+// MetricsUnavailablePolicy says what happens to budgets that cannot be evaluated.
+// +kubebuilder:validation:Enum=keep-last;allow;degrade-to-local
+type MetricsUnavailablePolicy string
+
+const (
+	MetricsKeepLast       MetricsUnavailablePolicy = "keep-last"
+	MetricsAllow          MetricsUnavailablePolicy = "allow"
+	MetricsDegradeToLocal MetricsUnavailablePolicy = "degrade-to-local"
+)
+
+// GatewayBudgets evaluates the budgets of the TeamPolicies from the cost metric of the pods in Prometheus.
+// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || (has(self.prometheusURL) && size(self.prometheusURL) > 0)",message="prometheusURL is required when budgets.enabled is true"
+type GatewayBudgets struct {
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// PrometheusURL is the base of the HTTP API of Prometheus, Mimir, Thanos or VictoriaMetrics.
+	// +kubebuilder:validation:Pattern=`^(https?://[^\s?#@]+)?$`
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	PrometheusURL string `json:"prometheusURL,omitempty"`
+	// AuthSecretRef holds a bearer token for it.
+	// +optional
+	AuthSecretRef *OptionalSecretKeyRef `json:"authSecretRef,omitempty"`
+	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=3600
+	// +kubebuilder:default=30
+	// +optional
+	EvaluationIntervalSeconds int32 `json:"evaluationIntervalSeconds,omitempty"`
+	// UseRecordingRule reads topology_gateway_team_cost_usd_1h, which the PrometheusRule of the chart records, instead of the metric.
+	// +optional
+	UseRecordingRule bool `json:"useRecordingRule,omitempty"`
+	// OnMetricsUnavailable: "keep-last" goes on with the last known decision, "allow" lifts the limits, "degrade-to-local" only leaves
+	// the local backends.
+	// +kubebuilder:default=keep-last
+	// +optional
+	OnMetricsUnavailable MetricsUnavailablePolicy `json:"onMetricsUnavailable,omitempty"`
 }
 
 // AdminAPI configures the headless admin port.
@@ -233,9 +343,13 @@ type GatewayMetrics struct {
 	// ServiceMonitor creates a ServiceMonitor when the Prometheus Operator CRD is installed.
 	// +optional
 	ServiceMonitor bool `json:"serviceMonitor,omitempty"`
+	// IncludeUserLabel adds the user to topology_gateway_cost_usd_total. That is personal data in Prometheus and one series per user.
+	// +optional
+	IncludeUserLabel bool `json:"includeUserLabel,omitempty"`
 }
 
 // TopologyGatewaySpec is the desired state of a gateway.
+// +kubebuilder:validation:XValidation:rule="!has(self.gatewayAuth) || !has(self.gatewayAuth.oidc) || !has(self.gatewayAuth.oidc.enabled) || !self.gatewayAuth.oidc.enabled || !has(self.endpoints) || !has(self.endpoints.batch) || !has(self.endpoints.batch.enabled) || !self.endpoints.batch.enabled || !has(self.endpoints.batch.offpeak) || !has(self.endpoints.batch.offpeak.enabled) || !self.endpoints.batch.offpeak.enabled || (has(self.gatewayAuth.apiKeySecretRef) && has(self.gatewayAuth.apiKeySecretRef.name) && size(self.gatewayAuth.apiKeySecretRef.name) > 0)",message="with oidc, endpoints.batch.offpeak needs gatewayAuth.apiKeySecretRef: the key protects the task store"
 type TopologyGatewaySpec struct {
 	// Replicas of the stateless data plane. Ignored while autoscaling is enabled.
 	// +kubebuilder:validation:Minimum=0
@@ -267,6 +381,12 @@ type TopologyGatewaySpec struct {
 	// LoRASelector picks LoRAAdapters, in addition to the ones referenced by the selected Domains.
 	// +optional
 	LoRASelector *metav1.LabelSelector `json:"loraSelector,omitempty"`
+	// TeamPolicySelector picks the TeamPolicies of the namespace. Omitted or empty selects all of them.
+	// +optional
+	TeamPolicySelector *metav1.LabelSelector `json:"teamPolicySelector,omitempty"`
+	// Budgets enforces the budgets of the TeamPolicies.
+	// +optional
+	Budgets *GatewayBudgets `json:"budgets,omitempty"`
 	// +kubebuilder:default={}
 	// +optional
 	Routing GatewayRouting `json:"routing,omitempty"`
@@ -318,6 +438,8 @@ type TopologyGatewayStatus struct {
 	ResolvedCards int32 `json:"resolvedCards,omitempty"`
 	// +optional
 	ResolvedLoRAs int32 `json:"resolvedLoRAs,omitempty"`
+	// +optional
+	ResolvedTeams int32 `json:"resolvedTeams,omitempty"`
 	// RoutingMode in effect: "semantic" when an embeddings backend is available, otherwise "lexical".
 	// +optional
 	RoutingMode string `json:"routingMode,omitempty"`

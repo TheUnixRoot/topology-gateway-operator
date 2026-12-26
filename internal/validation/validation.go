@@ -117,13 +117,18 @@ func InferenceBackend(b *v1alpha1.InferenceBackend) (errs field.ErrorList) {
 		}
 	}
 	errs = append(errs, tier(spec.Child("tier"), s.Tier)...)
+	errs = append(errs, enum(spec.Child("protocol"), s.Protocol, v1alpha1.ProtocolOpenAI, v1alpha1.ProtocolAnthropic)...)
 	caps := spec.Child("capabilities")
 	if len(s.Capabilities) == 0 {
 		errs = append(errs, field.Required(caps, "at least one capability is required"))
 	}
 	for i, c := range s.Capabilities {
 		errs = append(errs, enum(caps.Index(i), c, v1alpha1.CapabilityChat, v1alpha1.CapabilityVision, v1alpha1.CapabilityDiffusion,
-			v1alpha1.CapabilityEmbeddings, v1alpha1.CapabilityDecision, v1alpha1.CapabilityBatch)...)
+			v1alpha1.CapabilityEmbeddings, v1alpha1.CapabilityDecision, v1alpha1.CapabilityBatch,
+			v1alpha1.CapabilityResponses, v1alpha1.CapabilityMessages)...)
+		if s.Protocol == v1alpha1.ProtocolAnthropic && c != v1alpha1.CapabilityMessages && c != v1alpha1.CapabilityVision {
+			errs = append(errs, field.Invalid(caps.Index(i), c, "a backend with protocol anthropic only serves messages and vision"))
+		}
 		if slices.Contains(s.Capabilities[:i], c) {
 			errs = append(errs, field.Duplicate(caps.Index(i), c))
 		}
@@ -190,7 +195,8 @@ func InferenceBackendWarnings(b *v1alpha1.InferenceBackend) (w []string) {
 		c     v1alpha1.Capability
 		model string
 	}{{v1alpha1.CapabilityChat, s.Models.Chat}, {v1alpha1.CapabilityVision, s.Models.Vision + s.Models.Chat}, {v1alpha1.CapabilityDiffusion, s.Models.Diffusion},
-		{v1alpha1.CapabilityEmbeddings, s.Models.Embeddings}, {v1alpha1.CapabilityDecision, s.Models.Decision}} {
+		{v1alpha1.CapabilityEmbeddings, s.Models.Embeddings}, {v1alpha1.CapabilityDecision, s.Models.Decision},
+		{v1alpha1.CapabilityResponses, s.Models.Responses + s.Models.Chat}, {v1alpha1.CapabilityMessages, s.Models.Messages + s.Models.Chat}} {
 		if x.model == "" && slices.Contains(s.Capabilities, x.c) {
 			w = append(w, fmt.Sprintf("spec.models.%s is empty although the backend has that capability", x.c))
 		}
@@ -406,9 +412,20 @@ func TopologyGateway(g *v1alpha1.TopologyGateway) (errs field.ErrorList) {
 	}
 	ap := spec.Child("gatewayAuth", "apiKeySecretRef")
 	errs = append(errs, optionalSecretKey(ap, s.GatewayAuth.APIKeySecretRef)...)
-	if s.GatewayAuth.Enabled && (s.GatewayAuth.APIKeySecretRef == nil || s.GatewayAuth.APIKeySecretRef.Name == "") {
-		errs = append(errs, field.Required(ap, "required when gatewayAuth.enabled is true"))
+	if !s.GatewayAuth.APIKeySecretRef.IsSet() {
+		o := s.GatewayAuth.OIDC
+		oidc := o != nil && o.Enabled
+		switch {
+		case oidc && o.AllowAPIKeyFallback:
+			errs = append(errs, field.Required(ap, "required when oidc.allowAPIKeyFallback is true"))
+		case oidc && s.Endpoints.Batch.Enabled && off.Enabled:
+			errs = append(errs, field.Required(ap, "required for the off-peak store when oidc.enabled is true"))
+		case s.GatewayAuth.Enabled && !oidc && (s.GatewayAuth.APIKeySecretRef == nil || s.GatewayAuth.APIKeySecretRef.Name == ""):
+			errs = append(errs, field.Required(ap, "required when gatewayAuth.enabled is true"))
+		}
 	}
+	errs = append(errs, oidcAuth(spec.Child("gatewayAuth", "oidc"), s.GatewayAuth.OIDC)...)
+	errs = append(errs, budgets(spec.Child("budgets"), s.Budgets)...)
 	errs = append(errs, optionalSecretKey(spec.Child("adminAPI", "authSecretRef"), s.AdminAPI.AuthSecretRef)...)
 	for i, o := range s.AdminAPI.CORSOrigins {
 		if !originRE.MatchString(o) {
@@ -433,13 +450,122 @@ func TopologyGateway(g *v1alpha1.TopologyGateway) (errs field.ErrorList) {
 	return errs
 }
 
+func plainURL(p *field.Path, v string, query bool) field.ErrorList {
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+		(!query && (u.RawQuery != "" || u.ForceQuery)) {
+		return field.ErrorList{field.Invalid(p, field.OmitValueType{}, "must be an http(s) URL without credentials, query or fragment")}
+	}
+	return nil
+}
+
+func oidcAuth(p *field.Path, o *v1alpha1.OIDCAuth) (errs field.ErrorList) {
+	if o == nil {
+		return nil
+	}
+	for i, a := range o.AllowedAlgorithms {
+		errs = append(errs, enum(p.Child("allowedAlgorithms").Index(i), string(a), config.JWTAlgorithms...)...)
+	}
+	errs = append(errs, between(p.Child("jwksRefreshSeconds"), o.JWKSRefreshSeconds, 30, 86400)...)
+	if o.ClockSkewSeconds != nil {
+		errs = append(errs, between(p.Child("clockSkewSeconds"), *o.ClockSkewSeconds, 0, 300)...)
+	}
+	if !o.Enabled {
+		return errs
+	}
+	if o.IssuerURL == "" {
+		errs = append(errs, field.Required(p.Child("issuerURL"), "required when oidc.enabled is true"))
+	} else {
+		errs = append(errs, plainURL(p.Child("issuerURL"), o.IssuerURL, false)...)
+	}
+	if o.JWKSURL != "" {
+		errs = append(errs, plainURL(p.Child("jwksURL"), o.JWKSURL, true)...)
+	}
+	if strings.TrimSpace(o.Audience) == "" {
+		errs = append(errs, field.Required(p.Child("audience"), "required when oidc.enabled is true"))
+	}
+	return errs
+}
+
+func budgets(p *field.Path, b *v1alpha1.GatewayBudgets) (errs field.ErrorList) {
+	if b == nil {
+		return nil
+	}
+	errs = append(errs, between(p.Child("evaluationIntervalSeconds"), b.EvaluationIntervalSeconds, 5, 3600)...)
+	errs = append(errs, enum(p.Child("onMetricsUnavailable"), b.OnMetricsUnavailable, v1alpha1.MetricsKeepLast, v1alpha1.MetricsAllow, v1alpha1.MetricsDegradeToLocal)...)
+	errs = append(errs, optionalSecretKey(p.Child("authSecretRef"), b.AuthSecretRef)...)
+	if !b.Enabled {
+		return errs
+	}
+	if b.PrometheusURL == "" {
+		return append(errs, field.Required(p.Child("prometheusURL"), "required when budgets.enabled is true"))
+	}
+	return append(errs, plainURL(p.Child("prometheusURL"), b.PrometheusURL, false)...)
+}
+
+// TeamPolicy checks a team policy whose defaults are filled.
+func TeamPolicy(t *v1alpha1.TeamPolicy) (errs field.ErrorList) {
+	s := &t.Spec
+	m := spec.Child("match")
+	if !s.Match.Default && len(s.Match.OIDCGroups) == 0 && len(s.Match.OIDCSubjects) == 0 {
+		errs = append(errs, field.Required(m, "set oidcGroups, oidcSubjects or default"))
+	}
+	errs = append(errs, nonBlank(m.Child("oidcGroups"), s.Match.OIDCGroups)...)
+	errs = append(errs, nonBlank(m.Child("oidcSubjects"), s.Match.OIDCSubjects)...)
+	if v := s.Priority; v != nil {
+		errs = append(errs, between(spec.Child("priority"), *v, 0, 1000000)...)
+	}
+	a := spec.Child("access")
+	if s.Access.MaxTier != "" {
+		errs = append(errs, tier(a.Child("maxTier"), s.Access.MaxTier)...)
+	}
+	for i, d := range s.Access.AllowedDomains {
+		errs = append(errs, objectName(a.Child("allowedDomains").Index(i), d)...)
+	}
+	for i, e := range s.Access.AllowedEndpoints {
+		errs = append(errs, enum(a.Child("allowedEndpoints").Index(i), string(e), config.EndpointNames...)...)
+	}
+	if v := s.Access.MaxReqCostUSD; v != nil && !(*v >= 0) {
+		errs = append(errs, field.Invalid(a.Child("maxReqCostUSD"), *v, "must not be negative"))
+	}
+	b := s.Budget
+	if b == nil {
+		return errs
+	}
+	p := spec.Child("budget")
+	errs = append(errs, enum(p.Child("window"), b.Window, "24h", "7d", "30d")...)
+	if b.Enabled && !(b.LimitUSD > 0) {
+		errs = append(errs, field.Invalid(p.Child("limitUSD"), b.LimitUSD, "must be greater than 0 when budget.enabled is true"))
+	}
+	errs = append(errs, between(p.Child("softThresholdPct"), b.SoftThresholdPct, 1, 99)...)
+	errs = append(errs, between(p.Child("hardThresholdPct"), b.HardThresholdPct, 1, 1000)...)
+	if b.HardThresholdPct < b.SoftThresholdPct {
+		errs = append(errs, field.Invalid(p.Child("hardThresholdPct"), b.HardThresholdPct, "must not be lower than softThresholdPct"))
+	}
+	errs = append(errs, enum(p.Child("softAction"), b.SoftAction, v1alpha1.SoftActionDowngrade, v1alpha1.SoftActionLocalOnly, v1alpha1.SoftActionAlertOnly)...)
+	errs = append(errs, enum(p.Child("hardAction"), b.HardAction, v1alpha1.HardActionBlock, v1alpha1.HardActionLocalOnly)...)
+	return append(errs, tier(p.Child("softMaxTier"), b.SoftMaxTier)...)
+}
+
 // TopologyGatewayWarnings reports settings that are legal but rarely intended.
 func TopologyGatewayWarnings(g *v1alpha1.TopologyGateway) (w []string) {
 	s := &g.Spec
 	if ref := s.Routing.EmbeddingBackendRef; ref != "" && !slices.ContainsFunc(s.Backends, func(b v1alpha1.GatewayBackendRef) bool { return b.Name == ref }) {
 		w = append(w, "spec.routing.embeddingBackendRef is not one of spec.backends: the gateway will route lexically")
 	}
-	if !s.GatewayAuth.Enabled && s.Service.Type != corev1.ServiceTypeClusterIP {
+	oidc := s.GatewayAuth.OIDC != nil && s.GatewayAuth.OIDC.Enabled
+	if o := s.GatewayAuth.OIDC; oidc {
+		if strings.HasPrefix(o.IssuerURL, "http://") || strings.HasPrefix(o.JWKSURL, "http://") {
+			w = append(w, "spec.gatewayAuth.oidc uses plain http: whoever controls the network can replace the keys and sign any token")
+		}
+		if s.GatewayAuth.APIKeySecretRef.IsSet() && !o.AllowAPIKeyFallback {
+			w = append(w, "spec.gatewayAuth.apiKeySecretRef does not open the gateway while oidc.allowAPIKeyFallback is false")
+		}
+	}
+	if b := s.Budgets; b != nil && b.Enabled && b.AuthSecretRef.IsSet() && strings.HasPrefix(b.PrometheusURL, "http://") {
+		w = append(w, "spec.budgets.prometheusURL uses plain http: the token travels unencrypted")
+	}
+	if !s.GatewayAuth.Enabled && !oidc && s.Service.Type != corev1.ServiceTypeClusterIP {
 		w = append(w, "spec.gatewayAuth is disabled on a Service reachable from outside the cluster")
 	}
 	if !s.AdminAPI.AuthSecretRef.IsSet() && s.Service.Type != corev1.ServiceTypeClusterIP {

@@ -162,6 +162,60 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              budgets:
+                description: Budgets enforces the budgets of the TeamPolicies.
+                properties:
+                  authSecretRef:
+                    description: AuthSecretRef holds a bearer token for it.
+                    properties:
+                      key:
+                        description: Key inside the Secret.
+                        maxLength: 253
+                        pattern: ^[-._a-zA-Z0-9]*$
+                        type: string
+                      name:
+                        description: Name of the Secret.
+                        maxLength: 253
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: name and key must be set together
+                      rule: (!has(self.name) || size(self.name) == 0) == (!has(self.key)
+                        || size(self.key) == 0)
+                  enabled:
+                    type: boolean
+                  evaluationIntervalSeconds:
+                    default: 30
+                    format: int32
+                    maximum: 3600
+                    minimum: 5
+                    type: integer
+                  onMetricsUnavailable:
+                    default: keep-last
+                    description: |-
+                      OnMetricsUnavailable: "keep-last" goes on with the last known decision, "allow" lifts the limits, "degrade-to-local" only leaves
+                      the local backends.
+                    enum:
+                    - keep-last
+                    - allow
+                    - degrade-to-local
+                    type: string
+                  prometheusURL:
+                    description: PrometheusURL is the base of the HTTP API of Prometheus,
+                      Mimir, Thanos or VictoriaMetrics.
+                    maxLength: 2048
+                    pattern: ^(https?://[^\s?#@]+)?$
+                    type: string
+                  useRecordingRule:
+                    description: UseRecordingRule reads topology_gateway_team_cost_usd_1h,
+                      which the PrometheusRule of the chart records, instead of the
+                      metric.
+                    type: boolean
+                type: object
+                x-kubernetes-validations:
+                - message: prometheusURL is required when budgets.enabled is true
+                  rule: '!has(self.enabled) || !self.enabled || (has(self.prometheusURL)
+                    && size(self.prometheusURL) > 0)'
               domainSelector:
                 description: DomainSelector picks the Domains of the namespace. Omitted
                   or empty selects all of them.
@@ -252,6 +306,16 @@ spec:
                   images:
                     default: true
                     type: boolean
+                  messages:
+                    default: true
+                    description: Messages exposes the Anthropic Messages API, POST
+                      /v1/messages.
+                    type: boolean
+                  responses:
+                    default: true
+                    description: Responses exposes the OpenAI Responses API, POST
+                      /v1/responses.
+                    type: boolean
                   systemOne:
                     default: true
                     type: boolean
@@ -308,8 +372,9 @@ spec:
                 description: GatewayAuth protects the data-plane port.
                 properties:
                   apiKeySecretRef:
-                    description: APIKeySecretRef holds the accepted bearer keys, one
-                      per line.
+                    description: |-
+                      APIKeySecretRef holds the accepted bearer keys, one per line. With OIDC they only open the port when oidc.allowAPIKeyFallback is
+                      set, and the off-peak store needs them in any case: they are what it shares with the gateway.
                     properties:
                       key:
                         description: Key inside the Secret.
@@ -327,13 +392,109 @@ spec:
                         || size(self.key) == 0)
                   enabled:
                     type: boolean
+                  oidc:
+                    description: OIDC is single sign-on with the identity provider
+                      of the company.
+                    properties:
+                      allowAPIKeyFallback:
+                        description: AllowAPIKeyFallback also accepts the keys of
+                          apiKeySecretRef.
+                        type: boolean
+                      allowedAlgorithms:
+                        default:
+                        - RS256
+                        - ES256
+                        - EdDSA
+                        description: AllowedAlgorithms of the signature.
+                        items:
+                          description: 'JWTAlgorithm that may sign a token. Symmetric
+                            algorithms and "none" do not exist here on purpose: the
+                            keys of a provider are public.'
+                          enum:
+                          - RS256
+                          - RS384
+                          - RS512
+                          - PS256
+                          - PS384
+                          - PS512
+                          - ES256
+                          - ES384
+                          - ES512
+                          - EdDSA
+                          type: string
+                        maxItems: 10
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                      audience:
+                        description: Audience that the "aud" claim must contain.
+                        maxLength: 512
+                        type: string
+                      clockSkewSeconds:
+                        default: 30
+                        description: ClockSkewSeconds tolerated in "exp" and "nbf".
+                        format: int32
+                        maximum: 300
+                        minimum: 0
+                        type: integer
+                      enabled:
+                        description: Enabled requires a valid token on the data-plane
+                          port, also when gatewayAuth.enabled is false.
+                        type: boolean
+                      groupsClaim:
+                        default: groups
+                        description: GroupsClaim holds the groups that TeamPolicies
+                          match. A dotted path such as realm_access.roles reaches
+                          a nested claim.
+                        maxLength: 256
+                        type: string
+                      issuerURL:
+                        description: IssuerURL must equal the "iss" claim, character
+                          by character.
+                        maxLength: 2048
+                        pattern: ^(https?://[^\s?#@]+)?$
+                        type: string
+                      jwksRefreshSeconds:
+                        default: 300
+                        description: JWKSRefreshSeconds is how often the keys are
+                          read again.
+                        format: int32
+                        maximum: 86400
+                        minimum: 30
+                        type: integer
+                      jwksURL:
+                        description: JWKSURL of the public keys. Empty finds it through
+                          /.well-known/openid-configuration of the issuer.
+                        maxLength: 2048
+                        pattern: ^(https?://[^\s#@]+)?$
+                        type: string
+                      usernameClaim:
+                        default: email
+                        description: UsernameClaim names the user. "sub" is used when
+                          the token does not have it.
+                        maxLength: 256
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: issuerURL and audience are required when oidc.enabled
+                        is true
+                      rule: '!has(self.enabled) || !self.enabled || (has(self.issuerURL)
+                        && size(self.issuerURL) > 0 && has(self.audience) && size(self.audience)
+                        > 0)'
                 type: object
                 x-kubernetes-validations:
                 - message: apiKeySecretRef is required when gatewayAuth.enabled is
                     true
-                  rule: '!has(self.enabled) || !self.enabled || (has(self.apiKeySecretRef)
+                  rule: '!has(self.enabled) || !self.enabled || (has(self.oidc) &&
+                    has(self.oidc.enabled) && self.oidc.enabled) || (has(self.apiKeySecretRef)
                     && has(self.apiKeySecretRef.name) && size(self.apiKeySecretRef.name)
                     > 0)'
+                - message: apiKeySecretRef is required when oidc.allowAPIKeyFallback
+                    is true
+                  rule: '!has(self.oidc) || !has(self.oidc.enabled) || !self.oidc.enabled
+                    || !has(self.oidc.allowAPIKeyFallback) || !self.oidc.allowAPIKeyFallback
+                    || (has(self.apiKeySecretRef) && has(self.apiKeySecretRef.name)
+                    && size(self.apiKeySecretRef.name) > 0)'
               image:
                 default: {}
                 description: GatewayImage selects the data-plane image.
@@ -412,6 +573,10 @@ spec:
                   enabled:
                     default: true
                     description: Enabled adds the prometheus.io scrape annotations.
+                    type: boolean
+                  includeUserLabel:
+                    description: IncludeUserLabel adds the user to topology_gateway_cost_usd_total.
+                      That is personal data in Prometheus and one series per user.
                     type: boolean
                   serviceMonitor:
                     description: ServiceMonitor creates a ServiceMonitor when the
@@ -605,9 +770,66 @@ spec:
                     - LoadBalancer
                     type: string
                 type: object
+              teamPolicySelector:
+                description: TeamPolicySelector picks the TeamPolicies of the namespace.
+                  Omitted or empty selects all of them.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
             required:
             - backends
             type: object
+            x-kubernetes-validations:
+            - message: 'with oidc, endpoints.batch.offpeak needs gatewayAuth.apiKeySecretRef:
+                the key protects the task store'
+              rule: '!has(self.gatewayAuth) || !has(self.gatewayAuth.oidc) || !has(self.gatewayAuth.oidc.enabled)
+                || !self.gatewayAuth.oidc.enabled || !has(self.endpoints) || !has(self.endpoints.batch)
+                || !has(self.endpoints.batch.enabled) || !self.endpoints.batch.enabled
+                || !has(self.endpoints.batch.offpeak) || !has(self.endpoints.batch.offpeak.enabled)
+                || !self.endpoints.batch.offpeak.enabled || (has(self.gatewayAuth.apiKeySecretRef)
+                && has(self.gatewayAuth.apiKeySecretRef.name) && size(self.gatewayAuth.apiKeySecretRef.name)
+                > 0)'
           status:
             description: TopologyGatewayStatus is the observed state of a gateway.
               It never holds secret material.
@@ -699,6 +921,9 @@ spec:
                 format: int32
                 type: integer
               resolvedLoRAs:
+                format: int32
+                type: integer
+              resolvedTeams:
                 format: int32
                 type: integer
               routingMode:

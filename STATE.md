@@ -1,6 +1,45 @@
 # STATE
 
-All milestones are done and frozen as `v0.1.0`. For later work, read the decisions below first.
+`v0.1.0` is frozen on `main`. `v0.2.0` is built on the branch `feat/v2-enterprise-sso-bench`. Read the decisions below first.
+
+## V2 plan (`v0.2.0`)
+
+| Milestone | State |
+|---|---|
+| V2-H0 Baseline, plan, shared contracts | done |
+| V2-H1 OIDC/JWT and TeamPolicy in the data plane | pending |
+| V2-H2 `POST /v1/responses` and `POST /v1/messages` | pending |
+| V2-H3 `TeamPolicy` CRD, budgets from Prometheus | pending |
+| V2-H4 `topology` CLI | pending |
+| V2-H5 `bench/` against LiteLLM | pending |
+| V2-H6 kind e2e, CI, two adversarial rounds | pending |
+| V2-H7 Verification, documents, `DONE_V2.flag` | pending |
+
+Baseline: `go test -race ./...` of `v0.1.0` passes on the branch, 21 packages.
+
+| Path | Content |
+|---|---|
+| `internal/auth/` | Stateless JWT verifier, JWKS cache (one fetch at a time, cooldown for unknown keys), identity, team of a caller |
+| `internal/protocol/` | `Dialect`, the contract between the pipeline and the APIs of coding agents |
+| `internal/protocol/responses/` | OpenAI Responses API: validation, translation to and from chat, SSE |
+| `internal/protocol/messages/` | Anthropic Messages API: the same, plus native backends |
+| `internal/budget/` | PromQL client and queries, thresholds, `onMetricsUnavailable`, periodic evaluator |
+| `cmd/topology/`, `internal/cli/` | Developer CLI: `login`, `token`, `configure`, `whoami` |
+| `bench/` | Open-loop generator, mock upstream, LiteLLM comparison |
+
+V2 decisions:
+
+- The operator evaluates budgets and publishes a decision per team (`config.TeamBudget`). The data plane applies it and never adds up
+  spending, so it needs no shared store. A budget can be overrun by what is spent during one scrape and one evaluation interval.
+- A user takes exactly one TeamPolicy: the matching one with the lowest priority, then by name. OIDC users that match none, when
+  policies exist and none is the default, get 403. Callers with an API key only take the default policy.
+- With OIDC the gateway keys open the port only with `allowAPIKeyFallback`; they always protect the batch store.
+- The dialects have no pipeline of their own. The guard reads the native body; the router reads its translation to chat.
+- `topology_gateway_cost_usd_total` gets the labels `gateway, namespace, team, tier`, as V2 asks for. The two V1 assertions on its exact
+  text were adapted, and the two that count CRDs (7) and webhooks (14); every other V1 test is unchanged.
+- A data-plane image must not be older than the operator: `gateway.yaml` is parsed strictly.
+
+## V1 (`v0.1.0`)
 
 | Milestone | State |
 |---|---|

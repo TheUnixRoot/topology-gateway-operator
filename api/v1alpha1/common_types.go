@@ -11,6 +11,7 @@ const (
 	ConditionPolicySynced    = "PolicySynced"
 	ConditionBatchStoreReady = "BatchStoreReady"
 	ConditionDegraded        = "Degraded"
+	ConditionBudgetEvaluated = "BudgetEvaluated"
 )
 
 // Tier is a rung of the model ladder, from cheapest to most capable.

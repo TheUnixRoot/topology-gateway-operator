@@ -165,8 +165,10 @@ spec:
                   - embeddings
                   - decision
                   - batch
+                  - responses
+                  - messages
                   type: string
-                maxItems: 6
+                maxItems: 8
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: set
@@ -247,6 +249,14 @@ spec:
                     type: string
                   embeddings:
                     type: string
+                  messages:
+                    description: Messages is used for /v1/messages. Defaults to the
+                      chat model.
+                    type: string
+                  responses:
+                    description: Responses is used for /v1/responses. Defaults to
+                      the chat model.
+                    type: string
                   vision:
                     type: string
                 type: object
@@ -266,6 +276,15 @@ spec:
                     minimum: 0
                     type: number
                 type: object
+              protocol:
+                default: openai
+                description: |-
+                  Protocol: "anthropic" backends get /v1/messages requests in their own format, with the token in x-api-key. For "openai"
+                  backends those requests are translated to chat completions.
+                enum:
+                - openai
+                - anthropic
+                type: string
               tier:
                 default: base
                 description: Tier of the models behind this backend.
@@ -288,6 +307,11 @@ spec:
             - baseURL
             - capabilities
             type: object
+            x-kubernetes-validations:
+            - message: a backend with protocol anthropic only serves the capabilities
+                messages and vision
+              rule: '!has(self.protocol) || self.protocol != ''anthropic'' || self.capabilities.all(c,
+                c == ''messages'' || c == ''vision'')'
           status:
             description: InferenceBackendStatus is the observed state of an InferenceBackend.
             properties:

@@ -207,7 +207,7 @@ func TestManifestsMatchTheServer(t *testing.T) {
 			}
 		}
 	}
-	if len(paths) != 12 {
-		t.Errorf("%d webhooks, want 12", len(paths))
+	if len(paths) != 14 {
+		t.Errorf("%d webhooks, want 14", len(paths))
 	}
 }

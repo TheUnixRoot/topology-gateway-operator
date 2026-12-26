@@ -26,8 +26,8 @@ func TestCRDsInstallAndDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(env.CRDs); n != 6 {
-		t.Errorf("%d CRDs, want 6", n)
+	if n := len(env.CRDs); n != 7 {
+		t.Errorf("%d CRDs, want 7", n)
 	}
 	s := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(s); err != nil {

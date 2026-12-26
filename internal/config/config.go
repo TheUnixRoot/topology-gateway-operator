@@ -62,7 +62,45 @@ const (
 	CapEmbeddings = "embeddings"
 	CapDecision   = "decision"
 	CapBatch      = "batch"
+	CapResponses  = "responses"
+	CapMessages   = "messages"
 )
+
+// Protocols of a backend.
+const (
+	ProtocolOpenAI    = "openai"
+	ProtocolAnthropic = "anthropic"
+)
+
+// Dialects are the APIs of coding agents, besides chat completions. They are also the wire formats a backend may speak.
+const (
+	DialectChat      = "" // every endpoint of the first release
+	DialectResponses = "responses"
+	DialectMessages  = "messages"
+)
+
+// EndpointNames that a team policy can allow.
+var EndpointNames = []string{"chat", "responses", "messages", "systemOne", "images", "batch"}
+
+// Budget states of a team.
+const (
+	BudgetNormal      = "normal"
+	BudgetSoft        = "soft-degraded"
+	BudgetHard        = "hard-blocked"
+	BudgetUnavailable = "metrics-unavailable"
+)
+
+// Budget actions: what the data plane does with the requests of a team.
+const (
+	ActionNone      = ""
+	ActionDowngrade = "downgrade-to-tier"
+	ActionLocalOnly = "local-only"
+	ActionAlert     = "alert-only"
+	ActionBlock     = "block-429"
+)
+
+// JWTAlgorithms that can be allowed. A key set is public, so symmetric algorithms and "none" can never be right.
+var JWTAlgorithms = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 
 // Authentication modes of a backend.
 const (
@@ -118,11 +156,48 @@ type GatewayConfig struct {
 	LoRAs     []LoRA    `json:"loras,omitempty"`
 	Domains   []Domain  `json:"domains,omitempty"`
 	Cards     []Card    `json:"cards,omitempty"`
+	Teams     []Team    `json:"teams,omitempty"`
 	Policy    Policy    `json:"policy"`
 	Routing   Routing   `json:"routing"`
 	Endpoints Endpoints `json:"endpoints"`
 	Auth      Auth      `json:"auth"`
 	Admin     Admin     `json:"admin"`
+	Metrics   Metrics   `json:"metrics,omitzero"`
+}
+
+// Metrics of the data plane.
+type Metrics struct {
+	// IncludeUserLabel adds the name of the user to the cost metric. It is personal data, and every user is a series.
+	IncludeUserLabel bool `json:"includeUserLabel,omitempty"`
+}
+
+// Team is one TeamPolicy: what the members of some groups may use, and what their budget says now.
+type Team struct {
+	Name     string   `json:"name"`
+	Priority int      `json:"priority"`           // the lowest one wins when several match, then the name
+	Groups   []string `json:"groups,omitempty"`   // any of them
+	Subjects []string `json:"subjects,omitempty"` // "sub" claims
+	Default  bool     `json:"default,omitempty"`  // for the callers that no other team matches
+
+	MaxTier          string   `json:"maxTier,omitempty"`          // "" = no limit
+	AllowedDomains   []string `json:"allowedDomains,omitempty"`   // empty = all
+	AllowedEndpoints []string `json:"allowedEndpoints,omitempty"` // of EndpointNames; empty = all
+	MaxReqCostUSD    *float64 `json:"maxReqCostUSD,omitempty"`    // replaces the cap of the policy
+
+	Budget *TeamBudget `json:"budget,omitempty"`
+}
+
+// TeamBudget is what the operator found out in Prometheus. The data plane only applies Action: it never adds up spending.
+type TeamBudget struct {
+	State   string `json:"state"`
+	Action  string `json:"action,omitempty"`
+	MaxTier string `json:"maxTier,omitempty"` // for ActionDowngrade
+
+	// For the admin API. They change with the state and in steps, not with every evaluation, because each change is a reload.
+	Window         string  `json:"window"`
+	LimitUSD       float64 `json:"limitUSD"`
+	SpendUSD       float64 `json:"spendUSD"`
+	UtilizationPct float64 `json:"utilizationPct"`
 }
 
 // Backend is one OpenAI-compatible endpoint.
@@ -135,6 +210,9 @@ type Backend struct {
 	Local     bool   `json:"local,omitempty"`
 	Tier      string `json:"tier"`
 	Priority  int    `json:"priority"`
+
+	// Protocol is openai or anthropic. "" = openai, and is what gets published for it.
+	Protocol string `json:"protocol,omitempty"`
 
 	Capabilities []string  `json:"capabilities"`
 	Models       Models    `json:"models"`
@@ -154,6 +232,8 @@ type Models struct {
 	Diffusion  string `json:"diffusion,omitempty"`
 	Embeddings string `json:"embeddings,omitempty"`
 	Decision   string `json:"decision,omitempty"`
+	Responses  string `json:"responses,omitempty"`
+	Messages   string `json:"messages,omitempty"`
 }
 
 // Decision (System 1) settings.
@@ -323,6 +403,8 @@ type Endpoints struct {
 	Chat      bool         `json:"chat"`
 	SystemOne bool         `json:"systemOne"`
 	Images    bool         `json:"images"`
+	Responses bool         `json:"responses"`
+	Messages  bool         `json:"messages"`
 	Batch     BatchService `json:"batch"`
 }
 
@@ -335,7 +417,22 @@ type BatchService struct {
 
 // Auth of the data-plane port. When required and no key can be read, every request is refused.
 type Auth struct {
-	Required bool `json:"required"`
+	Required bool  `json:"required"`
+	OIDC     *OIDC `json:"oidc,omitempty"` // only with Required
+}
+
+// OIDC verifies the tokens of an identity provider. The gateway keys then only open the port when AllowAPIKeyFallback is set;
+// they always protect the batch store.
+type OIDC struct {
+	IssuerURL           string   `json:"issuerURL"`
+	JWKSURL             string   `json:"jwksURL,omitempty"` // "" = found through the discovery document of the issuer
+	Audience            string   `json:"audience"`
+	AllowedAlgorithms   []string `json:"allowedAlgorithms"`
+	UsernameClaim       string   `json:"usernameClaim"`
+	GroupsClaim         string   `json:"groupsClaim"`
+	JWKSRefreshSeconds  int      `json:"jwksRefreshSeconds"`
+	ClockSkewSeconds    int      `json:"clockSkewSeconds"`
+	AllowAPIKeyFallback bool     `json:"allowAPIKeyFallback,omitempty"`
 }
 
 // Admin API settings. When AuthRequired and no key can be read, /api/v1/* refuses every request.
@@ -363,7 +460,7 @@ func Default() GatewayConfig {
 		Policy:  DefaultPolicy(),
 		Routing: Routing{Mode: RoutingAuto, VSREnabled: true, HybridMargin: 0.06, SessionPinningTTL: 1800, CacheMaxEntries: 2048,
 			DefaultDomain: "general", MaxCardTokensPerRequest: 1200},
-		Endpoints: Endpoints{Chat: true, SystemOne: true, Images: true},
+		Endpoints: Endpoints{Chat: true, SystemOne: true, Images: true, Responses: true, Messages: true},
 	}
 }
 
@@ -393,6 +490,48 @@ func (b *Backend) Model(capability string) string {
 		return b.Models.Decision
 	}
 	return b.Models.Chat
+}
+
+// ModelFor a request in a dialect. The models of the dialects default to the chat model.
+func (b *Backend) ModelFor(dialect, capability string) string {
+	m := ""
+	switch {
+	case capability == CapVision:
+		m = b.Models.Vision
+	case capability != CapChat:
+		return b.Model(capability)
+	}
+	if m == "" && dialect == DialectResponses {
+		m = b.Models.Responses
+	}
+	if m == "" && (dialect == DialectMessages || b.Protocol == ProtocolAnthropic) {
+		m = b.Models.Messages
+	}
+	if m == "" {
+		m = b.Models.Chat
+	}
+	return m
+}
+
+// Wire returns the format in which the backend gets a request of a dialect, and whether it can serve it at all. The capability is
+// chat or vision for the dialects. Requests of the dialects are translated for a backend that only knows chat completions;
+// nothing is translated for an Anthropic backend, which serves the messages dialect only.
+func (b *Backend) Wire(dialect, capability string) (wire string, ok bool) {
+	sees := capability != CapVision || b.Has(CapVision)
+	if b.Protocol == ProtocolAnthropic {
+		return DialectMessages, dialect == DialectMessages && b.Has(CapMessages) && sees
+	}
+	switch dialect {
+	case DialectResponses:
+		if b.Has(CapResponses) {
+			return DialectResponses, sees
+		}
+	case DialectMessages:
+		if b.Has(CapMessages) {
+			return DialectChat, sees
+		}
+	}
+	return DialectChat, b.Has(capability)
 }
 
 // Timeout of a whole JSON call or of the silence between two stream events.
@@ -436,6 +575,16 @@ func (d *Domain) Subdomain(name string) *Subdomain {
 	for i := range d.Subdomains {
 		if d.Subdomains[i].Name == name {
 			return &d.Subdomains[i]
+		}
+	}
+	return nil
+}
+
+// Team returns the team with that name, or nil.
+func (c *GatewayConfig) Team(name string) *Team {
+	for i := range c.Teams {
+		if c.Teams[i].Name == name {
+			return &c.Teams[i]
 		}
 	}
 	return nil
@@ -526,6 +675,9 @@ func (c *GatewayConfig) Normalize() {
 		if b.Auth == AuthSecret {
 			def(&b.TokenFile, b.Name)
 		}
+		if b.Protocol == ProtocolOpenAI {
+			b.Protocol = ""
+		}
 		def(&b.Tier, TierBase)
 		defi(&b.TimeoutSeconds, 60)
 		defi(&b.Breaker.FailureThreshold, 3)
@@ -561,6 +713,24 @@ func (c *GatewayConfig) Normalize() {
 		def(&k.Slot, SlotSystemSuffix)
 		defi(&k.MaxTokens, 350)
 	}
+	if o := c.Auth.OIDC; o != nil {
+		o.IssuerURL = strings.TrimSpace(o.IssuerURL) // compared as it is with the claim: a final slash counts
+		if len(o.AllowedAlgorithms) == 0 {
+			o.AllowedAlgorithms = []string{"RS256", "ES256", "EdDSA"}
+		}
+		def(&o.UsernameClaim, "email")
+		def(&o.GroupsClaim, "groups")
+		defi(&o.JWKSRefreshSeconds, 300)
+	}
+	for i := range c.Teams {
+		if b := c.Teams[i].Budget; b != nil {
+			def(&b.State, BudgetNormal)
+		}
+	}
+	sort.SliceStable(c.Teams, func(i, j int) bool {
+		a, b := &c.Teams[i], &c.Teams[j]
+		return a.Priority < b.Priority || (a.Priority == b.Priority && a.Name < b.Name)
+	})
 	sort.SliceStable(c.Backends, func(i, j int) bool {
 		a, b := &c.Backends[i], &c.Backends[j]
 		return a.Priority < b.Priority || (a.Priority == b.Priority && a.Name < b.Name)
@@ -616,8 +786,12 @@ func (c *GatewayConfig) Validate() error {
 			bad("%s: no capabilities", p)
 		}
 		for _, k := range b.Capabilities {
-			oneOf(p+": capability", k, CapChat, CapVision, CapDiffusion, CapEmbeddings, CapDecision, CapBatch)
+			oneOf(p+": capability", k, CapChat, CapVision, CapDiffusion, CapEmbeddings, CapDecision, CapBatch, CapResponses, CapMessages)
+			if b.Protocol == ProtocolAnthropic && k != CapMessages && k != CapVision {
+				bad("%s: an anthropic backend only serves messages and vision, not %s", p, k)
+			}
 		}
+		oneOf(p+": protocol", b.Protocol, "", ProtocolAnthropic)
 		if b.Has(CapBatch) {
 			oneOf(p+": batch.mode", b.Batch.Mode, BatchProvider, BatchOffpeak, BatchBoth)
 			if _, err := ParseWindow(b.Batch.WindowUTC); err != nil {
@@ -673,6 +847,50 @@ func (c *GatewayConfig) Validate() error {
 		}
 		for _, m := range k.ExecutionModes {
 			oneOf(p+": executionMode", m, ModeLive, ModeBatch)
+		}
+	}
+	for i := range c.Teams {
+		t := &c.Teams[i]
+		p := "team " + t.Name
+		unique("team", t.Name)
+		if t.MaxTier != "" && TierRank(t.MaxTier) < 0 {
+			bad("%s: unknown tier %q", p, t.MaxTier)
+		}
+		for _, e := range t.AllowedEndpoints {
+			oneOf(p+": allowedEndpoints", e, EndpointNames...)
+		}
+		if t.MaxReqCostUSD != nil && !(*t.MaxReqCostUSD >= 0) {
+			bad("%s: negative maxReqCostUSD", p)
+		}
+		if b := t.Budget; b != nil {
+			oneOf(p+": budget.state", b.State, BudgetNormal, BudgetSoft, BudgetHard, BudgetUnavailable)
+			oneOf(p+": budget.action", b.Action, ActionNone, ActionDowngrade, ActionLocalOnly, ActionAlert, ActionBlock)
+			if b.Action == ActionDowngrade && TierRank(b.MaxTier) < 0 {
+				bad("%s: budget.maxTier: unknown tier %q", p, b.MaxTier)
+			}
+		}
+	}
+	if o := c.Auth.OIDC; o != nil {
+		if !c.Auth.Required {
+			bad("auth.oidc needs auth.required")
+		}
+		httpURL := func(field, v string) {
+			if u, err := url.Parse(v); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
+				bad("auth.oidc.%s must be an http(s) URL without credentials", field)
+			}
+		}
+		httpURL("issuerURL", o.IssuerURL)
+		if o.JWKSURL != "" {
+			httpURL("jwksURL", o.JWKSURL)
+		}
+		if o.Audience == "" {
+			bad("auth.oidc.audience: empty") // a token for any other service of the provider would open the gateway
+		}
+		for _, a := range o.AllowedAlgorithms {
+			oneOf("auth.oidc.allowedAlgorithms", a, JWTAlgorithms...)
+		}
+		if o.JWKSRefreshSeconds < 0 || o.ClockSkewSeconds < 0 || o.ClockSkewSeconds > 300 {
+			bad("auth.oidc: jwksRefreshSeconds or clockSkewSeconds out of range")
 		}
 	}
 	oneOf("policy.failMode", c.Policy.FailMode, "closed", "audit")

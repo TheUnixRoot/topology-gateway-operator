@@ -110,6 +110,26 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
+      path: /mutate-topology-theunixroot-dev-v1alpha1-teampolicy
+  failurePolicy: Fail
+  name: mteampolicy.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - teampolicies
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
       path: /mutate-topology-theunixroot-dev-v1alpha1-topologygateway
   failurePolicy: Fail
   name: mtopologygateway.topology.theunixroot.dev
@@ -229,6 +249,26 @@ webhooks:
     - UPDATE
     resources:
     - loraadapters
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-topology-theunixroot-dev-v1alpha1-teampolicy
+  failurePolicy: Fail
+  name: vteampolicy.topology.theunixroot.dev
+  rules:
+  - apiGroups:
+    - topology.theunixroot.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - teampolicies
   sideEffects: None
 - admissionReviewVersions:
   - v1

@@ -32,6 +32,8 @@ const (
 	EndpointImages    Endpoint = "images"
 	EndpointBatches   Endpoint = "batches"
 	EndpointBatchTask Endpoint = "batch_task"
+	EndpointResponses Endpoint = "responses"
+	EndpointMessages  Endpoint = "messages"
 )
 
 // Engine applies one policy. It is immutable and safe for concurrent use.

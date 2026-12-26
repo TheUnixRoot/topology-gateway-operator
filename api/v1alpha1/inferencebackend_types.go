@@ -13,7 +13,7 @@ const (
 )
 
 // Capability is a kind of request a backend can serve.
-// +kubebuilder:validation:Enum=chat;vision;diffusion;embeddings;decision;batch
+// +kubebuilder:validation:Enum=chat;vision;diffusion;embeddings;decision;batch;responses;messages
 type Capability string
 
 const (
@@ -23,6 +23,19 @@ const (
 	CapabilityEmbeddings Capability = "embeddings"
 	CapabilityDecision   Capability = "decision"
 	CapabilityBatch      Capability = "batch"
+	// CapabilityResponses: the backend serves the OpenAI Responses API itself. Without it, requests are translated for "chat".
+	CapabilityResponses Capability = "responses"
+	// CapabilityMessages: the backend serves the Anthropic Messages API, natively with protocol "anthropic", translated otherwise.
+	CapabilityMessages Capability = "messages"
+)
+
+// BackendProtocol is the family of APIs that a backend speaks.
+// +kubebuilder:validation:Enum=openai;anthropic
+type BackendProtocol string
+
+const (
+	ProtocolOpenAI    BackendProtocol = "openai"
+	ProtocolAnthropic BackendProtocol = "anthropic"
 )
 
 // BackendAuth configures the credentials sent to the backend.
@@ -49,6 +62,12 @@ type BackendModels struct {
 	Embeddings string `json:"embeddings,omitempty"`
 	// +optional
 	Decision string `json:"decision,omitempty"`
+	// Responses is used for /v1/responses. Defaults to the chat model.
+	// +optional
+	Responses string `json:"responses,omitempty"`
+	// Messages is used for /v1/messages. Defaults to the chat model.
+	// +optional
+	Messages string `json:"messages,omitempty"`
 }
 
 // BackendDecision configures the System 1 endpoint of the backend.
@@ -166,6 +185,7 @@ type CircuitBreakerSpec struct {
 }
 
 // InferenceBackendSpec describes one OpenAI-compatible endpoint.
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || self.protocol != 'anthropic' || self.capabilities.all(c, c == 'messages' || c == 'vision')",message="a backend with protocol anthropic only serves the capabilities messages and vision"
 type InferenceBackendSpec struct {
 	// BaseURL of the OpenAI-compatible API, usually ending in /v1.
 	// +kubebuilder:validation:Pattern=`^https?://[^\s/?#@]+(/[^\s?#]*)?$`
@@ -173,6 +193,11 @@ type InferenceBackendSpec struct {
 	BaseURL string `json:"baseURL"`
 	// Auth against the backend. Required, so that a backend without credentials says so with mode "none".
 	Auth BackendAuth `json:"auth"`
+	// Protocol: "anthropic" backends get /v1/messages requests in their own format, with the token in x-api-key. For "openai"
+	// backends those requests are translated to chat completions.
+	// +kubebuilder:default=openai
+	// +optional
+	Protocol BackendProtocol `json:"protocol,omitempty"`
 	// Local marks a backend that stays inside the trust boundary: it may serve GDPR Art. 9 traffic when the GuardPolicy allows it.
 	// +optional
 	Local bool `json:"local,omitempty"`
@@ -182,7 +207,7 @@ type InferenceBackendSpec struct {
 	Tier Tier `json:"tier,omitempty"`
 	// Capabilities served by this backend.
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=6
+	// +kubebuilder:validation:MaxItems=8
 	// +listType=set
 	Capabilities []Capability `json:"capabilities"`
 	// Models used for each capability.
