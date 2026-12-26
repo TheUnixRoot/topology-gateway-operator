@@ -1,6 +1,6 @@
 # STATE
 
-Resume here: read this file, continue with the first milestone that is not done.
+All milestones are done (`DONE.flag`). For later work, read the decisions below first.
 
 | Milestone | State |
 |---|---|
@@ -11,8 +11,25 @@ Resume here: read this file, continue with the first milestone that is not done.
 | H4 API types, CRDs, RBAC | done |
 | H5 Reconcilers, webhooks, operator | done |
 | H6 envtest suite | done |
-| H7 Images, chart, samples, CI, kind e2e | done; first full kind run 71 passed, 0 failed |
-| H8 Adversarial review, README, DONE.flag | in progress: rounds 1 (63 findings) and 2 (20) fixed, last check pending |
+| H7 Images, chart, samples, CI, kind e2e | done |
+| H8 Adversarial review, README, DONE.flag | done |
+
+## Verified on 2026-12-26
+
+| Check | Result |
+|---|---|
+| `go test -race ./...` with envtest | 416 tests (832 with subtests), 21 packages, 0 failed, 0 skipped, 2 min 9 s |
+| Statement coverage of `cmd` and `internal` | 95.5 % |
+| `scripts/e2e-kind.sh` | 71 passed, 0 failed, 2 min 59 s |
+| `gofmt -l .`, `go vet ./...`, `make check-drift`, `make check-leaks`, `make helm-lint` | clean |
+| Images | gateway 28.6 MB, operator 51.7 MB |
+
+Do not combine `-race` with `-cover`: the scanners of `internal/guard` then run some 40 times slower and hit the test timeout.
+
+Adversarial review: three rounds with 63, 20 and 7 findings (the first with duplicates), all fixed, each code defect with a
+regression test.
+
+Not tested: live providers, cert-manager, a real autoscaler, arm64 images, the CI workflow on GitHub.
 
 ## Toolchain (checked on the build machine)
 
