@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,6 +281,7 @@ func heapInUse() int64 {
 func TestLargeTextsStayInTheBudget(t *testing.T) {
 	r := start(t, nil, backend(newMock(t, "cloud"), "chat"))
 	body := `{"messages":[{"role":"user","content":"` + strings.Repeat("a%20%25 b", (30<<20)/9) + `"}]}`
+	defer debug.SetGCPercent(debug.SetGCPercent(20)) // garbage would hide what the requests hold
 	before, done := heapInUse(), make(chan struct{})
 	var served atomic.Int32
 	go func() {
@@ -307,10 +310,44 @@ func TestLargeTextsStayInTheBudget(t *testing.T) {
 			peak = max(peak, int64(m.HeapInuse)-before)
 		}
 	}
-	if t.Logf("%d of 8 requests served with %d MB of heap", served.Load(), peak/1e6); peak > 800e6 || served.Load() == 0 {
+	if t.Logf("%d of 8 requests served with %d MB of heap", served.Load(), peak/1e6); peak > (bodyBudget+workBudget)*5/4 || served.Load() == 0 {
 		t.Error("too much memory, or nobody was served")
 	}
 	idle(t, r)
+}
+
+// Many clients only look for an answer when they have sent everything. A connection that breaks before tells them nothing.
+func TestRefusedClientsCanReadTheAnswer(t *testing.T) {
+	r := start(t, nil, backend(newMock(t, "cloud"), "chat"))
+	if !r.srv.bodies.TryAcquire(bodyBudget) {
+		t.Fatal("the budget is not whole")
+	}
+	defer r.srv.bodies.Release(bodyBudget)
+	c, err := net.Dial("tcp", r.data.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	const blocks = 20
+	block := bytes.Repeat([]byte("a"), 1<<20)
+	fmt.Fprintf(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", blocks*len(block))
+	for i := range blocks {
+		if i == 2 {
+			time.Sleep(time.Second) // net/http keeps a refused connection for half a second
+		}
+		if _, err := c.Write(block); err != nil {
+			t.Fatalf("block %d: %v", i, err)
+		}
+	}
+	res, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != 503 || res.Header.Get("Retry-After") == "" {
+		t.Errorf("%d %v", res.StatusCode, res.Header)
+	}
 }
 
 // Clients that all stop in the middle of a large body: some are refused at once, so that the others can go on.

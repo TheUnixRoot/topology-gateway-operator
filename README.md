@@ -297,7 +297,7 @@ Semantics that matter:
   need not match every window. Turning `endpoints.batch.offpeak` off deletes the volume and every stored task.
 - **Memory**: each pod spends up to 256 MiB on the requests it holds, and as much on the work on them, then answers
   `503 gateway_busy` with `Retry-After`. A body takes about twice its size until it is answered, so that is at most 128 MiB of
-  bodies at once. Give the pods 1 GiB or more when you expect bodies of many megabytes.
+  bodies at once. Give the pods 1.5 GiB or more when you expect bodies of many megabytes.
 - **Broken references degrade, they do not break.** A missing backend, adapter or `Secret` is left out of the configuration and
   reported in the conditions (`BackendsSynced`, `Degraded`) and as an event. A policy that disappears or becomes
   invalid is never replaced by a looser one: the pods get the stricter of the last good policy and the fail-closed defaults. An

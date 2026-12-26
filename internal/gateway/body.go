@@ -151,6 +151,8 @@ func readBody(w http.ResponseWriter, r *http.Request) (map[string]any, *oai.Erro
 		case errors.As(err, &big):
 			return nil, bad(http.StatusRequestEntityTooLarge, "request_too_large", "The request body is over 32 MiB.")
 		case errors.Is(err, errBusy):
+			// The rest is read and dropped: net/http would close the connection, and the client would see that instead of the answer.
+			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body.(*meteredBody).ReadCloser, maxRequestBytes))
 			return nil, gatewayBusy()
 		}
 		return nil, bad(http.StatusBadRequest, "unreadable_body", "The request body could not be read.")
