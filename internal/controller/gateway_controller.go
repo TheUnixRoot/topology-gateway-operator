@@ -54,6 +54,14 @@ type TopologyGatewayReconciler struct {
 	ready readySet
 	// noCRD remembers the gateways that were told that the ServiceMonitor CRD is missing.
 	noCRD sync.Map
+	// policies holds the publishedPolicy of each gateway: it outlives a ConfigMap that somebody edits or deletes.
+	policies sync.Map
+}
+
+// publishedPolicy is the policy a gateway published last.
+type publishedPolicy struct {
+	gateway types.UID
+	config.Policy
 }
 
 // +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways;inferencebackends;loraadapters;domains;factualcards;guardpolicies,verbs=get;list;watch
@@ -76,6 +84,7 @@ func (r *TopologyGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.ready.set(req.NamespacedName, false)
 			r.noCRD.Delete(req.NamespacedName)
+			r.policies.Delete(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -125,6 +134,8 @@ type gatewayRun struct {
 	issues  []Issue
 	errs    []error
 	requeue time.Duration
+
+	published bool // the pods get the rendered configuration
 }
 
 func (g *gatewayRun) condition(kind string, ok bool, reason, message string) {
@@ -155,7 +166,24 @@ func (g *gatewayRun) failed(err error) bool {
 	return true
 }
 
-// notPublished corrects the conditions that describe a configuration the pods did not get.
+// synced sets the conditions that describe the published configuration.
+func (g *gatewayRun) synced(out *Rendered) {
+	if len(out.BackendIssues) > 0 {
+		g.condition(v1alpha1.ConditionBackendsSynced, false, out.BackendIssues[0].Reason, joinIssues(out.BackendIssues))
+	} else {
+		g.condition(v1alpha1.ConditionBackendsSynced, true, "Synced", fmt.Sprintf("%d backends in use", len(out.Config.Backends)))
+	}
+	switch {
+	case len(out.PolicyIssues) > 0:
+		g.condition(v1alpha1.ConditionPolicySynced, false, out.PolicyIssues[0].Reason, joinIssues(out.PolicyIssues))
+	case g.gw.Spec.PolicyRef == "":
+		g.condition(v1alpha1.ConditionPolicySynced, true, "DefaultPolicy", "no policyRef: the fail-closed defaults apply")
+	default:
+		g.condition(v1alpha1.ConditionPolicySynced, true, "Synced", fmt.Sprintf("GuardPolicy %q applies", g.gw.Spec.PolicyRef))
+	}
+}
+
+// notPublished sets the same conditions for a configuration the pods did not get.
 func (g *gatewayRun) notPublished() {
 	const reason = "ConfigNotPublished"
 	g.condition(v1alpha1.ConditionBackendsSynced, false, reason, "changes wait, see Degraded: the pods keep the backends of the last published configuration")
@@ -196,19 +224,6 @@ func (g *gatewayRun) converge(ctx context.Context) error {
 		st.RoutingMode = config.RoutingSemantic
 	}
 
-	if len(out.BackendIssues) > 0 {
-		g.condition(v1alpha1.ConditionBackendsSynced, false, out.BackendIssues[0].Reason, joinIssues(out.BackendIssues))
-	} else {
-		g.condition(v1alpha1.ConditionBackendsSynced, true, "Synced", fmt.Sprintf("%d backends in use", len(cfg.Backends)))
-	}
-	switch {
-	case len(out.PolicyIssues) > 0:
-		g.condition(v1alpha1.ConditionPolicySynced, false, out.PolicyIssues[0].Reason, joinIssues(out.PolicyIssues))
-	case gw.Spec.PolicyRef == "":
-		g.condition(v1alpha1.ConditionPolicySynced, true, "DefaultPolicy", "no policyRef: the fail-closed defaults apply")
-	default:
-		g.condition(v1alpha1.ConditionPolicySynced, true, "Synced", fmt.Sprintf("GuardPolicy %q applies", gw.Spec.PolicyRef))
-	}
 	g.issues = append(append(append(g.issues, out.BackendIssues...), out.PolicyIssues...), out.OtherIssues...)
 
 	deployment, service := g.children(ctx, cfg, gatewayPod{image: image(gw, g.r.DefaultImage), secretHash: secrets.digest, files: files})
@@ -221,6 +236,12 @@ func (g *gatewayRun) converge(ctx context.Context) error {
 	if service {
 		st.Endpoint = fmt.Sprintf("http://%s.%s.svc:%d", g.n.Gateway, gw.Namespace, gw.Spec.Service.Port)
 		st.AdminEndpoint = fmt.Sprintf("http://%s.%s.svc:%d", g.n.Gateway, gw.Namespace, gw.Spec.Service.AdminPort)
+	}
+	// Only now, and once: a condition that goes back and forth gets a new transition time, and that write starts the next run.
+	if g.published {
+		g.synced(&out)
+	} else {
+		g.notPublished()
 	}
 	g.rollout(deployment)
 	g.readiness(deployment, service)
@@ -279,36 +300,39 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 
 	_, err := apply(ctx, r, gw, &corev1.ServiceAccount{ObjectMeta: meta(n.ServiceAccount)}, mutateServiceAccount(gw))
 	usable := !g.failed(err)
-	var storeErr error
+	store, storeBad := &corev1.Service{ObjectMeta: meta(n.BatchStore)}, false
 	if batchStoreEnabled(gw) { // before the configuration that sends the tasks to it
-		_, storeErr = apply(ctx, r, gw, &corev1.Service{ObjectMeta: meta(n.BatchStore)}, mutateService(corev1.ServiceTypeClusterIP,
+		_, err = apply(ctx, r, gw, store, mutateService(corev1.ServiceTypeClusterIP,
 			childLabels(gw.Name, componentBatchStore), selectorLabels(gw.Name, componentBatchStore), servicePort{"http", dataPort}))
-		if g.failed(storeErr) && errors.Is(storeErr, errNotOwned) {
-			cfg.Endpoints.Batch.StoreURL = "" // no task for the Service of somebody else
+		storeBad = g.failed(err)
+		if !owned(gw, store) { // no task and no key for whoever has or gets the name
+			cfg.Endpoints.Batch.StoreURL = ""
+			g.failed(remove(ctx, r, gw, &batchv1.CronJob{ObjectMeta: meta(n.BatchDrain)}))
 		}
 	}
-	published := false
+	cm := &corev1.ConfigMap{ObjectMeta: meta(n.Config)}
 	if raw, hash := g.marshal(cfg); raw != nil {
-		changed, err := apply(ctx, r, gw, &corev1.ConfigMap{ObjectMeta: meta(n.Config)}, mutateConfigMap(gw, raw, hash))
-		if g.failed(err) {
-			usable = usable && !errors.Is(err, errNotOwned)
-		} else {
-			published = true
+		var changed bool
+		changed, err = apply(ctx, r, gw, cm, mutateConfigMap(gw, raw, hash))
+		if !g.failed(err) {
+			g.published = true
 			g.st.ConfigHash = hash
+			r.policies.Store(client.ObjectKeyFromObject(gw), publishedPolicy{gw.UID, cfg.Policy})
 		}
 		if changed {
 			configUpdates.Inc()
 			log.Info("configuration written", "hash", hash)
 		}
-	} else { // what the pods keep serving
-		cm := &corev1.ConfigMap{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: n.Config}, cm); err == nil && metav1.IsControlledBy(cm, gw) {
-			g.st.ConfigHash = config.Hash([]byte(cm.Data[configKey]))
+	} else {
+		err = g.keepConfig(ctx, cm, owned(gw, store))
+		g.failed(err)
+	}
+	if errors.Is(err, errNotOwned) { // the pods load it by its name: our keys would go wherever it says
+		for _, name := range []string{n.Gateway, n.BatchStore} {
+			g.failed(remove(ctx, r, gw, &appsv1.Deployment{ObjectMeta: meta(name)}))
 		}
 	}
-	if !published {
-		g.notPublished()
-	}
+	usable = usable && owned(gw, cm)
 
 	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: meta(n.Gateway)}
 	hpaExists := false
@@ -360,7 +384,9 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 	g.serviceMonitor(ctx)
 	if batchStoreEnabled(gw) {
 		if usable {
-			g.batchStore(ctx, pod, storeErr != nil)
+			g.batchStore(ctx, pod, owned(gw, store), storeBad)
+		} else {
+			g.condition(v1alpha1.ConditionBatchStoreReady, false, "ChildError", "the ServiceAccount or the configuration of the store could not be written")
 		}
 	} else {
 		apimeta.RemoveStatusCondition(&g.st.Conditions, v1alpha1.ConditionBatchStoreReady)
@@ -381,6 +407,31 @@ func (g *gatewayRun) marshal(cfg *config.GatewayConfig) ([]byte, string) {
 		return nil, ""
 	}
 	return raw, config.Hash(raw)
+}
+
+// keepConfig reads the last good ConfigMap, which the pods keep serving. It only takes the address of the store out of it when
+// the Service there does not belong to the gateway.
+func (g *gatewayRun) keepConfig(ctx context.Context, cm *corev1.ConfigMap, store bool) error {
+	cm.Namespace = g.gw.Namespace
+	if err := g.r.Live.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !owned(g.gw, cm) {
+		return fmt.Errorf("ConfigMap %q: %w", cm.Name, errNotOwned)
+	}
+	if last, err := config.Parse([]byte(cm.Data[configKey])); err == nil && !store && last.Endpoints.Batch.StoreURL != "" {
+		last.Endpoints.Batch.StoreURL = ""
+		raw, err := config.Marshal(last)
+		if err != nil {
+			return err
+		}
+		mutateConfigMap(g.gw, raw, config.Hash(raw))(cm)
+		if err := g.r.Update(ctx, cm); err != nil {
+			return err
+		}
+	}
+	g.st.ConfigHash = config.Hash([]byte(cm.Data[configKey]))
+	return nil
 }
 
 func (g *gatewayRun) serviceMonitor(ctx context.Context) {
@@ -406,9 +457,9 @@ func (g *gatewayRun) serviceMonitor(ctx context.Context) {
 	}
 }
 
-// batchStore writes the off-peak task store next to its Service: volume, Deployment and the CronJob that drains it. bad tells that
-// the Service failed.
-func (g *gatewayRun) batchStore(ctx context.Context, pod gatewayPod, bad bool) {
+// batchStore writes the off-peak task store next to its Service: volume, Deployment and the CronJob that drains it. drain tells
+// that the Service belongs to the gateway, bad that it failed.
+func (g *gatewayRun) batchStore(ctx context.Context, pod gatewayPod, drain, bad bool) {
 	r, gw, n := g.r, g.gw, g.n
 	state := func(ok bool, reason, message string) {
 		g.condition(v1alpha1.ConditionBatchStoreReady, ok, reason, message)
@@ -427,13 +478,19 @@ func (g *gatewayRun) batchStore(ctx context.Context, pod gatewayPod, bad bool) {
 			state(false, "NameConflict", err.Error())
 			return
 		}
+		if !owned(gw, pvc) { // the store would keep its tasks on the volume of whoever gets the name
+			state(false, "ChildError", err.Error())
+			return
+		}
 	}
 	d := &appsv1.Deployment{ObjectMeta: meta(n.BatchStore)}
 	_, err := apply(ctx, r, gw, d, mutateBatchStore(gw, n, pod))
 	bad = g.failed(err) || bad
 	g.rollout(d)
-	_, err = apply(ctx, r, gw, &batchv1.CronJob{ObjectMeta: meta(n.BatchDrain)}, mutateBatchDrain(gw, n, pod))
-	bad = g.failed(err) || bad
+	if drain {
+		_, err = apply(ctx, r, gw, &batchv1.CronJob{ObjectMeta: meta(n.BatchDrain)}, mutateBatchDrain(gw, n, pod))
+		bad = g.failed(err) || bad
+	}
 	np := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchStore)}
 	if gw.Spec.NetworkPolicy.Enabled {
 		var clients []networkingv1.NetworkPolicyPeer
@@ -523,9 +580,12 @@ func (r *TopologyGatewayReconciler) gather(ctx context.Context, gw *v1alpha1.Top
 	return in, nil
 }
 
-// lastPolicy reads the policy the pods of a gateway run with, or nil. It asks the API server: a cache that is behind could bring
-// back a weaker policy than the last one.
+// lastPolicy returns the policy the pods of a gateway run with, or nil. An operator that has just started finds it in the
+// ConfigMap. It asks the API server: a cache that is behind could bring back a weaker policy than the last one.
 func (r *TopologyGatewayReconciler) lastPolicy(ctx context.Context, gw *v1alpha1.TopologyGateway) (*config.Policy, error) {
+	if p, ok := r.policies.Load(client.ObjectKeyFromObject(gw)); ok && p.(publishedPolicy).gateway == gw.UID {
+		return ptr(p.(publishedPolicy).Policy), nil
+	}
 	cm := &corev1.ConfigMap{}
 	err := r.Live.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: namesFor(gw.Name).Config}, cm)
 	if err != nil || !metav1.IsControlledBy(cm, gw) {

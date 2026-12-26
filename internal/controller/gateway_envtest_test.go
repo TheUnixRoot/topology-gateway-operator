@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -599,6 +600,60 @@ func TestForeignObjectsAreNotTouched(t *testing.T) {
 	}
 }
 
+// disown makes a child the object of somebody else.
+func disown[T client.Object](w *world, name string, o T) {
+	w.Helper()
+	update(w, name, o, func(o T) { o.SetOwnerReferences(nil) })
+}
+
+// full lets the API server refuse every new object like o, which it does before it looks at the name.
+func (w *world) full(resource corev1.ResourceName, o client.Object) {
+	w.Helper()
+	none := corev1.ResourceList{resource: quantity("0")}
+	q := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "full"}, Spec: corev1.ResourceQuotaSpec{Hard: none}}
+	w.create(q)
+	q.Status = corev1.ResourceQuotaStatus{Hard: none, Used: none}
+	if err := k8s.Status().Update(w.ctx, q); err != nil {
+		w.Fatal(err)
+	}
+	w.eventually("the quota refuses", func() error {
+		probe := o.DeepCopyObject().(client.Object)
+		probe.SetNamespace(w.ns)
+		if err := k8s.Create(w.ctx, probe, client.DryRunAll); !apierrors.IsForbidden(err) {
+			return fmt.Errorf("not yet: %v", err)
+		}
+		return nil
+	})
+}
+
+// Pods load the ConfigMap by its name, also those that already run: with one of somebody else our keys go to the backends in it.
+func TestPodsNeverRunWithAForeignConfiguration(t *testing.T) {
+	w := newWorld(t)
+	w.quickstart(func(g *v1alpha1.TopologyGateway) {
+		g.Spec.Endpoints.Batch = v1alpha1.BatchEndpoints{Enabled: true, Offpeak: v1alpha1.OffpeakBatch{Enabled: true}}
+	})
+	w.available("gw")
+	w.available("gw-batch-store")
+	w.status("gw", v1alpha1.ConditionBatchStoreReady, true, "Available")
+	disown(w, "gw-config", &corev1.ConfigMap{})
+	w.gone("gw", &appsv1.Deployment{})
+	w.gone("gw-batch-store", &appsv1.Deployment{})
+	w.status("gw", v1alpha1.ConditionDegraded, true, "NameConflict")
+	w.status("gw", v1alpha1.ConditionReady, false, "DeploymentUnavailable")
+	w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "ChildError")
+}
+
+func TestQuotaDoesNotHideAForeignConfiguration(t *testing.T) {
+	w := newWorld(t)
+	w.create(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "gw-config"}, Data: map[string]string{"mine": "yes"}})
+	w.full(corev1.ResourceConfigMaps, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "probe"}})
+	w.quickstart()
+	w.status("gw", v1alpha1.ConditionDegraded, true, "NameConflict")
+	if err := w.get("gw", &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Errorf("pods would start with a foreign configuration: %v", err)
+	}
+}
+
 func TestReplicasAndAutoscaling(t *testing.T) {
 	w := newWorld(t)
 	w.quickstart(func(g *v1alpha1.TopologyGateway) { g.Spec.Replicas = ptr(int32(0)) })
@@ -689,6 +744,43 @@ func TestConfigTooLargeKeepsTheLastGoodOne(t *testing.T) {
 	}
 }
 
+// The status of a gateway that cannot publish its configuration says since when, and does not wake the controller for ever.
+func TestUnpublishedConfigurationSettles(t *testing.T) {
+	for reason, stop := range map[string]func(*world){
+		"ConfigTooLarge": func(w *world) {
+			for i := range 17 {
+				k := testCard(fmt.Sprintf("big-%d", i))
+				k.Spec.Content = strings.Repeat("x", 65536)
+				w.create(&k)
+			}
+			w.eventually("every card counts", func() error {
+				if n := w.gateway("gw").Status.ResolvedCards; n != 17 {
+					return fmt.Errorf("%d cards", n)
+				}
+				return nil
+			})
+		},
+		"NameConflict": func(w *world) { disown(w, "gw-config", &corev1.ConfigMap{}) },
+	} {
+		t.Run(reason, func(t *testing.T) {
+			w := newWorld(t)
+			w.quickstart()
+			w.config("gw", nil)
+			stop(w)
+			w.status("gw", v1alpha1.ConditionDegraded, true, reason)
+			w.converged("gw")
+			before := w.versions()
+			time.Sleep(1100 * time.Millisecond) // transition times hold whole seconds
+			if _, err := w.reconciler().Reconcile(w.ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: w.ns, Name: "gw"}}); err != nil {
+				t.Fatal(err)
+			}
+			if after := w.versions(); !maps.Equal(before, after) {
+				t.Errorf("nothing changed, but something was written:\n%v\n%v", before, after)
+			}
+		})
+	}
+}
+
 // Nobody may believe that a tighter policy is active while the pods keep the old one.
 func TestUnpublishedPolicyIsNotReportedAsApplied(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -770,6 +862,41 @@ func TestBrokenPolicyKeepsBlocking(t *testing.T) {
 	w.status("gw", v1alpha1.ConditionPolicySynced, true, "Synced")
 }
 
+// The ConfigMap is not the only memory of the last good policy.
+func TestLastPolicyOutlivesTheConfigMap(t *testing.T) {
+	w := newWorld(t)
+	w.create(&v1alpha1.GuardPolicy{ObjectMeta: metav1.ObjectMeta{Name: "strict"}, Spec: v1alpha1.GuardPolicySpec{Art9: v1alpha1.Art9Policy{
+		Threshold: ptr(0.3), ExtraRules: []v1alpha1.Art9Rule{{Category: "HEALTH", Term: "code zeta", Weight: 0.6}}}}})
+	w.quickstart(func(g *v1alpha1.TopologyGateway) { g.Spec.PolicyRef = "strict" })
+	w.config("gw", func(c *config.GatewayConfig) bool { return c.Policy.Name == "strict" })
+	w.delete(&v1alpha1.GuardPolicy{ObjectMeta: metav1.ObjectMeta{Name: "strict"}})
+	w.status("gw", v1alpha1.ConditionPolicySynced, false, "PolicyNotFound")
+	want := w.config("gw", nil)
+	if p := want.Config.Policy.Art9; p.Threshold != 0.3 || len(p.ExtraRules) != 1 {
+		t.Fatalf("setup: %+v", p)
+	}
+	for how, change := range map[string]func(*corev1.ConfigMap){
+		"edited": func(cm *corev1.ConfigMap) {
+			update(w, cm.Name, cm, func(cm *corev1.ConfigMap) { cm.Data = map[string]string{configKey: "{}"} })
+		},
+		"deleted": func(cm *corev1.ConfigMap) { w.delete(cm) },
+	} {
+		cm := &corev1.ConfigMap{}
+		w.mustGet("gw-config", cm)
+		change(cm)
+		w.eventually(how+" ConfigMap", func() error {
+			now := &corev1.ConfigMap{}
+			if err := w.get("gw-config", now); err != nil {
+				return err
+			}
+			if h := config.Hash([]byte(now.Data[configKey])); h != want.Hash {
+				return fmt.Errorf("not the last good policy: %s", now.Data[configKey])
+			}
+			return nil
+		})
+	}
+}
+
 // Quotes of Windows-1252 read as Latin-1 are control characters. One of them in one card must not stop every update.
 func TestOddCharacterDoesNotFreezeTheConfiguration(t *testing.T) {
 	w := newWorld(t)
@@ -822,17 +949,70 @@ func TestStuckRolloutIsReported(t *testing.T) {
 	w.status("gw", v1alpha1.ConditionDegraded, false, "")
 }
 
-// Tasks hold redacted prompts, and nobody else may get them either.
-func TestForeignStoreGetsNoTasks(t *testing.T) {
+// Tasks hold redacted prompts and the drain sends a key of the gateway: neither may go to a Service that is not its own.
+func TestStoreOfSomebodyElseGetsNothing(t *testing.T) {
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "gw-batch-store"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8080}}}}
+	for name, tc := range map[string]struct {
+		before, after func(*world)
+		reason        string
+	}{
+		"taken from the start": {func(w *world) { w.create(service.DeepCopy()) }, nil, "NameConflict"},
+		"taken later":          {nil, func(w *world) { disown(w, "gw-batch-store", &corev1.Service{}) }, "NameConflict"},
+		"taken while the configuration is too large": {nil, func(w *world) {
+			for i := range 17 {
+				k := testCard(fmt.Sprintf("big-%d", i))
+				k.Spec.Content = strings.Repeat("x", 65536)
+				w.create(&k)
+			}
+			w.status("gw", v1alpha1.ConditionDegraded, true, "ConfigTooLarge")
+			disown(w, "gw-batch-store", &corev1.Service{})
+		}, "ConfigTooLarge"},
+		"taken together with the configuration": {nil, func(w *world) {
+			disown(w, "gw-config", &corev1.ConfigMap{})
+			w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "ChildError")
+			disown(w, "gw-batch-store", &corev1.Service{})
+		}, "NameConflict"},
+		// Anybody can take the name before the next try.
+		"still free": {func(w *world) { w.full(corev1.ResourceServices, service) }, nil, "ChildError"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.secret("keys", "k1")
+			if tc.before != nil {
+				tc.before(w)
+			}
+			w.quickstart(func(g *v1alpha1.TopologyGateway) {
+				g.Spec.GatewayAuth = v1alpha1.GatewayAuth{Enabled: true, APIKeySecretRef: &v1alpha1.OptionalSecretKeyRef{Name: "keys", Key: "token"}}
+				g.Spec.Endpoints.Batch = v1alpha1.BatchEndpoints{Enabled: true, Offpeak: v1alpha1.OffpeakBatch{Enabled: true}}
+			})
+			if tc.after != nil {
+				w.eventually("the drain exists", func() error { return w.get("gw-batch-drain", &batchv1.CronJob{}) })
+				tc.after(w)
+			}
+			w.status("gw", v1alpha1.ConditionDegraded, true, tc.reason)
+			w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "ChildError")
+			w.gone("gw-batch-drain", &batchv1.CronJob{})
+			if err := w.get("gw", &appsv1.Deployment{}); apierrors.IsNotFound(err) {
+				return // no pod reads the configuration
+			}
+			w.config("gw", func(c *config.GatewayConfig) bool {
+				return c.Endpoints.Batch.StoreURL == "" && c.Endpoints.Batch.Enabled
+			})
+		})
+	}
+}
+
+func TestStoreWaitsForItsOwnVolume(t *testing.T) {
 	w := newWorld(t)
-	w.create(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "gw-batch-store"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8080}}}})
+	w.full(corev1.ResourcePersistentVolumeClaims, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "probe"}, Spec: corev1.PersistentVolumeClaimSpec{
+		AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+		Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: quantity("1Gi")}}}})
 	w.quickstart(func(g *v1alpha1.TopologyGateway) {
 		g.Spec.Endpoints.Batch = v1alpha1.BatchEndpoints{Enabled: true, Offpeak: v1alpha1.OffpeakBatch{Enabled: true}}
 	})
-	w.status("gw", v1alpha1.ConditionDegraded, true, "NameConflict")
 	w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "ChildError")
-	if b := w.config("gw", nil).Config.Endpoints.Batch; b.StoreURL != "" || !b.Enabled {
-		t.Errorf("batch: %+v", b)
+	if err := w.get("gw-batch-store", &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the store would start with the volume of whoever takes the name: %v", err)
 	}
 }
 

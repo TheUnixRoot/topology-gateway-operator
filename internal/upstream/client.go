@@ -518,12 +518,16 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 		if err != nil {
 			return nil, broken(d, err, at)
 		}
-		if tooLarge || !isObject(raw) {
+		if status := onlyError(raw, x.capability); status != 0 {
+			at.Status = status
+			return refused(x, status, resp.Header, raw, at)
+		}
+		if tooLarge || !isObject(raw) || leaks(raw, x.auth, x.capability) {
 			at.Outcome = OutcomeInvalidResponse
 			return nil, neutral
 		}
 		at.Outcome = OutcomeOK
-		return &reply{status: resp.StatusCode, header: resp.Header, body: scrub(x.auth, raw)}, success
+		return &reply{status: resp.StatusCode, header: resp.Header, body: raw}, success
 	}
 	s := newStream(resp.Body, d, timeout, x.b.Breaker)
 	first, err := s.read()
@@ -545,8 +549,7 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 	if !d.timer.Stop() { // expired in this very moment
 		return nil, broken(d, errTimeout, at)
 	}
-	s.note(first)
-	s.first, s.auth, s.mode = scrub(x.auth, first), x.auth, x.b.Auth
+	s.first, s.auth, s.mode = first, x.auth, x.b.Auth
 	keep = true
 	at.Outcome = OutcomeOK
 	return &reply{status: resp.StatusCode, header: resp.Header, stream: s}, neutral
@@ -610,47 +613,77 @@ func clientError(auth string, status int, h http.Header, raw []byte) []byte {
 	return oai.Encode((&oai.Error{Status: status, Type: "invalid_request_error", Code: "upstream_rejected", Message: msg}).Body())
 }
 
-// scrub replaces a JSON answer or a stream event that arrived with a 2xx status when it reports an error and quotes the credential.
-// Without the first condition a short dummy token would destroy normal answers.
-func scrub(auth string, raw []byte) []byte {
-	if !reportsError(raw) || !quotes(raw, auth) {
-		return raw
-	}
-	return oai.Encode((&oai.Error{Type: "upstream_error", Code: "upstream_failed", Message: "the backend reported an error"}).Body())
-}
+// minSecret is the length from which a credential is no dummy such as "none" or "EMPTY", which may be part of any text.
+const minSecret = 16
 
-// reportsError also finds the error of a single choice, and distrusts what is not JSON.
-func reportsError(raw []byte) bool {
-	var e struct {
-		Error   json.RawMessage `json:"error"`
-		Choices []struct {
-			Error json.RawMessage `json:"error"`
-		} `json:"choices"`
+// leaks reports whether something that arrived with a 2xx status quotes the credential. Proxies report errors in many forms, so a
+// dummy is only fine in what is clearly an answer, and a real credential nowhere.
+func leaks(raw []byte, auth, capability string) bool {
+	if !quotes(raw, auth) {
+		return false
 	}
-	if _, bad := errors.AsType[*json.SyntaxError](json.Unmarshal(raw, &e)); bad || present(e.Error) {
+	var m map[string]json.RawMessage
+	if len(credential(auth)) >= minSecret || json.Unmarshal(raw, &m) != nil || embeddedError(raw) != 0 ||
+		(answerIn(m, capability) == nil && !present(m["usage"])) { // the last event of a stream may hold nothing but the usage
 		return true
 	}
-	for _, c := range e.Choices {
-		if present(c.Error) {
-			return true
+	var choices []struct{ Error json.RawMessage }
+	_ = json.Unmarshal(m["choices"], &choices)
+	return slices.ContainsFunc(choices, func(c struct{ Error json.RawMessage }) bool { return !empty(c.Error) })
+}
+
+// answerIn returns the field that makes a document an answer, or nil.
+func answerIn(m map[string]json.RawMessage, capability string) json.RawMessage {
+	v := m["choices"]
+	switch capability {
+	case config.CapDecision:
+		v = m["answers"]
+	case config.CapDiffusion, config.CapEmbeddings:
+		v = m["data"]
+	case config.CapBatch:
+		if present(m["id"]) { // a batch, which may carry the error it ended with
+			return m["id"]
 		}
+		v = m["data"]
 	}
-	return false
+	if len(v) == 0 || (v[0] != '[' && v[0] != '{') { // some errors have their text there
+		return nil
+	}
+	return v
+}
+
+// onlyError returns the status of an error that arrived as a JSON 200 without any answer, or 0.
+func onlyError(raw []byte, capability string) int {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || !empty(answerIn(m, capability)) {
+		return 0
+	}
+	return embeddedError(raw)
 }
 
 func present(v json.RawMessage) bool { return len(v) > 0 && string(v) != "null" }
+
+// empty also covers what servers send in a field they do not use.
+func empty(v json.RawMessage) bool {
+	return slices.Contains([]string{"", "null", "false", "0"}, string(bytes.Trim(v, "{}[]\" \t\r\n")))
+}
 
 // maxNesting bounds how many times JSON may have been packed into a JSON string, as proxies do with the error they got.
 const maxNesting = 4
 
 var escape = regexp.MustCompile(`\\(?:u[0-9A-Fa-f]{4}|.)`)
 
+// credential of an Authorization value.
+func credential(auth string) string {
+	if _, v, ok := strings.Cut(auth, " "); ok && v != "" {
+		return v
+	}
+	return auth
+}
+
 // quotes reports whether raw contains the credential of an Authorization value, also in the escaped forms of JSON.
 func quotes(raw []byte, auth string) bool {
-	cred := []byte(auth)
-	if _, v, ok := strings.Cut(auth, " "); ok && v != "" {
-		cred = []byte(v)
-	}
+	cred := []byte(credential(auth))
 	if len(cred) == 0 {
 		return false
 	}

@@ -250,6 +250,8 @@ func (s *Server) answer(w http.ResponseWriter, r *http.Request, t *turn) {
 		t.fail(w, e)
 		return
 	}
+	t.insp.Original, t.insp.Redacted = nil, nil // a stream may last for minutes, and there is no failover any more
+	t.mem.keep(t.mem.size)                      // the transport has the encoded request until the answer ends
 	t.headers(w.Header(), res)
 	if res.Stream != nil {
 		s.streamAnswer(w, r, t, res)
@@ -348,17 +350,15 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 	}
 	var loops map[string]*vsr.TextLoop
 	fields := []string{"reasoning_content", "reasoning", "content"}
-	if f, _ := t.insp.Original["response_format"].(map[string]any); f != nil {
-		if kind, _ := f["type"].(string); strings.HasPrefix(kind, "json") {
-			fields = fields[:2] // equal rows are normal in a JSON document, and cutting it makes it invalid
-		}
+	if t.json {
+		fields = fields[:2] // equal rows are normal in a JSON document, and cutting it makes it invalid
 	}
 	if t.sn.cfg.Policy.LoopGuard.DetectTextStreamLoops {
 		loops = map[string]*vsr.TextLoop{}
 	}
 	var usage map[string]any
 	last := map[string]any{} // id, model... of the stream, for the events the gateway adds
-	first, status, loopSeen, failed := true, http.StatusOK, false, false
+	first, loopSeen := true, false
 	open := map[int64]bool{} // choices seen; false once they have a finish_reason
 	own := func(finish string, extra map[string]any) []byte {
 		cs := []any{}
@@ -393,11 +393,11 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 	}
 	for {
 		data, err := res.Stream.Next()
-		if errors.Is(err, io.EOF) || err != nil && failed { // the client already has the error of the backend
+		if errors.Is(err, io.EOF) {
 			if flush() == nil {
 				_ = send([]byte("[DONE]"))
 			}
-			end(status)
+			end(http.StatusOK)
 			return
 		}
 		if err != nil {
@@ -447,9 +447,6 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 		if u, ok := chunk["usage"].(map[string]any); ok {
 			usage = u
 		}
-		if chunk["error"] != nil {
-			failed, status, t.ev.Detail = true, http.StatusBadGateway, "stream_error"
-		}
 		track(open, chunk)
 		reason := ""
 		if loops != nil && !loopSeen {
@@ -474,7 +471,7 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 			if flush() == nil && send(own("stop", map[string]any{"topology_notice": map[string]any{"code": "text_stream_loop", "reason": reason, "message": "The answer was cut because the model was repeating itself."}})) == nil {
 				_ = send([]byte("[DONE]"))
 			}
-			end(status)
+			end(http.StatusOK)
 			return
 		}
 	}
@@ -629,7 +626,10 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, t *turn, body m
 		}
 	}
 	t.headers(w.Header(), nil)
-	oai.WriteJSON(w, http.StatusOK, out)
+	raw := oai.Encode(out)
+	t.mem.endWork() // the client may read slowly
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(raw)
 	t.finish(http.StatusOK)
 }
 

@@ -21,6 +21,7 @@ info:
 
     Every error uses the envelope of the `Error` schema. An error found after a stream started travels as its last event, because
     the status 200 is already on the wire.
+    An error that a backend reports with a status 200 instead of an answer is handled like the HTTP error it describes.
   license:
     name: MIT
     identifier: MIT
@@ -718,7 +719,7 @@ components:
       in: header
       description: |
         Groups the turns of one conversation for pinning and loop detection. Defaults to a digest of the messages up to the first
-        answer; a first turn without this header never continues another conversation.
+        answer to a user; a first turn without this header never continues another conversation.
       schema: {type: string}
     ExecutionMode:
       name: X-Execution-Mode

@@ -1,12 +1,10 @@
 package guard
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -45,7 +43,10 @@ var numericParams = map[string]bool{
 	"width": true, "height": true, "dimensions": true,
 }
 
-const minMedia = 256 // shorter base64 is also read as text
+const (
+	minMedia = 256 // shorter base64 is also read as text
+	minLine  = 60  // encoders write lines of 64 or 76 characters, longer than any account number
+)
 
 // scope of a value inside the body.
 type scope struct {
@@ -57,8 +58,7 @@ type scope struct {
 // group collects the user texts of one request, to score them together.
 type group struct {
 	texts    []string
-	views    []string // the same texts without their escapes
-	escaped  bool     // some view differs from its text
+	escaped  bool // some text has escapes
 	identity bool
 }
 
@@ -67,6 +67,7 @@ type group struct {
 type walker struct {
 	red    *Redactor // nil = inspect only
 	sc     *scanner
+	dec    decoder
 	pii    map[string]int
 	groups []group
 	tokens bool
@@ -90,7 +91,11 @@ func (e *Engine) Inspect(body map[string]any, ep Endpoint) *Inspection {
 		if len(g.texts) > 1 || g.identity { // the identity may come from a key or a number
 			w.sc.scan(g.identity, g.texts...)
 			if g.escaped {
-				w.sc.scan(g.identity, g.views...)
+				w.sc.start(g.identity)
+				for _, t := range g.texts {
+					w.sc.add(w.dec.deepest(t))
+				}
+				w.sc.finish()
 			}
 		}
 	}
@@ -329,54 +334,55 @@ func countNodes(v any) int {
 }
 
 func (w *walker) text(s, key string, c scope) string {
-	if mime, payload, ok := dataURI(s); ok {
-		if out, ok := w.payload(payload, textual(mime), c); ok {
-			return s[:len(s)-len(payload)] + out
+	if mime, p, ok := dataURI(s); ok {
+		if out, ok := w.payload(s, p, textual(mime), c); ok {
+			return out
 		}
 	} else if mediaKeys[key] {
-		if out, ok := w.payload(s, false, c); ok {
+		if out, ok := w.payload(s, s, false, c); ok {
 			return out
 		}
 	}
 	return w.plain(s, c)
 }
 
-// payload inspects base64. ok is false when the letters themselves must be read as text: they are not base64, or they may only
-// look like it because they are few or have line breaks.
-func (w *walker) payload(s string, isText bool, c scope) (out string, ok bool) {
-	p, _ := unescape(s, nil)                                          // "=" is "%3D" in a URL
-	p = strings.ReplaceAll(strings.ReplaceAll(p, "\n", ""), "\r", "") // encoders for files and mail wrap the lines
-	enc := codec(p)
+// payload inspects the base64 at the end of s: its content when that is text, whatever its label says. Media is returned as it is.
+// ok is false when the letters themselves must be read as text: they are not base64, or they may only look like it because they
+// are few or in lines of words.
+func (w *walker) payload(s, payload string, isText bool, c scope) (out string, ok bool) {
+	p, enc := base64Payload(payload)
 	if enc == nil {
 		return s, false
 	}
-	if out := w.encoded(p, enc, isText, c); out != p {
-		return out, true
-	}
-	return s, p == s && len(s) >= minMedia
-}
-
-// encoded inspects a base64 payload when its content is text, whatever its label says. Media is returned as it is.
-func (w *walker) encoded(p string, enc *base64.Encoding, isText bool, c scope) string {
+	ok = len(p) >= minMedia && evenLines(p)
 	if !isText {
-		head, _ := enc.DecodeString(p[:min(len(p), 1024)/4*4])
-		if !printable(head) {
-			return p
+		head, _ := enc.DecodeString(p[:min(len(p), 1024)]) // an error at the cut does not matter
+		if !printable(string(head)) {
+			return s, ok
 		}
 	}
-	raw, err := enc.DecodeString(p)
-	if err != nil || !isText && !(printable(raw) && utf8.Valid(raw)) {
-		return p
+	var b strings.Builder // it makes no second copy of a large file
+	b.Grow(enc.DecodedLen(len(p)))
+	_, err := io.Copy(&b, base64.NewDecoder(enc, strings.NewReader(p)))
+	t := b.String()
+	if err != nil || !isText && !(printable(t) && utf8.ValidString(t)) {
+		return s, ok
 	}
-	t := string(raw)
-	if r := w.plain(t, c); r != t {
-		return enc.EncodeToString([]byte(r))
+	r := w.plain(t, c)
+	if r == t {
+		return s, ok
 	}
-	return p
+	b.Reset()
+	b.Grow(len(s) - len(payload) + enc.EncodedLen(len(r)))
+	b.WriteString(s[:len(s)-len(payload)])
+	e := base64.NewEncoder(enc, &b)
+	_, _ = io.WriteString(e, r) // a Builder never fails
+	_ = e.Close()
+	return b.String(), true
 }
 
-func printable(b []byte) bool {
-	return !bytes.ContainsFunc(b, func(r rune) bool { return r < 0x20 && !strings.ContainsRune("\t\n\r\f\v\x1b", r) || r == 0x7f })
+func printable(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 && !strings.ContainsRune("\t\n\r\f\v\x1b", r) || r == 0x7f })
 }
 
 // dataURI splits a base64 data: URI.
@@ -396,33 +402,62 @@ func dataURI(s string) (mime, payload string, ok bool) {
 
 func textual(mime string) bool { return mime == "" || strings.HasPrefix(mime, "text/") }
 
-// codec returns the encoding of a payload, or nil when it is not base64.
-func codec(s string) *base64.Encoding {
-	body := strings.TrimRight(s, "=")
-	pad, std, url := len(s)-len(body), false, false
-	for i := 0; i < len(body); i++ {
-		switch c := body[i]; {
+// base64Payload undoes the escapes of a URL, where "=" is "%3D", and returns the encoding, or nil when p is not base64. p may
+// have line breaks, as encoders for files and mail write them and decoders ignore them.
+func base64Payload(s string) (p string, enc *base64.Encoding) {
+	d := decoder{view: s}
+	d.next(nil)
+	p = strings.Trim(d.view, "\r\n")
+	n, pad, std, url := 0, 0, false, false
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '\n' || c == '\r' {
+			continue
+		}
+		n++
+		switch {
+		case c == '=':
+			pad++
+			continue
 		case isAlnum(c):
 		case c == '+' || c == '/':
 			std = true
 		case c == '-' || c == '_':
 			url = true
 		default:
-			return nil
+			return p, nil
+		}
+		if pad > 0 {
+			return p, nil
 		}
 	}
-	if pad > 2 || std && url || len(body)%4 == 1 || pad > 0 && len(s)%4 != 0 {
-		return nil
+	if pad > 2 || std && url || (n-pad)%4 == 1 || pad > 0 && n%4 != 0 {
+		return p, nil
 	}
-	switch raw := pad == 0 && len(s)%4 != 0; {
+	switch raw := pad == 0 && n%4 != 0; {
 	case url && raw:
-		return base64.RawURLEncoding
+		return p, base64.RawURLEncoding
 	case url:
-		return base64.URLEncoding
+		return p, base64.URLEncoding
 	case raw:
-		return base64.RawStdEncoding
+		return p, base64.RawStdEncoding
 	}
-	return base64.StdEncoding
+	return p, base64.StdEncoding
+}
+
+// evenLines tells whether base64 is in one line, or in long lines that all have the same length but the last one. People do not
+// write like that, and the letters of an image, read as text, contain short words such as "hiv".
+func evenLines(p string) bool {
+	width := strings.IndexByte(p, '\n')
+	if width < 0 {
+		return true
+	}
+	for ; len(p) > width; p = p[width+1:] {
+		if strings.IndexByte(p[:width+1], '\n') != width {
+			return false
+		}
+	}
+	return width >= minLine && !strings.Contains(p, "\n")
 }
 
 // plain inspects one text and returns it redacted.
@@ -430,26 +465,28 @@ func (w *walker) plain(s string, c scope) string {
 	if s == "" {
 		return s
 	}
-	fs, views, id := w.find(s, c)
-	for _, v := range views {
-		w.sc.scan(id, v)
+	fs, levels, id := w.find(s, c)
+	w.sc.scan(id, s)
+	w.dec.view = s
+	for range levels {
+		w.dec.next(nil)
+		w.sc.scan(id, w.dec.view)
 	}
 	if !c.system {
 		g := &w.groups[len(w.groups)-1]
-		g.texts, g.views = append(g.texts, s), append(g.views, views[len(views)-1])
-		g.escaped = g.escaped || len(views) > 1
+		g.texts, g.escaped = append(g.texts, s), g.escaped || levels > 0
 	}
 	return w.replace(s, fs)
 }
 
 // find looks for PII in one text or key, and notes when a user names somebody. A marker counts as the value it stands for.
-func (w *walker) find(s string, c scope) (fs []Finding, views []string, identity bool) {
-	fs, views = detect(s)
-	identity = hasIdentity(fs) || slices.ContainsFunc(views, hasIdentityMarker)
+func (w *walker) find(s string, c scope) (fs []Finding, levels int, identity bool) {
+	fs, levels, identity = w.dec.detect(s)
+	identity = identity || hasIdentity(fs)
 	if identity && !c.system {
 		w.groups[len(w.groups)-1].identity = true
 	}
-	return fs, views, identity
+	return fs, levels, identity
 }
 
 func (w *walker) replace(s string, fs []Finding) string {

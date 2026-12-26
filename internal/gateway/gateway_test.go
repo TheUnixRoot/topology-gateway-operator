@@ -607,6 +607,47 @@ func TestImplicitConversations(t *testing.T) {
 	}
 }
 
+// Many applications open every conversation with the same greeting of the assistant. It identifies nobody.
+func TestAssistantGreetingIsNotAConversation(t *testing.T) {
+	r := start(t, nil, backend(newMock(t, "cloud"), "chat"))
+	say := func(role, text string) any { return map[string]any{"role": role, "content": text} }
+	domain := func(msgs ...any) string {
+		t.Helper()
+		msgs = append([]any{say("system", "You are helpful."), say("assistant", "Hello, how can I help you today?")}, msgs...)
+		return r.post("/v1/chat/completions", map[string]any{"messages": msgs}, "Authorization", "Bearer app-key").header.Get("X-Topology-Domain")
+	}
+	if d := domain(say("user", "my kubernetes cluster is down")); d != "infra" {
+		t.Fatalf("domain %q", d)
+	}
+	if d := domain(say("user", "write a poem about spring")); d != "general" {
+		t.Errorf("a new conversation got the domain %q of somebody else", d)
+	}
+	if d := domain(say("user", "my kubernetes cluster is down"), say("assistant", "Since when?"), say("user", "since monday")); d != "infra" {
+		t.Errorf("the second turn lost its domain: %q", d)
+	}
+}
+
+// Calls without a conversation must not push the pins of the chats out of the memory.
+func TestSingleCallsKeepNoPins(t *testing.T) {
+	r, _ := startBatch(t, nil, backend(newMock(t, "cloud"), "chat", "decision", "diffusion", "batch"))
+	pins := func() int64 { return r.srv.routing.Stats().Pins }
+	r.post("/v1/systemone", decision("kubernetes"))
+	r.post("/v1/images/generations", map[string]any{"prompt": "a kubernetes cluster"})
+	if res := r.post("/v1/batch/tasks", map[string]any{"endpoint": "chat", "body": chat("kubernetes")}); res.status != 202 {
+		t.Fatalf("%d %s", res.status, res.raw)
+	}
+	if n, err := r.srv.snap.Load().store.Drain(context.Background(), true, true); err != nil {
+		t.Fatal(n, err)
+	}
+	if n := pins(); n != 0 {
+		t.Errorf("%d pins that no later turn can read", n)
+	}
+	r.post("/v1/systemone", decision("kubernetes"), "X-Session-Id", "s")
+	if n := pins(); n != 1 {
+		t.Errorf("%d pins of a named conversation", n)
+	}
+}
+
 // coder is a request of a coding agent, which keeps the highest tier it reached.
 func coder(text string, history ...any) map[string]any {
 	tool := func(name string) any {

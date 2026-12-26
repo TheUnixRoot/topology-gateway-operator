@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,10 +15,8 @@ import (
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/upstream"
 )
-
-// maxSlotWait is how long a task waits for a slot before it goes back to the queue. Most of its hour is then left for the call.
-const maxSlotWait = 20 * time.Minute
 
 var errNotNow = errors.New("the backend cannot take the task now")
 
@@ -24,19 +25,13 @@ type Executor struct {
 	srv *Server
 
 	mu   sync.Mutex
-	sems map[string]*slots
-}
-
-type slots struct {
-	limit int
-	busy  int
-	free  chan struct{} // closed and replaced when a slot is released
+	busy map[string]int // calls by backend
 }
 
 var _ batch.Executor = (*Executor)(nil)
 
 // NewExecutor returns the executor used by the batch store.
-func NewExecutor(s *Server) *Executor { return &Executor{srv: s, sems: map[string]*slots{}} }
+func NewExecutor(s *Server) *Executor { return &Executor{srv: s, busy: map[string]int{}} }
 
 // offpeak says whether a backend can run stored tasks. One in passthrough mode cannot: the credential of the client is never stored.
 func offpeak(b *config.Backend) bool {
@@ -108,51 +103,73 @@ func (x *Executor) Retention() time.Duration {
 	return time.Duration(h) * time.Hour
 }
 
-func (x *Executor) slot(b *config.Backend) *slots {
-	s := x.sems[b.Name]
-	if s == nil {
-		s = &slots{free: make(chan struct{})}
-		x.sems[b.Name] = s
+// waitsFor names the backends that can run the task, now or in their window, for Room. Those that were called and failed are left
+// out: they would fail again while the task waits for a slot of the others.
+func (t *turn) waitsFor() string {
+	t.allow = offpeak
+	var names []string
+	for _, b := range t.candidates() {
+		if !slices.ContainsFunc(t.fallback, func(f string) bool {
+			name, outcome, _ := strings.Cut(f, "=")
+			return name == b.Name && outcome != upstream.OutcomeBreakerOpen
+		}) {
+			names = append(names, b.Name)
+		}
 	}
-	s.limit = b.Batch.MaxConcurrency
-	return s
+	slices.Sort(names) // the order of the candidates changes with the load
+	return t.sn.waitPrefix() + strings.Join(names, ",")
 }
 
-func (x *Executor) hasRoom(b *config.Backend) bool {
+func (sn *snapshot) waitPrefix() string { return strconv.FormatInt(sn.loadedAt.UnixNano(), 36) + ":" }
+
+// Room is the number of tasks that the backends of a waitsFor can take now. After a change of the configuration it is not known
+// which backends those are, so the tasks have to be tried again.
+func (x *Executor) Room(waitsFor string, now time.Time, force bool) (n int) {
+	sn := x.srv.snap.Load()
+	list, ok := strings.CutPrefix(waitsFor, sn.waitPrefix())
+	if !ok {
+		return x.Slots(now, force)
+	}
+	names := strings.Split(list, ",")
+	for _, st := range sn.client.Status() {
+		if st.Breaker == upstream.StateOpen || !slices.Contains(names, st.Name) {
+			continue
+		}
+		if b := sn.cfg.Backend(st.Name); offpeakOpen(b, now, force) {
+			free := max(x.free(b), 0)
+			if st.Breaker == upstream.StateHalfOpen { // it lets one call through
+				free = min(free, 1)
+			}
+			n += free
+		}
+	}
+	return n
+}
+
+// free is the number of free slots of a backend. It is negative for a while after a reload that lowers the limit.
+func (x *Executor) free(b *config.Backend) int {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	s := x.slot(b)
-	return s.busy < s.limit
+	return b.Batch.MaxConcurrency - x.busy[b.Name]
 }
 
-// acquire waits for a slot of the backend, so that maxConcurrency also holds while a task fails over.
-func (x *Executor) acquire(ctx context.Context, b *config.Backend) error {
-	for {
-		x.mu.Lock()
-		s := x.slot(b)
-		if s.busy < s.limit {
-			s.busy++
-			x.mu.Unlock()
-			return nil
-		}
-		wait := s.free
-		x.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-wait:
-		}
+func (x *Executor) hasRoom(b *config.Backend) bool { return x.free(b) > 0 }
+
+// acquire takes a slot of the backend, so that maxConcurrency also holds while a task fails over.
+func (x *Executor) acquire(b *config.Backend) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.busy[b.Name] >= b.Batch.MaxConcurrency {
+		return false
 	}
+	x.busy[b.Name]++
+	return true
 }
 
 func (x *Executor) release(name string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if s := x.sems[name]; s != nil {
-		s.busy--
-		close(s.free)
-		s.free = make(chan struct{})
-	}
+	x.busy[name]--
 }
 
 // Execute runs one task. The payload was redacted before it was stored; the guard still looks at it again, so that a policy that
@@ -172,7 +189,7 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 	if t.ep == guard.EndpointChat && isVision(body) {
 		t.capability = config.CapVision
 	}
-	t.tenant, t.session = task.Tenant, task.ID
+	t.tenant = task.Tenant
 	t.model(body)
 	t.allow = offpeak
 	fail := func(e *oai.Error) batch.Outcome {
@@ -182,7 +199,7 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 		reason, _ := e.Extra["reason"].(string)
 		o.Retry = e.Status == http.StatusTooManyRequests && e.Type != errPolicy || e.Status >= 500 || reason == noLocalBackend || reason == localBackendDown
 		if s, ok := oai.Int(e.Extra["retry_after"]); ok && o.Retry { // every circuit is open: nothing was sent
-			o.NotBefore = time.Now().Add(time.Duration(s) * time.Second)
+			o.NotBefore, o.WaitsFor = time.Now().Add(time.Duration(s)*time.Second), t.waitsFor()
 		}
 		return o
 	}
@@ -193,6 +210,9 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 	now := time.Now()
 	if at := t.opens(now, force); at.After(now) {
 		return batch.Outcome{NotBefore: at}, nil
+	}
+	if open := t.candidates(); len(open) > 0 && !slices.ContainsFunc(open, x.hasRoom) { // no need to route it now
+		return batch.Outcome{NotBefore: now, WaitsFor: t.waitsFor()}, nil
 	}
 	t.routeRequest(ctx)
 	if at := t.opens(now, force); at.After(now) { // the domain can bring an adapter that only a closed backend has
@@ -207,28 +227,28 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 		}
 	}
 	defer drop()
-	notNow := false
+	full, stale := false, false
 	t.acquire = func(b *config.Backend) error {
-		if held == b.Name {
-			return nil // second attempt on the same backend, without the adapter
+		if held != b.Name { // else it is the second attempt, without the adapter
+			drop()
+			if !x.acquire(b) {
+				full = true
+				return errNotNow
+			}
+			held = b.Name
 		}
-		drop()
-		wait, cancel := context.WithTimeout(ctx, maxSlotWait)
-		defer cancel()
-		if x.acquire(wait, b) != nil {
-			notNow = true
-			return errNotNow
-		}
-		held = b.Name
-		if !offpeakOpen(b, time.Now(), force) { // it closed while the task was waiting
-			notNow = true
+		// The window closed or the configuration changed since the task was inspected: it has to start over.
+		if stale = !offpeakOpen(b, time.Now(), force) || x.srv.snap.Load() != t.sn; stale {
 			return errNotNow
 		}
 		return nil
 	}
 	res, e := t.call(ctx)
-	if notNow {
-		return batch.Outcome{NotBefore: t.opens(time.Now(), force)}, nil
+	switch {
+	case stale:
+		return batch.Outcome{NotBefore: time.Now()}, nil
+	case full:
+		return batch.Outcome{NotBefore: time.Now(), WaitsFor: t.waitsFor()}, nil
 	}
 	if e != nil {
 		return fail(e), ctx.Err()

@@ -67,7 +67,8 @@ type Server struct {
 	routing *router.State
 	loops   *guard.LoopState
 	sticky  *vsr.Sticky
-	bodies  *semaphore.Weighted // memory of the request bodies in flight
+	bodies  *semaphore.Weighted // memory that the requests in flight hold
+	work    *semaphore.Weighted // memory of the work on them
 	started time.Time
 
 	snap     atomic.Pointer[snapshot]
@@ -102,7 +103,7 @@ func New(o Options) (*Server, error) {
 		o.Logger = slog.Default()
 	}
 	s := &Server{opts: o, log: o.Logger, metrics: telemetry.NewMetrics(), bus: telemetry.NewBus(eventBuffer), routing: router.NewState(),
-		loops: guard.NewLoopState(), sticky: vsr.NewSticky(stickyEntries, stickyTTL), bodies: semaphore.NewWeighted(bodyBudget), started: time.Now(), warm: make(chan struct{}, 1)}
+		loops: guard.NewLoopState(), sticky: vsr.NewSticky(stickyEntries, stickyTTL), bodies: semaphore.NewWeighted(bodyBudget), work: semaphore.NewWeighted(workBudget), started: time.Now(), warm: make(chan struct{}, 1)}
 	s.pool = upstream.NewPool(upstream.PoolOptions{Transport: o.Transport, OnBreaker: func(name, from, to string) {
 		s.metrics.BreakerState(name, to)
 		s.bus.Publish(telemetry.Event{Type: "breaker", Backend: name, From: from, To: to})

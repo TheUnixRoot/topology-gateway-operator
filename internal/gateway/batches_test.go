@@ -110,15 +110,13 @@ func TestBatchListPagesThroughEveryProvider(t *testing.T) {
 	ba, bb, bc := backend(a), backend(b), backend(c)
 	ba.Priority, bc.Priority = 300, 1 // the order of the pages does not depend on it
 	r := start(t, batchesOn, ba, bb, bc)
-	r.post("/v1/batches", map[string]any{"input_file_id": "file-1"}) // c comes first
-	tag := pc.list[0]["metadata"].(map[string]any)[tenantTag]        // the mocks share one credential
-	pc.list = nil
+	client := &turn{sn: r.srv.snap.Load(), tenant: tenantOf(r.cfg, httptest.NewRequest("GET", "/", nil))}
 	var want []string
 	for i := range 7 { // every other batch is somebody else's
 		for name, p := range map[string]*batchAPI{"a": pa, "c": pc} {
 			m := map[string]any{tenantTag: "somebody else"}
 			if i%2 == 0 {
-				m[tenantTag] = tag
+				m[tenantTag] = client.batchTag(r.cfg.Backend(name))
 				want = append(want, name+"~batch_"+strconv.Itoa(i+1))
 			}
 			p.add(m)
@@ -206,6 +204,28 @@ func TestProviderBatchesAreTenantScoped(t *testing.T) {
 	// The provider sees neither the names of the tenants nor a digest that it could test guesses against.
 	for _, c := range m.seen("") {
 		contains(t, c.path, c.body, []string{"key-of", "forged", digest("t:alice"), digest("t:bob"), `"bob"`, `"alice"`})
+	}
+}
+
+// The account at the provider, and its batches, stay the same when its token is replaced.
+func TestProviderBatchesSurviveATokenRotation(t *testing.T) {
+	m := newMock(t, "p")
+	newBatchAPI(m)
+	r := start(t, batchesOn, backend(m))
+	h := []string{"X-Tenant-Id", "alice"}
+	id := fmt.Sprint(r.post("/v1/batches", map[string]any{"input_file_id": "file-1"}, h...).json["id"])
+	r.file("secrets/p", "another-"+backendToken)
+	if changed, err := r.srv.Reload(); !changed || err != nil {
+		t.Fatal(changed, err)
+	}
+	if res := r.get("/v1/batches/"+id, h...); res.status != 200 {
+		t.Errorf("get: %d %s", res.status, res.raw)
+	}
+	if res := r.post("/v1/batches/"+id+"/cancel", nil, h...); res.status != 200 {
+		t.Errorf("cancel: %d %s", res.status, res.raw)
+	}
+	if got := ids(t, r, 5, h...); len(got) != 1 {
+		t.Errorf("list: %v", got)
 	}
 }
 

@@ -96,9 +96,14 @@ func (c *counter) walk(v any, key string) {
 
 func isMedia(s, key string) bool {
 	if mime, p, ok := dataURI(s); ok {
-		return !textual(mime) && codec(p) != nil
+		return !textual(mime) && isBase64(p)
 	}
-	return mediaKeys[key] && len(s) >= minMedia && codec(s) != nil
+	return mediaKeys[key] && len(s) >= minMedia && isBase64(s)
+}
+
+func isBase64(s string) bool {
+	p, enc := base64Payload(s)
+	return enc != nil && evenLines(p)
 }
 
 // Cost of a usage in USD. discount multiplies the price of batch work; an invalid one counts as no discount.

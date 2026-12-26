@@ -7,13 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
 )
 
 var (
@@ -63,32 +64,40 @@ func newStream(body io.ReadCloser, d *deadline, idle time.Duration, cfg config.B
 }
 
 // Next returns the payload of the next `data:` event. It returns io.EOF after [DONE], or when the connection ends after every
-// choice has finished. An event with an error is the last one: ErrBackend follows it. Other errors match ErrStalled or
-// ErrInterrupted; when the caller's context ended they also match its error. Only the time spent waiting inside Next counts as silence, and comments do not break it. The caller owns the slice.
+// choice has finished. An event with an error is the last one: ErrBackend follows it. An event that quotes the credential is
+// replaced by such an error. Other errors match ErrStalled or ErrInterrupted; when the caller's context ended they also match its
+// error. Only the time spent waiting inside Next counts as silence, and comments do not break it. The caller owns the slice.
 func (s *Stream) Next() ([]byte, error) {
-	if s.first != nil {
-		data := s.first
-		s.first = nil
-		return data, nil
-	}
 	if s.err != nil {
 		return nil, s.err
 	}
-	s.d.timer.Reset(s.idle)
-	data, err := s.read()
-	s.d.timer.Stop()
-	if err != nil {
-		s.err = s.end()
-		return nil, s.err
+	data := s.first
+	s.first = nil
+	if data == nil {
+		var err error
+		s.d.timer.Reset(s.idle)
+		data, err = s.read()
+		s.d.timer.Stop()
+		if err != nil {
+			s.err = s.end()
+			return nil, s.err
+		}
 	}
-	if status := embeddedError(data); status != 0 {
-		_, v, _ := classify(status, s.mode)
-		s.err = ErrBackend
-		s.release(v, false)
-	} else {
+	status, leak := embeddedError(data), leaks(data, s.auth, config.CapChat) // only chat is streamed
+	if status == 0 && !leak {
 		s.note(data)
+		return data, nil
 	}
-	return scrub(s.auth, data), nil
+	v := neutral
+	if status != 0 {
+		_, v, _ = classify(status, s.mode)
+	}
+	if leak {
+		data = oai.Encode((&oai.Error{Type: "upstream_error", Code: "upstream_failed", Message: "the backend reported an error"}).Body())
+	}
+	s.err = ErrBackend
+	s.release(v, false)
+	return data, nil
 }
 
 // end classifies the end of the stream and releases it.
@@ -236,24 +245,34 @@ func (s *Stream) readLine() ([]byte, error) {
 	}
 }
 
-// embeddedError returns the status of an error sent as an event of a 200 stream, or 0. 502 when it names none. Next to choices an
-// empty error is only a field that a server always sends.
+// errorNames are the codes and types without a number that decide more than "the backend failed": who is to blame, and whether
+// another backend may do better.
+var errorNames = map[string]int{
+	"invalid_request_error": 400, "context_length_exceeded": 400, "content_filter": 400, "content_policy_violation": 400, "tool_use_failed": 400,
+	"authentication_error": 401, "invalid_api_key": 401, "billing_error": 402, "permission_error": 403,
+	"model_not_found": 404, "not_found_error": 404, "request_too_large": 413,
+	"rate_limit_error": 429, "rate_limit_exceeded": 429, "insufficient_quota": 429,
+}
+
+// embeddedError returns the HTTP status that fits an error sent as an event of a stream or as a JSON 200, or 0 when there is no
+// error. 502 when it names none. Next to other fields an empty error is only a field that a server always sends.
 func embeddedError(data []byte) int {
-	var e struct {
-		Error   json.RawMessage   `json:"error"`
-		Choices []json.RawMessage `json:"choices"`
-	}
-	if json.Unmarshal(data, &e) != nil || !present(e.Error) ||
-		(len(e.Choices) > 0 && slices.Contains([]string{`""`, "{}", "[]", "false"}, string(e.Error))) {
+	var m, e map[string]json.RawMessage
+	if json.Unmarshal(data, &m) != nil || !present(m["error"]) || (len(m) > 1 && empty(m["error"])) {
 		return 0
 	}
-	var d struct {
-		Code   any `json:"code"`
-		Status any `json:"status"`
+	_ = json.Unmarshal(m["error"], &e) // it may also be a string
+	var said []string
+	for _, v := range []json.RawMessage{e["code"], e["status"], e["status_code"], m["code"], m["status"], m["status_code"], e["type"], m["type"], m["error"]} {
+		said = append(said, strings.ToLower(strings.Trim(string(v), `"`)))
 	}
-	_ = json.Unmarshal(e.Error, &d)
-	for _, v := range []any{d.Code, d.Status} {
-		if n, err := strconv.Atoi(fmt.Sprint(v)); err == nil && n >= 400 && n <= 599 {
+	for _, v := range said {
+		if n, err := strconv.Atoi(v); err == nil && n >= 400 && n <= 599 {
+			return n
+		}
+	}
+	for _, v := range said {
+		if n := errorNames[v]; n != 0 {
 			return n
 		}
 	}

@@ -238,21 +238,31 @@ func newScanner(lx *lexicon) *scanner {
 
 // scan scores the texts as if they were one, separated by line breaks.
 func (s *scanner) scan(identity bool, texts ...string) {
+	s.start(identity)
+	for _, t := range texts {
+		s.add(t)
+	}
+	s.finish()
+}
+
+func (s *scanner) start(identity bool) {
 	s.identity, s.toks, s.scored = identity, s.toks[:0], 0
 	clear(s.weak)
-	for _, t := range texts {
-		tokenize(t, func(w []byte, start, end int) {
-			s.toks = append(s.toks, token{s.lx.vocab[string(w)], start, end})
-			if len(s.toks) >= scanBlock+2*scanMargin {
-				s.score(len(s.toks) - scanMargin)
-				drop := s.scored - scanMargin
-				s.toks = s.toks[:copy(s.toks, s.toks[drop:])]
-				s.scored = scanMargin
-			}
-		})
-	}
-	s.score(len(s.toks))
 }
+
+func (s *scanner) add(text string) {
+	tokenize(text, func(w []byte, start, end int) {
+		s.toks = append(s.toks, token{s.lx.vocab[string(w)], start, end})
+		if len(s.toks) >= scanBlock+2*scanMargin {
+			s.score(len(s.toks) - scanMargin)
+			drop := s.scored - scanMargin
+			s.toks = s.toks[:copy(s.toks, s.toks[drop:])]
+			s.scored = scanMargin
+		}
+	})
+}
+
+func (s *scanner) finish() { s.score(len(s.toks)) }
 
 func (s *scanner) find() {
 	s.hits, s.marks[0], s.marks[1] = s.hits[:0], s.marks[0][:0], s.marks[1][:0]

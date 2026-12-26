@@ -12,7 +12,7 @@ Resume here: read this file, continue with the first milestone that is not done.
 | H5 Reconcilers, webhooks, operator | done |
 | H6 envtest suite | done |
 | H7 Images, chart, samples, CI, kind e2e | done; first full kind run 71 passed, 0 failed |
-| H8 Adversarial review, README, DONE.flag | in progress: round 1 (63 findings) fixed, round 2 pending |
+| H8 Adversarial review, README, DONE.flag | in progress: rounds 1 (63 findings) and 2 (20) fixed, last check pending |
 
 ## Toolchain (checked on the build machine)
 
@@ -32,6 +32,15 @@ node; otherwise no pod sandbox starts. `scripts/e2e-kind.sh` sets it.
 ## Key decisions
 
 - `gateway.yaml` (`internal/config`) is the only contract between both planes. It names secret files, never their content.
-- Omitted label selectors select every object of the namespace, so the quickstart needs no labels.
+- Omitted `domainSelector` and `factualCardSelector` select every object of the namespace. Adapters come from the selected domains;
+  `loraSelector` adds others.
 - `questions` of System 1 requests is an object keyed by question id, as in the public API, with the types
   `choice`, `score`, `noul` and `box`.
+- Passthrough credentials go to one origin per gateway (`GatewayConfig.ForeignPassthrough`). Stored tasks never use them.
+- The tenant is an HMAC of the API key and `X-Tenant-Id`; provider batches carry a tag derived from it in their metadata.
+- Embedding calls have a circuit of their own, so that routing can never take the chat down.
+- A lost or invalid GuardPolicy publishes the stricter of the last good one and the defaults.
+- The operator neither adopts nor uses objects it does not own. With a foreign ConfigMap it removes the gateway pods.
+- Memory of the data plane: 256 MiB for what requests hold, 256 MiB for the work on them, then `503 gateway_busy`.
+- An off-peak task that finds its window closed, its backend full or its circuit open goes back to the queue with its attempt. The
+  store looks for due work once a minute; the CronJob is an additional trigger.

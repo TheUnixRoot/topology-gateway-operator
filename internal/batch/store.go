@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -401,10 +402,16 @@ func (s *Store) prepareDrain(ctx context.Context) (int64, error) {
 	return s.pending(ctx)
 }
 
-// lift makes every pending task due now.
+// lift makes every pending task due now, and empties the wait lists.
 func (s *Store) lift(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET not_before = 0 WHERE status = 'pending' AND not_before > 0`)
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET not_before = 0 WHERE status = 'pending' AND not_before <> 0`)
 	return storeError(err)
+}
+
+// due says whether a task could start now. Those on a wait list count: only a drain knows whether they still have to wait.
+func (s *Store) due(ctx context.Context) (ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks INDEXED BY tasks_queue WHERE status = 'pending' AND not_before <= ?)`, s.nowMilli()).Scan(&ok)
+	return ok, storeError(err)
 }
 
 // setDrainMark records the drain that is active, so that the next process can go on with it. drainNone clears the mark.
@@ -431,19 +438,52 @@ func (s *Store) drained(ctx context.Context) error {
 	return storeError(err)
 }
 
-// claimed is a running task and its row number.
+// claimed is a running task, its row number and the wait list it comes from, if any.
 type claimed struct {
 	Task
-	seq int64
+	seq, list int64
+}
+
+// kind groups the tasks that mostly need the same backends. claim builds the same text.
+func (t *Task) kind() string {
+	if t.LocalOnly {
+		return t.Endpoint + "1"
+	}
+	return t.Endpoint + "0"
+}
+
+// waitList returns the not_before of the tasks that wait for the same backends instead of a time. It is negative, so a drain
+// that does not know the list finds them due and tries one.
+func waitList(waitsFor string) time.Time {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(waitsFor))
+	return time.UnixMilli(-1 - int64(h.Sum64()>>16))
+}
+
+// skip holds what claim has to leave in the queue.
+type skip struct {
+	kinds []string
+	lists []int64
 }
 
 // claim starts the next task: lowest priority value first, then age. nil when no task is due.
-func (s *Store) claim(ctx context.Context) (*claimed, error) {
+func (s *Store) claim(ctx context.Context, not skip) (*claimed, error) {
 	var c *claimed
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		now := s.nowMilli()
-		seq, t, err := scanTask(tx.QueryRowContext(ctx, `UPDATE tasks SET status = 'running', attempts = attempts + 1, started_at = ?1 WHERE seq =
-			(SELECT seq FROM tasks INDEXED BY tasks_queue WHERE status = 'pending' AND not_before <= ?1 ORDER BY priority, seq LIMIT 1) RETURNING `+taskColumns, now).Scan)
+	kinds, err := json.Marshal(append([]string{}, not.kinds...)) // [] and not null, which would exclude everything
+	if err != nil {
+		return nil, err
+	}
+	lists, err := json.Marshal(append([]int64{}, not.lists...))
+	if err != nil {
+		return nil, err
+	}
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		var list int64
+		row := tx.QueryRowContext(ctx, `UPDATE tasks SET status = 'running', attempts = attempts + 1, started_at = ?1 WHERE seq =
+			(SELECT seq FROM tasks INDEXED BY tasks_queue WHERE status = 'pending' AND not_before <= ?1
+				AND not_before NOT IN (SELECT value FROM json_each(?2)) AND endpoint || local_only NOT IN (SELECT value FROM json_each(?3))
+				ORDER BY priority, seq LIMIT 1) RETURNING `+taskColumns+`, not_before`, s.nowMilli(), string(lists), string(kinds))
+		seq, t, err := scanTask(func(dst ...any) error { return row.Scan(append(dst, &list)...) })
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		} else if err != nil {
@@ -454,7 +494,7 @@ func (s *Store) claim(ctx context.Context) (*claimed, error) {
 			return err
 		}
 		t.Payload = json.RawMessage(body)
-		c = &claimed{Task: t, seq: seq}
+		c = &claimed{Task: t, seq: seq, list: list}
 		return nil
 	})
 	if err != nil {

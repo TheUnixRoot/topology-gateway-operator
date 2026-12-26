@@ -21,6 +21,7 @@ import (
 
 const (
 	purgeEvery   = time.Hour
+	drainEvery   = time.Minute // how late a drain may start after a window opens
 	closeGrace   = 20 * time.Second
 	closeHard    = 3 * time.Second
 	bodyBudget   = 256 << 20 // bytes of request and result bodies held at the same time
@@ -61,7 +62,8 @@ type Server struct {
 	taskSet
 }
 
-// NewServer starts the hourly purge and goes on with a drain that the end of the previous process interrupted; Close ends both.
+// NewServer goes on with a drain that the end of the previous process interrupted. From then on it purges every hour and starts a
+// drain when there is work and a window opens, until Close.
 func NewServer(o ServerOptions) *Server {
 	s := &Server{store: o.Store, exec: o.Executor, keys: o.Keys, log: o.Logger, now: o.Now, backoff: o.RetryBackoff,
 		poll: drainPoll, grace: closeGrace, hard: closeHard, mem: semaphore.NewWeighted(bodyBudget), taskSet: taskSet{tasks: map[string]context.CancelFunc{}}}
@@ -80,12 +82,15 @@ func NewServer(o ServerOptions) *Server {
 	s.stop, s.stopCancel = context.WithCancel(context.Background())
 	s.kill, s.killCancel = context.WithCancel(context.Background())
 	s.wg.Go(func() {
-		t := time.NewTicker(purgeEvery)
-		defer t.Stop()
+		purge, drain := time.NewTicker(purgeEvery), time.NewTicker(drainEvery)
+		defer purge.Stop()
+		defer drain.Stop()
 		for {
 			select {
-			case <-t.C:
+			case <-purge.C:
 				s.purge()
+			case <-drain.C:
+				s.drainWhenDue()
 			case <-s.stop.Done():
 				return
 			}

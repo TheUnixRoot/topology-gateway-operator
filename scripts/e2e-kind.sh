@@ -458,7 +458,7 @@ task_completed() {
   full GET "/v1/batch/tasks/$TASK"
   json '.status == "completed"'
 }
-check "batch: a Job of the CronJob drains the store" drain_job
+check "batch: a Job of the CronJob asks the store to drain" drain_job
 check "batch: the task is completed" poll 120 task_completed
 check "batch: the result is there and holds no PII" json --arg dni "$DNI" '.result | tostring | contains("[PII:ES_DNI_") and (contains($dni) | not)'
 check "batch: it ran on the off-peak backend, redacted" upstream local --arg dni "$DNI" 'map(select(.path == "/v1/chat/completions"))

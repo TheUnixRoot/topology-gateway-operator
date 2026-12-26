@@ -217,7 +217,12 @@ func TestErrorEventInTheMiddleOfAStream(t *testing.T) {
 		{"with choices", `{"error":{"message":"engine died","code":"server_error"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, secret, true},
 		{"rate limit", `{"error":{"code":429}}`, secret, true},
 		{"quota of the client", `{"error":{"code":429}}`, pass, false},
+		{"quota of the client by name", `{"error":{"code":"insufficient_quota"}}`, pass, false},
 		{"refused by a filter", `{"error":{"code":400}}`, secret, false},
+		{"refused with status_code", `{"error":{"code":"bad_tool","status_code":400}}`, secret, false},
+		{"refused with a type", `{"error":{"type":"invalid_request_error","code":"tool_use_failed","param":null}}`, secret, false},
+		{"refused with a code", `{"error":{"type":null,"code":"context_length_exceeded"}}`, secret, false},
+		{"status next to the error", `{"error":"too long","status":400}`, secret, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := serve(t, sse(chunk("a"), "data: "+tc.event+"\n\n", chunk("b"), done))
@@ -242,7 +247,7 @@ func TestErrorEventInTheMiddleOfAStream(t *testing.T) {
 	}
 	// Some servers send the field with every event.
 	for _, empty := range []string{"null", `""`, "{}", "[]", "false"} {
-		c, s := open(t, PoolOptions{}, sse(strings.ReplaceAll(chunk("a")+chunk("b")+finish+done, `{"choices"`, `{"error":`+empty+`,"choices"`)))
+		c, s := open(t, PoolOptions{}, sse(strings.ReplaceAll(chunk("a")+chunk("b")+finish+"data: {\"choices\":[],\"usage\":{}}\n\n"+done, `{"choices"`, `{"error":`+empty+`,"choices"`)))
 		if text, err := drain(s); text != "ab" || err != io.EOF || breakerOf(c, "a").Failures != 0 {
 			t.Errorf("%s: %q %v", empty, text, err)
 		}

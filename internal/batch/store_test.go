@@ -71,7 +71,7 @@ func get(t *testing.T, s *Store, tenant, id string) Task {
 
 func claim(t *testing.T, s *Store) *claimed {
 	t.Helper()
-	c, err := s.claim(t.Context())
+	c, err := s.claim(t.Context(), skip{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestConcurrentWriters(t *testing.T) {
 	for range 4 {
 		wg.Go(func() {
 			for range 10 {
-				if c, err := s.claim(t.Context()); err != nil {
+				if c, err := s.claim(t.Context(), skip{}); err != nil {
 					t.Error(err)
 				} else if c != nil {
 					seen <- c.seq

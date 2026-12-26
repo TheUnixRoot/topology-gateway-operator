@@ -25,6 +25,7 @@ import (
 type fakeExec struct {
 	run    func(ctx context.Context, t Task, force bool) (Outcome, error)
 	slots  func(now time.Time, force bool) int
+	room   func(waitsFor string) int
 	keep   time.Duration
 	calls  atomic.Int64
 	active atomic.Int64
@@ -48,6 +49,13 @@ func (f *fakeExec) Slots(now time.Time, force bool) int {
 		return 2
 	}
 	return f.slots(now, force)
+}
+
+func (f *fakeExec) Room(waitsFor string, now time.Time, force bool) int {
+	if f.room == nil {
+		return f.Slots(now, force)
+	}
+	return f.room(waitsFor)
 }
 
 func (f *fakeExec) Retention() time.Duration { return f.keep }
@@ -761,38 +769,157 @@ func TestForceJoinsAnActiveDrain(t *testing.T) {
 	}
 }
 
-// With an open circuit nothing is sent: the drain pauses, but the attempts stay.
-func TestOpenCircuitPausesWithoutChargingAttempts(t *testing.T) {
+// What waits for a full backend or an open circuit is tried once and then stays in the queue, in its order and with its attempts,
+// until there is room. The other tasks go on.
+func TestPutBackTasksWaitForRoom(t *testing.T) {
+	const tasks = 20
 	x := &fakeExec{slots: func(time.Time, bool) int { return 1 }}
 	e := newEnv(t, x)
-	tried := make(chan string, 100)
+	var room atomic.Int64
+	x.room = func(string) int { return int(room.Load()) }
+	order := make(chan string, tasks)
 	x.run = func(_ context.Context, task Task, _ bool) (Outcome, error) {
-		tried <- task.ID
-		return Outcome{Status: 503, Error: "backends_unavailable", Retry: true, NotBefore: e.clock.Now().Add(time.Second)}, nil
+		switch {
+		case task.Endpoint != EndpointChat:
+		case room.Load() == 0:
+			return Outcome{Status: 503, Error: "backends_unavailable", Retry: true, NotBefore: e.clock.Now(), WaitsFor: "a"}, nil
+		default:
+			order <- task.ID
+		}
+		return ok200(), nil
 	}
-	id := e.add(t, "x")
-	for range 20 {
-		e.add(t, "x")
+	var ids []string
+	for range tasks {
+		ids = append(ids, e.add(t, "x"))
+	}
+	other, err := e.Enqueue(t.Context(), Task{Tenant: "a", Endpoint: EndpointImages, Payload: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err := e.Drain(t.Context(), false, false); err != nil {
 		t.Fatal(err)
 	}
-	for range outageStreak {
-		recv(t, tried)
+	until(t, func() bool { return e.task(t, other.ID).Status == StatusCompleted })
+	time.Sleep(100 * e.srv.poll)
+	if n := x.calls.Load(); n != tasks+1 {
+		t.Errorf("%d executions of %d tasks without room", n, tasks+1)
 	}
-	select {
-	case <-tried:
-		t.Fatal("no pause after repeated failures")
-	case <-time.After(50 * time.Millisecond):
+	if got := e.task(t, ids[0]); got.Status != StatusPending || got.Attempts != 0 || got.Error != "backends_unavailable" {
+		t.Errorf("%+v", got)
 	}
-	for range 2 * MaxAttempts {
-		until(t, func() bool { return e.task(t, id).Status == StatusPending })
-		until(t, func() bool { e.clock.Add(outagePauseMx); return len(tried) > 0 })
-		if got := recv(t, tried); got != id {
-			t.Fatalf("probe with %s, want the oldest task", got)
+	room.Store(1)
+	if r := e.drainWait(t, false); r.Processed != tasks+1 || r.Failed != 0 || r.Pending != 0 {
+		t.Errorf("%+v", r)
+	}
+	if got := recv(t, order); got != ids[0] {
+		t.Errorf("%s came first, want the oldest task", got)
+	}
+}
+
+// Trouble with the backends of one kind of task is no reason to stop the others.
+func TestOutageStopsOnlyItsKind(t *testing.T) {
+	x := &fakeExec{slots: func(time.Time, bool) int { return 1 }}
+	e := newEnv(t, x)
+	x.run = func(_ context.Context, task Task, _ bool) (Outcome, error) {
+		if task.Endpoint == EndpointChat && !task.LocalOnly {
+			return Outcome{Status: 502, Retry: true}, nil
+		}
+		return ok200(), nil
+	}
+	for range 20 {
+		e.add(t, "x")
+	}
+	for _, task := range []Task{{Endpoint: EndpointSystemOne}, {Endpoint: EndpointChat, LocalOnly: true}} {
+		task.Tenant, task.Payload = "a", json.RawMessage(`{}`)
+		if _, err := e.Enqueue(t.Context(), task); err != nil {
+			t.Fatal(err)
 		}
 	}
-	until(t, func() bool { got := e.task(t, id); return got.Status == StatusPending && got.Attempts == 0 })
+	if _, err := e.Drain(t.Context(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool { st, err := e.Stats(t.Context()); return err == nil && st.Completed == 2 })
+	if n := x.calls.Load(); n != outageStreak+2 {
+		t.Errorf("%d executions, want a pause after %d failures", n, outageStreak)
+	}
+}
+
+// Nobody asks for a drain here: the store has to notice by itself that a window is open and that there is work.
+func TestDrainStartsByItself(t *testing.T) {
+	var open atomic.Bool
+	x := &fakeExec{slots: func(time.Time, bool) int {
+		if open.Load() {
+			return 1
+		}
+		return 0
+	}}
+	e := newEnv(t, x)
+	opens := e.clock.Now().Add(time.Hour)
+	x.run = func(context.Context, Task, bool) (Outcome, error) {
+		if e.clock.Now().Before(opens) {
+			open.Store(false) // and with it the drain ends
+			return Outcome{NotBefore: opens}, nil
+		}
+		return ok200(), nil
+	}
+	idle := func() bool { e.srv.mu.Lock(); defer e.srv.mu.Unlock(); return e.srv.run == nil }
+	look := func(want int64, why string) {
+		t.Helper()
+		e.srv.drainWhenDue()
+		until(t, idle)
+		if n := x.calls.Load(); n != want {
+			t.Fatalf("%s: %d executions, want %d", why, n, want)
+		}
+	}
+	id := e.add(t, "x")
+	look(0, "the window is closed")
+	open.Store(true)
+	look(1, "the window is open")
+	open.Store(true)
+	look(1, "the task waits for a later window")
+	e.clock.Set(opens)
+	look(2, "that window is open")
+	if got := e.task(t, id); got.Status != StatusCompleted || got.Attempts != 1 {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A forced request that arrives while tasks are being put back has to reach those too.
+func TestForceReachesTasksThatArePutBack(t *testing.T) {
+	const tasks = 24
+	for round := range tasks {
+		c := newClock()
+		st := newStore(t, c)
+		for range tasks {
+			put(t, st, chat("a", "x", 0))
+		}
+		started := make(chan struct{}, 2*tasks)
+		x := &fakeExec{slots: func(time.Time, bool) int { return 8 }}
+		x.run = func(_ context.Context, _ Task, force bool) (Outcome, error) {
+			if !force {
+				started <- struct{}{}
+				return Outcome{NotBefore: c.Now().Add(20 * time.Hour)}, nil
+			}
+			return ok200(), nil
+		}
+		s := NewServer(ServerOptions{Store: st, Executor: x, Now: c.Now})
+		s.poll = time.Millisecond
+		if _, err := s.drain(t.Context(), false, false); err != nil {
+			t.Fatal(err)
+		}
+		for range 1 + round {
+			recv(t, started)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		_, err := s.drain(ctx, true, true)
+		cancel()
+		n, _ := st.pending(t.Context())
+		s.Close()
+		_ = st.Close()
+		if err != nil || n != 0 {
+			t.Fatalf("round %d: %v, %d tasks still wait for a window", round, err, n)
+		}
+	}
 }
 
 // A task that fails for the last time is as much a sign of an outage as the ones before.

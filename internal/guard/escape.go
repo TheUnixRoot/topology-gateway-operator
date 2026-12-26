@@ -4,54 +4,120 @@ import (
 	"cmp"
 	"html"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // maxEscapes is how many levels of escaping are undone: JSON inside a string of a JSON document that is itself a string...
 const maxEscapes = 4
 
-// detect finds the PII of s as it is written and also behind its escapes: a tool result is often a JSON document in a string,
-// where a line break is "\n" and "ó" is "\u00f3", and "@" is "%40" in a URL. The offsets are always those of s. views holds s
-// and every decoded form of it, the last one with the fewest escapes.
-func detect(s string) (fs []Finding, views []string) {
-	fs, views = DetectPII(s), []string{s}
-	var at []int32
-	for v := s; len(views) <= maxEscapes; views = append(views, v) {
-		var next []int32
-		if v, next = unescape(v, at); next == nil {
-			break
-		}
-		at = next
-		deeper := DetectPII(v)
-		for i, f := range deeper {
-			for at[f.End] == at[f.End-1] { // in the middle of an escape
-				f.End++
-			}
-			deeper[i].Start, deeper[i].End = int(at[f.Start]), int(at[f.End])
-		}
-		fs = union(fs, deeper, at)
-	}
-	return fs, views
+// decoder undoes the escapes of a text level by level. Every level overwrites the one before, so a large text needs one more copy
+// of itself, however deep it is escaped. The buffers are kept for the next text.
+type decoder struct {
+	view  string // the text decoded so far, in buf: only valid until the next level
+	buf   []byte
+	found []Finding // in the view
 }
 
-// union merges the matches of a decoded view with those found before. None is lost, but none may cut an escape in two either:
-// that would break the document around it. at holds the offsets where an escape or a plain byte starts, and the end.
-func union(fs, deeper []Finding, at []int32) []Finding {
-	for i := range fs {
-		f := &fs[i]
-		if k, ok := slices.BinarySearch(at, int32(f.Start)); !ok {
-			// "\nana@example.com" was read as "nana@...". The view knows better, unless it sees nothing here.
-			from, to := int(at[k-1]), int(at[k])
-			if j, _ := slices.BinarySearchFunc(deeper, f.Start, byStart); j < len(deeper) && deeper[j].Start >= to && deeper[j].Start < f.End {
-				from = to
-			}
-			f.Start = from
+// detect finds the PII of s as it is written and also behind its escapes: a tool result is often a JSON document in a string,
+// where a line break is "\n" and "ó" is "\u00f3", and "@" is "%40" in a URL. The offsets are those of s. levels is how many
+// times s can be decoded; marked tells whether it holds a marker that names somebody.
+func (d *decoder) detect(s string) (fs []Finding, levels int, marked bool) {
+	d.view = s
+	fs, marked = DetectPII(s), hasIdentityMarker(s)
+	for ; levels < maxEscapes && d.next(fs); levels++ {
+		d.found = appendPII(d.found[:0], d.view)
+		fs = union(fs, d.found, d.view)
+		marked = marked || hasIdentityMarker(d.view)
+	}
+	for level := levels - 1; level >= 0 && len(fs) > 0; level-- { // back to the offsets of s
+		d.view = s
+		for range level {
+			d.next(nil)
 		}
-		k, _ := slices.BinarySearch(at, int32(f.End))
-		f.End = int(at[k])
+		m, shift := mover{fs: fs}, 0
+		escapes(d.view, func(i, n int, c []byte) {
+			m.move(i-shift, 1, 0, shift)
+			shift += n - len(c)
+		})
+		m.move(len(s), 1, 0, shift)
+	}
+	return fs, levels, marked
+}
+
+// deepest returns s without its escapes. The result is only valid until the next text.
+func (d *decoder) deepest(s string) string {
+	d.view = s
+	for level := 0; level < maxEscapes && d.next(nil); level++ {
+	}
+	return d.view
+}
+
+// next undoes one level of the escapes of the view, and moves the matches found so far with the text. It returns false when there
+// is nothing to undo.
+func (d *decoder) next(fs []Finding) bool {
+	m, done, w := mover{fs: fs}, 0, 0
+	escapes(d.view, func(i, n int, c []byte) {
+		if len(d.buf) < len(d.view) {
+			d.buf = make([]byte, len(d.view))
+		}
+		m.move(i, n, len(c), w-done)
+		w += copy(d.buf[w:], d.view[done:i]) // an escape is never shorter than its character: only what was read is overwritten
+		w += copy(d.buf[w:], c)
+		done = i + n
+	})
+	if done == 0 {
+		return false
+	}
+	m.move(len(d.view), 1, 0, w-done)
+	w += copy(d.buf[w:], d.view[done:])
+	d.view = unsafe.String(&d.buf[0], w) // a string without a copy
+	return true
+}
+
+// mover changes the offsets of sorted matches in one pass over their text.
+type mover struct {
+	fs []Finding
+	k  int // starts and ends, in turn
+}
+
+// move shifts the offsets up to i. n bytes from there on become size bytes: a match that begins or ends inside takes all of them.
+func (m *mover) move(i, n, size, shift int) {
+	for ; m.k < 2*len(m.fs); m.k++ {
+		f, end := &m.fs[m.k/2], m.k%2 == 1
+		p := &f.Start
+		if end {
+			p = &f.End
+		}
+		switch {
+		case *p >= i+n:
+			return
+		case end && *p > i:
+			*p = i + size + shift
+		default:
+			*p = min(*p, i) + shift
+		}
+	}
+}
+
+// union merges the matches of a decoded view with those found before. None is lost, and none cuts an escape in two: that would
+// break the document around it.
+func union(fs, deeper []Finding, view string) []Finding {
+	for i := range fs {
+		// "\nana@example.com" was read as "nana@...". The view knows better, unless it sees nothing here.
+		f := &fs[i]
+		if isAlnum(view[f.Start]) {
+			continue
+		}
+		_, n := utf8.DecodeRuneInString(view[f.Start:])
+		if j, _ := slices.BinarySearchFunc(deeper, f.Start+n, byStart); j < len(deeper) && deeper[j].Start < f.End {
+			f.Start += n
+		}
+	}
+	if slices.Equal(fs, deeper) {
+		return fs
 	}
 	all := append(fs, deeper...)
 	slices.SortStableFunc(all, func(a, b Finding) int { return byStart(a, b.Start) })
@@ -72,50 +138,87 @@ func union(fs, deeper []Finding, at []int32) []Finding {
 
 func byStart(f Finding, start int) int { return cmp.Compare(f.Start, start) }
 
-// unescape undoes one level of the escapes of JSON, URLs and HTML. to maps every byte of the result, and its end, to an offset of
-// the original text; at is the same map for s, nil when s is the original. to is nil when there is nothing to undo.
-func unescape(s string, at []int32) (view string, to []int32) {
-	var out []byte
-	var buf [8]byte
-	done := 0
-	offset := func(i int) int32 {
-		if at == nil {
-			return int32(i)
-		}
-		return at[i]
-	}
-	keep := func(until int) { // bytes that stand for themselves
-		out = append(out, s[done:until]...)
-		for ; done < until; done++ {
-			to = append(to, offset(done))
-		}
-	}
+// escapes calls f with every escape of JSON, URLs and HTML in s, one level deep: where it is, its length, and the character or
+// byte it stands for. f may overwrite s up to the end of the escape.
+func escapes(s string, f func(i, n int, c []byte)) {
+	var buf [utf8.UTFMax]byte
+	var q query
+	last := byte(0) // before i, already decoded
 	for i := 0; ; {
-		k := strings.IndexAny(s[i:], `\%&`)
-		if k < 0 {
-			break
-		}
-		i += k
-		b, n := appendEscape(buf[:0], s[i:])
-		if n == 0 {
+		from := i
+		for i < len(s) && !special[s[i]] {
 			i++
-			continue
 		}
-		if to == nil {
-			out, to = make([]byte, 0, len(s)), make([]int32, 0, len(s)+1)
+		if i == len(s) {
+			return
 		}
-		keep(i)
-		for _, c := range b {
-			out, to = append(out, c), append(to, offset(i))
+		if i > from {
+			q.read(s[from:i])
+			last = s[i-1]
 		}
+		c, b, n := s[i], buf[:0], 0
+		if c != '+' {
+			b, n = appendEscape(b, s[i:])
+		} else if q.blank(s[i:], last) {
+			b, n = append(b, ' '), 1
+		}
+		if n == 0 {
+			b, n = append(b, c), 1
+		} else {
+			f(i, n, b)
+		}
+		if c == '\\' || c == '&' { // "%26" is not the end of a value, but "\u0026" is
+			q.read(string(b))
+		}
+		last = b[len(b)-1]
 		i += n
-		done = i
 	}
-	if to == nil {
-		return s, nil
+}
+
+// query recognises the values of "?a=1&b=2" and of "a=1&b=2", where libraries write a blank as "+". It ends at a blank or a
+// quote, which they never leave as they are.
+type query struct{ open, name, value, ahead bool }
+
+func (q *query) read(s string) {
+	from := len(s)
+	for from > 0 && !ends[s[from-1]] {
+		from--
 	}
-	keep(len(s))
-	return string(out), append(to, offset(len(s)))
+	if from > 0 {
+		*q = query{}
+	}
+	for ; from < len(s); from++ {
+		switch s[from] {
+		case '?', '&':
+			q.open = true
+		case '=':
+			q.name, q.value = true, q.value || q.open
+		}
+	}
+}
+
+// special bytes may start an escape, and ends are never part of a query.
+var special, ends [256]bool
+
+func init() {
+	for c := range 256 {
+		special[c] = strings.IndexByte(`\%&+`, byte(c)) >= 0
+		ends[c] = c <= ' ' || strings.IndexByte("\"'`<>\\", byte(c)) >= 0
+	}
+}
+
+// blank tells what the "+" at the start of s is, after the character last. In "tel=+49 30..." it belongs to the number, and in
+// "total=600+345" it adds.
+func (q *query) blank(s string, last byte) bool {
+	if q.name && !q.value && !q.ahead {
+		q.ahead = true // look for another pair only once
+		if i := strings.IndexFunc(s, func(r rune) bool { return r < utf8.RuneSelf && ends[r] }); i >= 0 {
+			s = s[:i]
+		}
+		_, pair, _ := strings.Cut(s, "&")
+		q.value = strings.IndexByte(pair, '=') > 0
+	}
+	return q.value && (isAlnum(last) || last == ')')
 }
 
 // appendEscape decodes the escape at the start of s and returns its length, 0 when there is none.
@@ -130,7 +233,8 @@ func appendEscape(b []byte, s string) ([]byte, int) {
 		}
 	case '&':
 		if n := strings.IndexByte(s[:min(len(s), 10)], ';') + 1; n > 0 {
-			if t := html.UnescapeString(s[:n]); t != s[:n] {
+			t := html.UnescapeString(s[:n])
+			if _, size := utf8.DecodeRuneInString(t); size == len(t) { // the few entities of two characters are symbols
 				return append(b, t...), n
 			}
 		}
@@ -157,10 +261,20 @@ func appendEscape(b []byte, s string) ([]byte, int) {
 	return b, 0
 }
 
-func hex(s string, from, n int) (rune, bool) {
+func hex(s string, from, n int) (v rune, ok bool) {
 	if len(s) < from+n {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(s[from:from+n], 16, 32)
-	return rune(v), err == nil
+	for _, c := range []byte(s[from : from+n]) {
+		switch {
+		case isDigit(c):
+			c -= '0'
+		case c|0x20 >= 'a' && c|0x20 <= 'f':
+			c = (c | 0x20) - 'a' + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | rune(c)
+	}
+	return v, true
 }

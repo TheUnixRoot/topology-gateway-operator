@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -49,6 +50,7 @@ type turn struct {
 	capability string
 	mode       string // config.ModeLive | config.ModeBatch
 	stream     bool
+	json       bool // the answer is a JSON document
 	dry        bool // a preview leaves no trace in the state of live traffic
 
 	tenant, session string
@@ -58,6 +60,7 @@ type turn struct {
 	tier            string // tier named by the client
 	pin             string // upstream model named by the client
 
+	mem       *meteredBody // nil for a stored task
 	insp      *guard.Inspection
 	usage     guard.Usage // worst case of the redacted body
 	action    string
@@ -92,6 +95,10 @@ func (t *turn) fromHTTP(r *http.Request, body map[string]any) {
 	}
 	t.session, t.opening = sessionOf(r, body)
 	t.stream = body["stream"] == true
+	format, _ := body["response_format"].(map[string]any)
+	kind, _ := format["type"].(string)
+	t.json = strings.HasPrefix(kind, "json")
+	t.mem, _ = r.Body.(*meteredBody)
 	t.model(body)
 }
 
@@ -119,9 +126,19 @@ func digest(s string) string {
 	return hex.EncodeToString(h[:16])
 }
 
+// digestOf hashes a value without the copies that a long conversation as one string would take.
+func digestOf(kind string, v any) string {
+	h := sha256.New()
+	h.Write([]byte(kind))
+	_ = json.NewEncoder(h).Encode(v)
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 // sessionOf groups the turns of one conversation by an explicit id or, without one, by the messages that an agent resends every
-// time: those before the first answer and the answer itself. Many conversations open with the same words, so the first turn has
-// nothing to continue; it returns session == opening, and later turns name it to find what their own first turn decided.
+// time: those up to the first answer to a user, and the answer itself. Many conversations open with the same words, and some
+// applications begin all of them with a greeting of the assistant, so the first turn has nothing to continue; it returns
+// session == opening, and later turns name it to find what their own first turn decided. A call without messages belongs to no
+// conversation.
 func sessionOf(r *http.Request, body map[string]any) (session, opening string) {
 	for _, h := range []string{"X-Session-Id", "X-Conversation-Id"} {
 		if v := r.Header.Get(h); v != "" {
@@ -135,22 +152,23 @@ func sessionOf(r *http.Request, body map[string]any) (session, opening string) {
 	}
 	msgs := oai.Messages(body)
 	if len(msgs) == 0 {
-		id := digest("x:" + string(oai.Encode(body)))
-		return id, id
+		return "", ""
 	}
 	var seen []any
+	asked := false
 	for _, m := range msgs {
-		if oai.Role(m) == "assistant" {
-			opening = digest("m:" + string(oai.Encode(seen)))
-			return digest("a:" + string(oai.Encode(append(seen, oai.Text(m["content"]), m["tool_calls"])))), opening
+		if asked && oai.Role(m) == "assistant" {
+			opening = digestOf("m:", seen)
+			return digestOf("a:", append(seen, oai.Text(m["content"]), m["tool_calls"])), opening
 		}
+		asked = asked || oai.Role(m) == "user"
 		text := any(oai.Text(m["content"])) // without the cache marks that agents move from message to message
 		if text == "" {
 			text = m["content"]
 		}
 		seen = append(seen, oai.Role(m), text)
 	}
-	opening = digest("m:" + string(oai.Encode(seen)))
+	opening = digestOf("m:", seen)
 	return opening, opening
 }
 
@@ -215,6 +233,9 @@ func (t *turn) guardRequest(body map[string]any, checkLoops bool) *oai.Error {
 					Extra: map[string]any{"rule": hit.Rule, "limit": hit.Limit, "observed": hit.Observed, "retry_after": hit.RetryAfter}}
 			}
 		}
+	}
+	if !pol.PII.SkipForLocalBackends {
+		t.insp.Original = nil // nobody gets it, and it may be large
 	}
 	return t.costGuard()
 }
@@ -332,7 +353,7 @@ func (t *turn) routeRequest(ctx context.Context) {
 		}
 		t.vsr = vsr.Decide(in)
 		t.followBackend()
-		if t.vsr.Agentic && t.tier == "" && !t.dry {
+		if t.vsr.Agentic && t.tier == "" && !t.dry && t.session != "" {
 			t.srv.sticky.Put(key, t.vsr.Tier)
 		}
 		t.followLoRA()
@@ -413,6 +434,9 @@ func (t *turn) cardTier() string {
 
 // build renders the body for one backend. Only a local backend can get the original text, and only when the policy says so.
 func (t *turn) build(b *config.Backend, _ string) (map[string]any, error) {
+	if !t.mem.startWork() { // it ended when the request went to the first backend
+		return nil, gatewayBusy()
+	}
 	if t.acquire != nil {
 		if err := t.acquire(b); err != nil {
 			return nil, err
@@ -462,7 +486,7 @@ func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
 	if e := t.costGuard(); e != nil {
 		return nil, e
 	}
-	res, err := t.sn.client.Do(ctx, upstream.Call{Requirement: t.requirement(), Build: t.build, Stream: t.stream, ClientAuth: t.clientAuth})
+	res, err := t.sn.client.Do(t.mem.untilSent(ctx), upstream.Call{Requirement: t.requirement(), Build: t.build, Stream: t.stream, ClientAuth: t.clientAuth})
 	t.failovers(res)
 	if err != nil {
 		var e *oai.Error

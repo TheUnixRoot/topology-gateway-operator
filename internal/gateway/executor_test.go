@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -120,19 +121,32 @@ func wait(t *testing.T, ok func() bool) {
 	}
 }
 
-// More workers than slots of the only suitable backend: the tasks wait for it, whoever wins the race for a slot.
+// More workers than slots of the only suitable backend: those that find it full go back to the queue, whoever wins the race.
 func TestTasksWaitForABusyBackend(t *testing.T) {
 	local, cloud := newMock(t, "local"), newMock(t, "cloud")
 	l, c := backend(local, "chat", "batch"), backend(cloud, "chat", "batch")
 	l.Local, l.Batch.MaxConcurrency, c.Batch.MaxConcurrency = true, 1, 15
+	var active, peak atomic.Int64
+	local.on(func(http.ResponseWriter, *http.Request, map[string]any) bool {
+		if n := active.Add(1); n > 1 {
+			peak.Store(n)
+		}
+		time.Sleep(time.Millisecond)
+		active.Add(-1)
+		return false
+	})
 	x := NewExecutor(start(t, allowLocal, l, c).srv)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	codes := map[string]int{}
 	for range x.Slots(time.Now(), false) {
 		wg.Go(func() {
-			for range 40 {
-				o, _ := x.Execute(context.Background(), stored("chat", chat("hello"), true), false)
+			for range 10 {
+				o := batch.Outcome{WaitsFor: "?"}
+				for o.WaitsFor != "" {
+					time.Sleep(time.Millisecond)
+					o, _ = x.Execute(context.Background(), stored("chat", chat("hello"), true), false)
+				}
 				mu.Lock()
 				codes[fmt.Sprint(o.Status, o.Error, o.NotBefore.IsZero())]++
 				mu.Unlock()
@@ -140,8 +154,8 @@ func TestTasksWaitForABusyBackend(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if len(codes) != 1 || codes["200true"] != 640 {
-		t.Errorf("outcomes: %v", codes)
+	if len(codes) != 1 || codes["200true"] != 160 || peak.Load() != 0 {
+		t.Errorf("outcomes: %v, %d calls at once", codes, peak.Load())
 	}
 }
 
@@ -167,17 +181,12 @@ func TestDrainOverOneFullHealthyBackend(t *testing.T) {
 	}
 }
 
-// One backend is broken, the other is healthy but busy: the task has to wait for the healthy one.
+// One backend is broken, the other is healthy but busy: the task goes back to the queue and only waits for the healthy one.
 func TestTaskFailsOverToABusyBackend(t *testing.T) {
 	a, z := newMock(t, "a"), newMock(t, "z")
 	ba, bz := backend(a, "chat", "batch"), backend(z, "chat", "batch")
 	ba.Priority, bz.Priority, ba.Batch.MaxConcurrency, bz.Batch.MaxConcurrency = 1, 2, 1, 1
-	failed := make(chan struct{}, 8)
-	a.on(func(w http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
-		w.WriteHeader(500)
-		failed <- struct{}{}
-		return true
-	})
+	a.on(func(w http.ResponseWriter, _ *http.Request, _ map[string]any) bool { w.WriteHeader(500); return true })
 	entered, release := make(chan struct{}, 8), make(chan struct{})
 	z.on(func(http.ResponseWriter, *http.Request, map[string]any) bool {
 		entered <- struct{}{}
@@ -185,26 +194,29 @@ func TestTaskFailsOverToABusyBackend(t *testing.T) {
 		return false
 	})
 	x := NewExecutor(start(t, nil, ba, bz).srv)
-	results := make(chan batch.Outcome, 2)
-	run := func() {
+	first := make(chan batch.Outcome, 1)
+	run := func() batch.Outcome {
 		o, _ := x.Execute(context.Background(), stored("chat", chat("hello"), false), false)
-		results <- o
+		return o
 	}
-	go run() // fails over to z and keeps its only slot
-	<-failed
+	go func() { first <- run() }() // fails over to z and keeps its only slot
 	<-entered
-	go run()
-	<-failed
-	select {
-	case o := <-results:
-		t.Errorf("the second task did not wait for z: %+v", o)
-	case <-time.After(100 * time.Millisecond):
+	o := run()
+	if o.WaitsFor == "" || o.NotBefore.IsZero() || o.Retry || len(z.seen("")) != 1 {
+		t.Errorf("%+v, want to go back to the queue", o)
+	}
+	if n := x.Room(o.WaitsFor, time.Now(), false); n != 0 {
+		t.Errorf("room for %d tasks: the broken backend counts", n)
 	}
 	close(release)
-	for range 2 {
-		if o := <-results; o.Status != 200 {
-			t.Errorf("%d %s", o.Status, o.Error)
-		}
+	if o := <-first; o.Status != 200 {
+		t.Errorf("%d %s", o.Status, o.Error)
+	}
+	if n := x.Room(o.WaitsFor, time.Now(), false); n != 1 {
+		t.Errorf("room for %d tasks on a free backend", n)
+	}
+	if o := run(); o.Status != 200 {
+		t.Errorf("%d %s", o.Status, o.Error)
 	}
 }
 
@@ -244,16 +256,30 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// fakeTime runs f with an executor on a fake clock that starts at midnight UTC. A call takes as long as call says.
-func fakeTime(t *testing.T, window string, call time.Duration, f func(t *testing.T, x *Executor, sent func() []string)) {
+// visits counts how often the drain looks at a task.
+type visits struct {
+	*Executor
+	n atomic.Int64
+}
+
+func (v *visits) Execute(ctx context.Context, task batch.Task, force bool) (batch.Outcome, error) {
+	v.n.Add(1)
+	return v.Executor.Execute(ctx, task, force)
+}
+
+type nightRig struct {
+	st   *batch.Store
+	h    http.Handler
+	x    *visits
+	mu   sync.Mutex
+	sent map[string][]string // times of the calls by backend
+}
+
+// night runs the real store, drain and executor on a fake clock that starts at midnight UTC.
+func night(t *testing.T, backends []config.Backend, rt roundTrip, f func(t *testing.T, r *nightRig)) {
 	dir := t.TempDir()
 	cfg := config.Default()
-	cfg.Backends = []config.Backend{
-		{Name: "chatty", BaseURL: "http://chatty.test/v1", Auth: "none", Capabilities: []string{"chat", "batch"}, Models: config.Models{Chat: "m"}, TimeoutSeconds: 3600,
-			Batch: config.Batch{Mode: config.BatchOffpeak, WindowUTC: window, MaxConcurrency: 1}},
-		{Name: "decider", BaseURL: "http://decider.test/v1", Auth: "none", Capabilities: []string{"decision", "batch"}, Models: config.Models{Decision: "d"},
-			Batch: config.Batch{Mode: config.BatchOffpeak, WindowUTC: window, MaxConcurrency: 8}},
-	}
+	cfg.Backends = backends
 	raw, err := config.Marshal(&cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -263,63 +289,341 @@ func fakeTime(t *testing.T, window string, call time.Duration, f func(t *testing
 		t.Fatal(err)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		var mu sync.Mutex
-		var sent []string
-		s, err := New(Options{ConfigPath: path, SecretsDir: dir, Logger: slog.New(slog.DiscardHandler), Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
-			mu.Lock()
-			sent = append(sent, time.Now().UTC().Format("15:04"))
-			mu.Unlock()
-			time.Sleep(call)
-			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"choices":[]}`)), Request: r}, nil
+		r := &nightRig{sent: map[string][]string{}}
+		s, err := New(Options{ConfigPath: path, SecretsDir: dir, Logger: slog.New(slog.DiscardHandler), Transport: roundTrip(func(q *http.Request) (*http.Response, error) {
+			name, _, _ := strings.Cut(q.URL.Host, ".")
+			r.mu.Lock()
+			r.sent[name] = append(r.sent[name], time.Now().UTC().Format("15:04"))
+			r.mu.Unlock()
+			return rt(q)
 		})})
 		if err != nil {
 			t.Fatal(err)
 		}
-		f(t, NewExecutor(s), func() []string { mu.Lock(); defer mu.Unlock(); return sent })
+		if r.st, err = batch.Open(filepath.Join(dir, "tasks.db"), time.Now); err != nil {
+			t.Fatal(err)
+		}
+		r.x = &visits{Executor: NewExecutor(s)}
+		bs := batch.NewServer(batch.ServerOptions{Store: r.st, Executor: r.x, Logger: slog.New(slog.DiscardHandler)})
+		r.h = bs.Handler()
+		f(t, r)
+		bs.Close()
+		_ = r.st.Close()
 	})
 }
 
-// Tasks that wait for a slot must not start after the window of the backend has closed.
-func TestWaitingTasksRespectTheWindow(t *testing.T) {
-	fakeTime(t, "00:00-00:10", 6*time.Minute, func(t *testing.T, x *Executor, sent func() []string) {
-		tomorrow := time.Now().UTC().Add(24 * time.Hour)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		done, deferred := 0, 0
-		for range x.Slots(time.Now(), false) { // what the drain starts at once
-			wg.Go(func() {
-				o := execute(t, x, stored("chat", chat("hello"), false))
-				mu.Lock()
-				defer mu.Unlock()
-				if o.Status == 200 {
-					done++
-				} else if o.NotBefore.Equal(tomorrow) && !o.Retry {
-					deferred++
+func (r *nightRig) times(backend string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Join(r.sent[backend], " ")
+}
+
+func (r *nightRig) add(t *testing.T, n int, endpoint string, body map[string]any) {
+	t.Helper()
+	for range n {
+		if _, err := r.st.Enqueue(t.Context(), stored(endpoint, body, false)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (r *nightRig) drain() string {
+	w := httptest.NewRecorder()
+	r.h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/internal/drain", nil))
+	return w.Body.String()
+}
+
+// count returns how many tasks of an endpoint have a status, and the attempts of all of them.
+func (r *nightRig) count(t *testing.T, endpoint, status string) (n, attempts int) {
+	t.Helper()
+	for after := ""; ; {
+		l, more, err := r.st.List(t.Context(), "x", 100, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range l {
+			if after = k.ID; k.Endpoint == endpoint && k.Status == status {
+				n, attempts = n+1, attempts+k.Attempts
+			}
+		}
+		if !more {
+			return n, attempts
+		}
+	}
+}
+
+func offpeakBackend(name, window string, slots int, capabilities ...string) config.Backend {
+	return config.Backend{Name: name, BaseURL: "http://" + name + ".test/v1", Auth: config.AuthNone, Capabilities: append(capabilities, "batch"),
+		Models: config.Models{Chat: "m", Vision: "v", Decision: "d"}, TimeoutSeconds: 3600, Breaker: config.Breaker{FailureThreshold: 3, OpenDurationSeconds: 30},
+		Batch: config.Batch{Mode: config.BatchOffpeak, WindowUTC: window, MaxConcurrency: slots}}
+}
+
+func answer(q *http.Request, status int) (*http.Response, error) {
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"choices":[],"answers":{}}`)), Request: q}, nil
+}
+
+func seeing(text string) map[string]any {
+	return map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": text},
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://img.example.com/1.png"}}}}}}
+}
+
+// A backend that is down for the whole window only holds up its own tasks, also when they came first and share the endpoint with others.
+func TestOutageOfOneBackendDoesNotBlockTheOthers(t *testing.T) {
+	const tasks = 100
+	night(t, []config.Backend{offpeakBackend("down", "00:00-01:00", 4, "vision"), offpeakBackend("chatty", "00:00-01:00", 1, "chat"), offpeakBackend("decider", "00:00-01:00", 4, "decision")},
+		func(q *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(q.URL.Host, "down") {
+				return answer(q, 503)
+			}
+			return answer(q, 200)
+		}, func(t *testing.T, r *nightRig) {
+			r.add(t, tasks, "chat", seeing("hello"))
+			r.add(t, 5, "chat", chat("hello"))
+			r.add(t, 5, "systemone", decision("x"))
+			r.drain()
+			time.Sleep(5 * time.Minute)
+			chats, _ := r.count(t, "chat", "completed")
+			decisions, _ := r.count(t, "systemone", "completed")
+			if chats != 5 || decisions != 5 {
+				t.Errorf("%d of 5 chats and %d of 5 decisions done on healthy, idle backends", chats, decisions)
+			}
+			time.Sleep(10 * time.Minute)
+			if n, _ := r.count(t, "chat", "failed"); n > 5 {
+				t.Errorf("the outage used up %d of %d tasks", n, tasks)
+			}
+			if n := r.x.n.Load(); n > 3*tasks {
+				t.Errorf("%d looks at %d tasks in 15 minutes: the drain spins", n, tasks)
+			}
+		})
+}
+
+// A long queue for the only slot of one backend, and two idle ones.
+func TestFullBackendDoesNotBlockTheOthers(t *testing.T) {
+	const tasks = 30
+	night(t, []config.Backend{offpeakBackend("looker", "00:00-01:00", 1, "vision"), offpeakBackend("chatty", "00:00-01:00", 4, "chat"), offpeakBackend("decider", "00:00-01:00", 4, "decision")},
+		func(q *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(q.URL.Host, "looker") {
+				time.Sleep(10 * time.Second)
+			}
+			return answer(q, 200)
+		}, func(t *testing.T, r *nightRig) {
+			r.add(t, tasks, "chat", seeing("hello"))
+			r.add(t, 5, "chat", chat("hello"))
+			r.add(t, 5, "systemone", decision("x"))
+			r.drain()
+			time.Sleep(8 * time.Second)
+			chats, _ := r.count(t, "chat", "completed")
+			decisions, _ := r.count(t, "systemone", "completed")
+			if chats != 5 || decisions != 5 {
+				t.Errorf("%d of 5 chats and %d of 5 decisions done on healthy, idle backends", chats, decisions)
+			}
+			time.Sleep(tasks * 10 * time.Second) // and its slot is never left empty
+			if n, attempts := r.count(t, "chat", "completed"); n != tasks+5 || attempts != n {
+				t.Errorf("%d of %d chats done with %d attempts", n, tasks+5, attempts)
+			}
+			if n := r.x.n.Load(); n > 4*tasks {
+				t.Errorf("%d looks at %d tasks: the drain spins", n, tasks)
+			}
+		})
+}
+
+// After an outage the queue is worked off with every slot again, not only with the one of the probe.
+func TestDrainRecoversFromAnOutage(t *testing.T) {
+	var up atomic.Bool
+	night(t, []config.Backend{offpeakBackend("chatty", "00:00-00:00", 4, "chat")}, func(q *http.Request) (*http.Response, error) {
+		if !up.Load() {
+			return answer(q, 503)
+		}
+		time.Sleep(20 * time.Second)
+		return answer(q, 200)
+	}, func(t *testing.T, r *nightRig) {
+		r.add(t, 60, "chat", chat("hello"))
+		r.drain()
+		time.Sleep(5 * time.Minute)
+		up.Store(true)
+		time.Sleep(11 * time.Minute) // at most 5 of them are the last pause, 5 are needed
+		done, _ := r.count(t, "chat", "completed")
+		if failed, _ := r.count(t, "chat", "failed"); done+failed != 60 || failed > 5 {
+			t.Errorf("%d done, %d failed", done, failed)
+		}
+	})
+}
+
+// Each backend has its own window; one request for a drain a day, or none at all, has to be enough for all of them. No task starts
+// after its window has closed, however long it was in the queue.
+func TestEveryWindowIsUsed(t *testing.T) {
+	night(t, []config.Backend{offpeakBackend("chatty", "00:00-00:10", 1, "chat"), offpeakBackend("decider", "12:00-12:10", 4, "decision")},
+		func(q *http.Request) (*http.Response, error) {
+			time.Sleep(6 * time.Minute)
+			return answer(q, 200)
+		}, func(t *testing.T, r *nightRig) {
+			r.add(t, 9, "chat", chat("hello"))
+			r.add(t, 1, "systemone", decision("x"))
+			r.drain()
+			time.Sleep(23 * time.Hour)
+			if chats, decisions := r.times("chatty"), r.times("decider"); chats != "00:00 00:06" || decisions != "12:00" && decisions != "12:01" {
+				t.Errorf("chats sent at %s, decisions at %s", chats, decisions)
+			}
+			if n, attempts := r.count(t, "chat", "pending"); n != 7 || attempts != 0 {
+				t.Errorf("%d chats wait with %d attempts", n, attempts)
+			}
+			time.Sleep(24 * time.Hour)
+			if n, _ := r.count(t, "chat", "completed"); n != 4 {
+				t.Errorf("%d chats done on two days without a CronJob on the second", n)
+			}
+			if n := r.x.n.Load(); n > 60 {
+				t.Errorf("%d looks at 10 tasks", n)
+			}
+		})
+}
+
+// A call can outlast the window. When it fails, nothing is sent to the next backend.
+func TestFailoverRespectsTheWindow(t *testing.T) {
+	first := offpeakBackend("first", "00:00-00:10", 1, "chat")
+	first.Priority = -1
+	night(t, []config.Backend{first, offpeakBackend("second", "00:00-00:10", 1, "chat")}, func(q *http.Request) (*http.Response, error) {
+		time.Sleep(11 * time.Minute)
+		return answer(q, 503)
+	}, func(t *testing.T, r *nightRig) {
+		r.add(t, 1, "chat", chat("hello"))
+		r.drain()
+		time.Sleep(time.Hour)
+		if n, attempts := r.count(t, "chat", "pending"); r.times("first") != "00:00" || r.times("second") != "" || n != 1 || attempts != 0 {
+			t.Errorf("sent at %q and %q, %d tasks wait with %d attempts", r.times("first"), r.times("second"), n, attempts)
+		}
+	})
+}
+
+// What a task was inspected for may not hold any more when it gets to a backend.
+func TestTaskStartsOverWhenTheConfigurationChanged(t *testing.T) {
+	a, cloud := newMock(t, "a"), newMock(t, "cloud")
+	ba, bc := backend(a, "chat", "batch"), backend(cloud, "chat", "batch")
+	ba.Priority = 1
+	r := start(t, func(c *config.GatewayConfig) { c.Policy.Art9.Block = false }, ba, bc)
+	a.on(func(w http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		r.cfg.Policy.Art9.Block = true
+		r.write(r.cfg)
+		if changed, err := r.srv.Reload(); !changed || err != nil {
+			t.Error(changed, err)
+		}
+		w.WriteHeader(500) // and now the task fails over
+		return true
+	})
+	x, task := NewExecutor(r.srv), stored("chat", chat(health), false)
+	if o := execute(t, x, task); o.NotBefore.IsZero() || o.NotBefore.After(time.Now()) || o.Retry || o.Status != 0 {
+		t.Errorf("%+v, want to go back to the queue", o)
+	}
+	if o := execute(t, x, task); o.Status != 451 || o.Retry {
+		t.Errorf("%+v", o)
+	}
+	if n := len(cloud.seen("")); n != 0 {
+		t.Errorf("Art. 9 data was sent %d time(s) after the policy blocked it", n)
+	}
+	if x.Slots(time.Now(), false) != 4 || !x.hasRoom(&ba) || x.busy["a"]+x.busy["cloud"] != 0 {
+		t.Errorf("slots still taken: %v", x.busy)
+	}
+}
+
+// What waits for a backend is tried again after any change of the configuration: another one may serve it now.
+func TestWaitingTasksNoticeANewConfiguration(t *testing.T) {
+	m, spare := newMock(t, "home"), newMock(t, "spare")
+	b := backend(m, "chat", "batch")
+	b.Breaker = config.Breaker{FailureThreshold: 1, OpenDurationSeconds: 300}
+	m.on(func(w http.ResponseWriter, _ *http.Request, _ map[string]any) bool { w.WriteHeader(503); return true })
+	r := start(t, nil, b)
+	x, task := NewExecutor(r.srv), stored("chat", chat("hello"), false)
+	execute(t, x, task)
+	o := execute(t, x, task)
+	if o.WaitsFor == "" || x.Room(o.WaitsFor, time.Now(), false) != 0 {
+		t.Fatalf("%+v with an open circuit", o)
+	}
+	r.cfg.Backends = append(r.cfg.Backends, backend(spare, "chat", "batch"))
+	r.write(r.cfg)
+	if changed, err := r.srv.Reload(); !changed || err != nil {
+		t.Fatal(changed, err)
+	}
+	if x.Room(o.WaitsFor, time.Now(), false) == 0 {
+		t.Error("the task still waits for the old backends")
+	}
+	if o := execute(t, x, task); o.Backend != "spare" {
+		t.Errorf("%+v", o)
+	}
+}
+
+// Failing backends, reloads, new tasks and requests for a drain at the same time: every task is answered once, and the drain ends.
+func TestDrainUnderStress(t *testing.T) {
+	const tasks = 200
+	flaky, local, eyes := newMock(t, "flaky"), newMock(t, "local"), newMock(t, "eyes")
+	var mu sync.Mutex
+	answers := map[string]int{}
+	count := func(fail int) func(w http.ResponseWriter, _ *http.Request, body map[string]any) bool {
+		var calls atomic.Int64
+		return func(w http.ResponseWriter, _ *http.Request, body map[string]any) bool {
+			if fail > 0 && calls.Add(1)%int64(fail) == 0 {
+				w.WriteHeader(503)
+				return true
+			}
+			mu.Lock()
+			answers[fmt.Sprint(body["messages"])]++
+			mu.Unlock()
+			return false
+		}
+	}
+	flaky.on(count(2))
+	local.on(count(0))
+	eyes.on(count(0))
+	bf, bl, be := backend(flaky, "chat", "batch"), backend(local, "chat", "batch"), backend(eyes, "vision", "batch")
+	bf.Priority, bl.Local, be.Batch.MaxConcurrency = 1, true, 1
+	r, _ := startBatch(t, nil, bf, bl, be)
+	drain := r.cfg.Endpoints.Batch.StoreURL + "/internal/drain"
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for i := range tasks / 4 {
+				body := chat(fmt.Sprintf("task %d of %d", i, w))
+				if i%2 == 0 {
+					body = seeing(fmt.Sprintf("task %d of %d", i, w))
 				}
-			})
-		}
-		wg.Wait()
-		if got := strings.Join(sent(), " "); got != "00:00 00:06" || done != 2 || deferred != 7 {
-			t.Errorf("sent at %s; %d done, %d deferred", got, done, deferred)
-		}
-	})
-}
-
-// Waiting for a slot is not the fault of the task: it goes back to the queue long before its own time is over.
-func TestWaitForASlotIsLimited(t *testing.T) {
-	fakeTime(t, "00:00-00:00", 50*time.Minute, func(t *testing.T, x *Executor, sent func() []string) {
-		first := make(chan batch.Outcome, 1)
-		go func() { first <- execute(t, x, stored("chat", chat("hello"), false)) }()
-		synctest.Wait()
-		begin := time.Now()
-		o := execute(t, x, stored("chat", chat("hello"), false))
-		if waited := time.Since(begin); waited != maxSlotWait || !o.NotBefore.Equal(time.Now()) || o.Retry || len(sent()) != 1 {
-			t.Errorf("after %s: %+v", waited, o)
-		}
-		if o := <-first; o.Status != 200 {
-			t.Errorf("%+v", o)
+				if res := r.post("/v1/batch/tasks", map[string]any{"endpoint": "chat", "body": body}); res.status != 202 {
+					t.Error(res.raw)
+				}
+				if i%10 == 0 {
+					do(t, http.MethodPost, fmt.Sprint(drain, "?force=", w == 0), nil)
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for i := range 20 {
+			r.file("secrets/flaky", fmt.Sprint(backendToken, i%2))
+			if _, err := r.srv.Reload(); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	})
+	wg.Wait()
+	do(t, http.MethodPost, drain+"?wait=true", nil)
+	for after := ""; ; {
+		l := r.get("/v1/batch/tasks?limit=100" + after)
+		for _, x := range l.json["data"].([]any) {
+			task := x.(map[string]any)
+			if after = "&after=" + fmt.Sprint(task["id"]); task["status"] != "completed" {
+				t.Errorf("%v", task)
+			}
+		}
+		if l.json["has_more"] != true {
+			break
+		}
+	}
+	for text, n := range answers {
+		if n != 1 {
+			t.Errorf("%s: answered %d times", text, n)
+		}
+	}
+	if len(answers) != tasks {
+		t.Errorf("%d of %d tasks answered", len(answers), tasks)
+	}
 }
 
 // The credential of the client is not stored, so a backend that needs it can never run a task.

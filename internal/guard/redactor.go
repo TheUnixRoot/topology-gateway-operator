@@ -49,7 +49,7 @@ func markerName(typ string) string {
 
 // Redact returns s with every PII match replaced by its marker.
 func (r *Redactor) Redact(s string) string {
-	fs, _ := detect(s)
+	fs, _, _ := new(decoder).detect(s)
 	return r.apply(s, fs)
 }
 
@@ -80,7 +80,7 @@ func (r *Redactor) marker(typ, val string) string {
 		r.next[typ]++
 		m := markerPrefix + markerName(typ) + "_" + strconv.Itoa(r.next[typ]) + "]"
 		if !r.taken[m] {
-			r.seen[key], r.Map[m] = m, val
+			r.seen[key], r.Map[m] = m, strings.Clone(val) // not the whole text
 			return m
 		}
 	}

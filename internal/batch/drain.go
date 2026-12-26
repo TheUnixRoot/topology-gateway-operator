@@ -19,8 +19,8 @@ const (
 	defaultBackoff   = time.Minute
 	taskTimeout      = time.Hour
 	drainPoll        = time.Second
-	// After this many retries in a row the backends are considered down, and the drain pauses instead of burning the attempts
-	// of the whole queue.
+	// After this many failures in a row the backends of one kind of task are considered down, and the drain leaves that kind
+	// alone for a while instead of burning the attempts of the whole queue.
 	outageStreak  = 3
 	outagePause   = 5 * time.Second
 	outagePauseMx = 5 * time.Minute
@@ -46,10 +46,29 @@ func drainMode(force bool) int {
 type ending int
 
 const (
-	silent   ending = iota // nothing: the task was deferred, deleted or interrupted
+	silent   ending = iota // nothing: the task was put back, deleted or interrupted
 	answered               // they work
 	failing                // the task has to be retried
 )
+
+// result is the end of one execution.
+type result struct {
+	ending
+	kind     string
+	waitsFor string // the wait list the task was put on
+}
+
+// outage counts the failures in a row of one kind of task.
+type outage struct {
+	streak int
+	until  time.Time
+}
+
+// waiters is what a drain knows about the tasks that wait for the same backends.
+type waiters struct {
+	waitsFor string
+	started  int // since the last tick or the last task that ended: how many the backends really take is not known at once
+}
 
 // drainRun is the one drain that may be active.
 type drainRun struct {
@@ -130,6 +149,26 @@ func (s *Server) resume() {
 	}
 }
 
+// drainWhenDue starts a normal drain when tasks are due and a window is open. The CronJob asks once a day, but every backend has
+// a window of its own.
+func (s *Server) drainWhenDue() {
+	s.mu.Lock()
+	active := s.run != nil
+	s.mu.Unlock()
+	if active || s.exec.Slots(s.now(), false) <= 0 {
+		return
+	}
+	ctx, cancel := writeContext()
+	defer cancel()
+	due, err := s.store.due(ctx)
+	if due && s.stop.Err() == nil {
+		_, _, err = s.startDrain(ctx, false)
+	}
+	if err != nil {
+		s.log.Error("batch drain not started", "error", err)
+	}
+}
+
 func (s *Server) markDrain(mode int) {
 	ctx, cancel := writeContext()
 	defer cancel()
@@ -161,23 +200,40 @@ func (s *Server) loop(run *drainRun) {
 }
 
 // dispatch starts tasks while there are slots, and returns once nothing is in flight. The window is checked before every task.
+// Backends that are down or full only hold up the tasks that need them.
 func (s *Server) dispatch(run *drainRun) (reason string) {
 	var (
-		inflight, streak int
-		pauseUntil       time.Time
-		done             = make(chan ending)
-		tick             = time.NewTicker(s.poll)
+		inflight int
+		outages  = map[string]*outage{} // by kind
+		lists    = map[int64]*waiters{} // by not_before
+		done     = make(chan result)
+		tick     = time.NewTicker(s.poll)
 	)
 	defer tick.Stop()
-	ended := func(e ending) {
+	retry := func() {
+		for _, w := range lists {
+			w.started = 0
+		}
+	}
+	ended := func(r result) {
 		inflight--
-		switch e {
+		switch r.ending {
 		case answered:
-			streak, pauseUntil = 0, time.Time{}
+			delete(outages, r.kind)
 		case failing:
-			if streak++; streak >= outageStreak {
-				pauseUntil = s.now().Add(min(outagePause<<min(streak-outageStreak, 10), outagePauseMx))
+			o := outages[r.kind]
+			if o == nil {
+				o = &outage{}
+				outages[r.kind] = o
 			}
+			if o.streak++; o.streak >= outageStreak {
+				o.until = s.now().Add(min(outagePause<<min(o.streak-outageStreak, 10), outagePauseMx))
+			}
+		}
+		if r.waitsFor == "" {
+			retry()
+		} else if id := waitList(r.waitsFor).UnixMilli(); lists[id] == nil {
+			lists[id] = &waiters{waitsFor: r.waitsFor}
 		}
 	}
 	defer func() {
@@ -189,19 +245,33 @@ func (s *Server) dispatch(run *drainRun) (reason string) {
 		if s.stop.Err() != nil {
 			return endShutdown
 		}
-		now := s.now()
-		slots := s.exec.Slots(now, run.force.Load())
+		now, force := s.now(), run.force.Load()
+		slots := s.exec.Slots(now, force)
 		if slots <= 0 {
 			return "window_closed"
 		}
-		if inflight < slots && !now.Before(pauseUntil) {
-			t, err := s.claim()
+		if inflight < slots {
+			var not skip
+			for kind, o := range outages {
+				if now.Before(o.until) {
+					not.kinds = append(not.kinds, kind)
+				}
+			}
+			for id, w := range lists {
+				if w.started >= s.exec.Room(w.waitsFor, now, force) {
+					not.lists = append(not.lists, id)
+				}
+			}
+			t, err := s.claim(not)
 			if err != nil {
 				s.log.Error("batch store read failed", "op", "claim", "error", err)
 				return "store_error"
 			}
 			if t != nil {
 				inflight++
+				if w := lists[t.list]; w != nil {
+					w.started++
+				}
 				s.wg.Go(func() { done <- s.runTask(run, t) })
 				continue
 			}
@@ -218,11 +288,12 @@ func (s *Server) dispatch(run *drainRun) (reason string) {
 				}
 			}
 		}
-		// The tick notices new tasks, more slots, a closed window, and delayed tasks that became due.
+		// The tick notices new tasks, more slots, a closed window, a circuit to try again, and delayed tasks that became due.
 		select {
-		case e := <-done:
-			ended(e)
+		case r := <-done:
+			ended(r)
 		case <-tick.C:
+			retry()
 		case <-s.stop.Done():
 		}
 	}
@@ -236,12 +307,12 @@ type running struct {
 }
 
 // claim takes a task and registers its cancel function in one step, so that a DELETE never falls in between.
-func (s *Server) claim() (*running, error) {
+func (s *Server) claim(not skip) (*running, error) {
 	ctx, cancel := writeContext()
 	defer cancel()
 	s.tasksMu.Lock()
 	defer s.tasksMu.Unlock()
-	c, err := s.store.claim(ctx)
+	c, err := s.store.claim(ctx, not)
 	if c == nil || err != nil {
 		return nil, err
 	}
@@ -266,7 +337,7 @@ func (s *Server) remove(tenant, id string) error {
 	return nil
 }
 
-func (s *Server) runTask(run *drainRun, t *running) ending {
+func (s *Server) runTask(run *drainRun, t *running) (end result) {
 	defer func() {
 		s.tasksMu.Lock()
 		delete(s.tasks, t.ID)
@@ -280,24 +351,26 @@ func (s *Server) runTask(run *drainRun, t *running) ending {
 	ctx, cancel := writeContext()
 	defer cancel()
 
-	end := answered
+	end = result{ending: answered, kind: t.kind()}
 	if out.Retry { // also when it was the last attempt
-		end = failing
+		end.ending = failing
 	}
 	var found bool
 	switch {
 	case status != StatusCompleted && s.kill.Err() != nil:
 		// Interrupted by the shutdown: not the fault of the task.
-		end = silent
+		end.ending = silent
 		found, err = s.store.requeue(ctx, t.seq, Outcome{}, time.Time{}, true)
 	case deferred:
-		if !out.Retry {
-			end = silent
+		until := out.NotBefore
+		if out.WaitsFor != "" {
+			until = waitList(out.WaitsFor)
 		}
-		if !force && run.force.Load() { // forced meanwhile: the window does not matter any more
-			out.NotBefore = s.now()
+		end.ending, end.waitsFor = silent, out.WaitsFor
+		found, err = s.store.requeue(ctx, t.seq, out, until, true)
+		if err == nil && !force && run.force.Load() { // forced meanwhile: startDrain may have lifted the others before this one was back
+			err = s.store.lift(ctx)
 		}
-		found, err = s.store.requeue(ctx, t.seq, out, out.NotBefore, true)
 	case status == StatusPending:
 		found, err = s.store.requeue(ctx, t.seq, out, s.now().Add(s.backoff*time.Duration(t.Attempts*t.Attempts)), false)
 	default:
@@ -319,7 +392,7 @@ func (s *Server) runTask(run *drainRun, t *running) ending {
 		s.log.Error("batch store write failed", "op", "finish", "task", t.ID, "error", err)
 	case !found:
 		s.log.Info("batch task cancelled", "task", t.ID)
-		return silent
+		end.ending = silent
 	case deferred:
 		s.log.Debug("batch task deferred", "task", t.ID, "endpoint", t.Endpoint, "until", out.NotBefore, "error", out.Error)
 	default:
@@ -344,7 +417,7 @@ func settle(o Outcome, err error, attempts int) (Outcome, string) {
 	if err != nil {
 		// Only the code is kept: the text of a foreign error may hold a URL or a piece of the request.
 		var e *oai.Error
-		o.Body, o.Error, o.Retry, o.NotBefore = nil, "execution_failed", true, time.Time{}
+		o.Body, o.Error, o.Retry, o.NotBefore, o.WaitsFor = nil, "execution_failed", true, time.Time{}, ""
 		if errors.As(err, &e) {
 			o.Status, o.Error = e.Status, e.Code
 			o.Retry = e.Status >= 500 || e.Status == http.StatusTooManyRequests || e.Status == http.StatusRequestTimeout

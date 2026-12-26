@@ -46,13 +46,14 @@ func apply[T client.Object](ctx context.Context, r *TopologyGatewayReconciler, g
 		if err = r.Create(ctx, obj); err == nil {
 			return true, nil
 		}
-		if !apierrors.IsAlreadyExists(err) {
-			return false, err
-		}
-		// The cache is behind, or does not hold the object because it lacks the labels the cache selects by.
+		// Whatever the refusal says (a quota refuses before anybody looks at the name), the name can be taken: the cache is
+		// behind, or does not hold the object because it lacks the labels the cache selects by.
 		live = reflect.New(reflect.TypeOf(obj).Elem()).Interface().(T)
 		live.GetObjectKind().SetGroupVersionKind(obj.GetObjectKind().GroupVersionKind())
-		err = r.Live.Get(ctx, key, live)
+		if r.Live.Get(ctx, key, live) != nil {
+			return false, err
+		}
+		err = nil
 	}
 	if err != nil {
 		return false, err
@@ -60,6 +61,7 @@ func apply[T client.Object](ctx context.Context, r *TopologyGatewayReconciler, g
 	if !metav1.IsControlledBy(live, gw) {
 		return false, errNotOwned
 	}
+	defer func() { reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(live).Elem()) }() // the caller reads the state of the cluster from obj
 	if live.GetDeletionTimestamp() != nil {
 		return false, errTerminating
 	}
@@ -74,8 +76,13 @@ func apply[T client.Object](ctx context.Context, r *TopologyGatewayReconciler, g
 		}
 		changed = true
 	}
-	reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(live).Elem()) // the caller reads the state of the cluster from obj
 	return changed, nil
+}
+
+// owned tells whether a child that was applied or read exists and belongs to the gateway. Only then may its name be used: any
+// other error of apply leaves open who has the name, now or later.
+func owned(gw *v1alpha1.TopologyGateway, o client.Object) bool {
+	return o.GetUID() != "" && metav1.IsControlledBy(o, gw)
 }
 
 // remove deletes a child, unless it does not exist or belongs to somebody else.

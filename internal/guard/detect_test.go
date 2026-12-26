@@ -331,6 +331,7 @@ var adversarial = map[string]string{
 	"marker": "[PII:", "personal": "mi ", "art9": "epilepsia ", "both": "mi epilepsia ", "accents": "ñ", "zero_width": "\u200b", "ghp": "ghp_", "dni": "12345678 ", "card": "4111 1111 1111 111 ",
 	"rule_prefix": "aa bb ", "distinct": "",
 	"backslashes": `\`, "line_breaks": `\n`, "escaped_letters": `\\u0061`, "percent": "%25", "entities": "&amp;", "ampersands": "&", "escaped_dni": `\n12345678Z`, "escaped_at": `\na%40`,
+	"query": "?a=1+", "form": "a=1+", "blanks": "+1", "pairs": "&a=612+",
 }
 
 // repeated builds an adversarial text; "distinct" has a different address each time, so that every marker is new.

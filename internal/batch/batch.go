@@ -84,9 +84,12 @@ type Outcome struct {
 	Backend string
 	Retry   bool // put back to pending, up to MaxAttempts
 	Error   string
-	// NotBefore is set when no backend was called: its window is closed, or its circuit is open. The task goes back to pending
-	// until then and keeps the attempt. Together with Retry it still counts as a sign of an outage.
+	// NotBefore is set when no backend could take the task: the window is closed, the circuit is open or every slot is busy. The
+	// task goes back to pending until then and keeps the attempt.
 	NotBefore time.Time
+	// WaitsFor names, together with NotBefore, the backends that can take the task. It then waits until Executor.Room finds room
+	// there, whatever the time.
+	WaitsFor string
 }
 
 // Executor runs tasks. The gateway pipeline implements it.
@@ -94,6 +97,8 @@ type Executor interface {
 	Execute(ctx context.Context, t Task, force bool) (Outcome, error)
 	// Slots is the number of tasks that may run now. 0 means that the window is closed.
 	Slots(now time.Time, force bool) int
+	// Room is the number of tasks that the backends of an Outcome.WaitsFor can take now.
+	Room(waitsFor string, now time.Time, force bool) int
 	Retention() time.Duration
 }
 

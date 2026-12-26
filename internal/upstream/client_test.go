@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"runtime"
@@ -787,8 +788,8 @@ func TestEchoedCredentialIsReplaced(t *testing.T) {
 			{"400", 400, `{"error":{"message":"headers: Bearer ` + cred + `"}}`, false},
 			{"400 as text", 400, "headers: Bearer " + cred, false},
 			{"400 in a key", 400, `{"detail":{"` + cred + `":1}}`, false},
-			{"200", 200, `{"error":{"message":"` + cred + `"}}`, false},
-			{"200 with choices", 200, `{"choices":[{"index":0,"error":{"message":"` + cred + `"}}]}`, false},
+			{"200", 502, `{"error":{"message":"` + cred + `"}}`, false},
+			{"200 with choices", 502, `{"choices":[{"index":0,"error":{"message":"` + cred + `"}}]}`, false},
 			{"first event", 400, `data: {"error":{"code":400,"message":"` + cred + `"}}`, true},
 			{"later event", 200, "data: " + normal + "\n\n" + `data: {"error":{"code":502,"message":"` + cred + `"}}`, true},
 			{"later event with choices", 200, "data: " + normal + "\n\n" + `data: {"error":{"message":"` + cred + `"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, true},
@@ -808,9 +809,11 @@ func TestEchoedCredentialIsReplaced(t *testing.T) {
 			l.Tokens["a"] = token
 			call := chat()
 			call.Stream = tc.sse
-			r := must(t, testPool(t, PoolOptions{}).Snapshot(l), call)
+			r, err := testPool(t, PoolOptions{}).Snapshot(l).Do(context.Background(), call)
 			var out []string
-			if r.Stream == nil {
+			if e, ok := errors.AsType[*oai.Error](err); ok {
+				r.Status, out = e.Status, []string{string(oai.Encode(e.Body()))}
+			} else if r.Stream == nil {
 				out = append(out, string(r.Body))
 			} else {
 				for data, err := r.Stream.Next(); err == nil; data, err = r.Stream.Next() {
@@ -825,24 +828,117 @@ func TestEchoedCredentialIsReplaced(t *testing.T) {
 	}
 }
 
+// Proxies report errors in many forms. A real credential is not even part of an answer.
+func TestEchoedCredentialInAnyForm(t *testing.T) {
+	for token, bodies := range map[string][]string{
+		secret: {`{"choices":[{"index":0,"delta":{"content":"%s"}}]}`, `{"id":"r1","choices":[],"detail":"bad key %s"}`},
+		"token": {`"proxy error, headers: Bearer %s"`, `[{"error":{"code":401,"message":"bad key %s"}}]`, `{"object":"error","message":"bad key %s","code":401}`,
+			`{"detail":"bad key %s"}`, `{"success":false,"errors":[{"message":"bad key %s"}],"choices":null}`, `{"choices":"bad key %s"}`, `{"code":401,"data":"bad key %s"}`},
+	} {
+		for _, body := range bodies {
+			body = fmt.Sprintf(body, token)
+			for _, stream := range []bool{false, true} {
+				h := answer(200, body)
+				if stream {
+					h = sse(chunk("a"), "data: "+body+"\n\n", chunk("b"), done)
+				}
+				l := loaded(nil, backend("a", serve(t, h).URL, 0))
+				l.Tokens["a"] = token
+				c := testPool(t, PoolOptions{}).Snapshot(l)
+				call := chat()
+				call.Stream = stream
+				r, err := c.Do(context.Background(), call)
+				if stream {
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = r.Stream.Next()
+					data, err := r.Stream.Next()
+					if err != nil || strings.Contains(string(data), token) || embeddedError(data) != 502 {
+						t.Errorf("%s: %s %v", body, data, err)
+					}
+					if _, err = r.Stream.Next(); err != ErrBackend {
+						t.Errorf("%s: %v after the error", body, err)
+					}
+				} else if wantErr(t, err, 502, "upstream_failed"); outcomes(r) != "a:invalid_response" {
+					t.Errorf("%s: %s", body, outcomes(r))
+				}
+				// The credential may be that of a client, who must not be able to open the circuit for the others.
+				if s := breakerOf(c, "a"); s.Failures != 0 {
+					t.Errorf("%s: %+v", body, s)
+				}
+			}
+		}
+	}
+}
+
 func TestOrdinaryAnswersMayHoldADummyToken(t *testing.T) {
-	const body = `{"choices":[{"index":0,"message":{"content":"a \"token\""},"finish_reason":"stop"}],"error":null}`
-	for _, stream := range []bool{false, true} {
-		h := answer(200, body)
-		if stream {
-			h = sse("data: "+body+"\n\n", done)
+	for _, tc := range []struct {
+		capability, body string
+		stream           bool
+	}{
+		{config.CapChat, `{"choices":[{"index":0,"message":{"content":"a \"token\""},"finish_reason":"stop"}],"error":null}`, false},
+		{config.CapChat, `{"choices":[{"index":0,"message":{"content":"a \"token\""},"finish_reason":"stop"}],"error":null}`, true},
+		{config.CapChat, `{"choices":[{"index":0,"delta":{"content":"a token"},"error":{}}],"error":""}`, true},
+		{config.CapChat, `{"choices":[],"usage":{"total_tokens":3}}`, true},
+		{config.CapChat, `{"id":"x","usage":{"total_tokens":3}}`, true},
+		{config.CapDecision, `{"answers":{"token":{"type":"noul","noul":0.9}},"error":{}}`, false},
+		{config.CapDiffusion, `{"data":[{"revised_prompt":"a token"}]}`, false},
+		{config.CapBatch, `{"id":"batch_1","status":"failed","error":null,"metadata":{"a":"token"}}`, false},
+		{config.CapBatch, `{"object":"list","data":[{"id":"batch_1","metadata":{"a":"token"}}]}`, false},
+	} {
+		h := answer(200, tc.body)
+		if tc.stream {
+			h = sse("data: "+tc.body+"\n\n", done)
 		}
-		l := loaded(nil, backend("a", serve(t, h).URL, 0))
+		l := loaded(nil, backend("a", serve(t, h).URL, 0, func(b *config.Backend) { b.Capabilities = []string{tc.capability} }))
 		l.Tokens["a"] = "token"
-		call := chat()
-		call.Stream = stream
-		r := must(t, testPool(t, PoolOptions{}).Snapshot(l), call)
+		r := must(t, testPool(t, PoolOptions{}).Snapshot(l), Call{Requirement: Requirement{Capability: tc.capability}, Stream: tc.stream})
 		got := r.Body
-		if stream {
+		if tc.stream {
 			got, _ = r.Stream.Next()
+			if _, err := r.Stream.Next(); err != io.EOF {
+				t.Errorf("%s: %v", tc.body, err)
+			}
 		}
-		if string(got) != body {
+		if string(got) != tc.body {
 			t.Errorf("changed to %s", got)
 		}
+	}
+}
+
+// Aggregators answer 200 when the provider behind them fails.
+func TestErrorInsteadOfAnAnswer(t *testing.T) {
+	const dead = `"error":{"message":"engine died","code":502}`
+	for _, tc := range []struct{ capability, bad, outcome string }{
+		{config.CapChat, `{` + dead + `}`, "http_5xx"},
+		{config.CapChat, `{"id":"x",` + dead + `,"choices":[]}`, "http_5xx"},
+		{config.CapChat, `{"error":"model not found","status_code":404}`, "not_found"},
+		{config.CapChat, `{"error":{"code":"rate_limit_exceeded"},"choices":null}`, "rate_limited"},
+		{config.CapVision, `{"error":"engine died"}`, "http_5xx"},
+		{config.CapDecision, `{"answers":{},` + dead + `}`, "http_5xx"},
+		{config.CapDiffusion, `{"created":1,"data":[],` + dead + `}`, "http_5xx"},
+		{config.CapBatch, `{` + dead + `}`, "http_5xx"},
+		// An answer next to an error is worth more than the error.
+		{config.CapChat, `{"choices":[{"index":0,"message":{"content":"half"}}],` + dead + `}`, ""},
+		{config.CapDiffusion, `{"data":[{"url":"u"}],` + dead + `}`, ""},
+		{config.CapBatch, `{"id":"batch_1","status":"failed",` + dead + `}`, ""},
+	} {
+		only := func(b *config.Backend) { b.Capabilities = []string{tc.capability} }
+		bad, good := serve(t, answer(200, tc.bad)), serve(t, answer(200, okBody))
+		c := client(t, PoolOptions{}, backend("bad", bad.URL, 0, only), backend("good", good.URL, 1, only))
+		r := must(t, c, Call{Requirement: Requirement{Capability: tc.capability}})
+		want := "bad:" + tc.outcome + " good:ok"
+		if tc.outcome == "" {
+			want = "bad:ok"
+		}
+		if outcomes(r) != want {
+			t.Errorf("%s: %s, want %s", tc.bad, outcomes(r), want)
+		}
+	}
+	const refused = `{"error":{"message":"too long","type":"invalid_request_error","code":"context_length_exceeded"}}`
+	c := client(t, PoolOptions{}, backend("a", serve(t, answer(200, refused)).URL, 0))
+	if r := must(t, c, chat()); r.Status != 400 || string(r.Body) != refused || breakerOf(c, "a").Failures != 0 {
+		t.Errorf("%d %s", r.Status, r.Body)
 	}
 }

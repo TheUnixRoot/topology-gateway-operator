@@ -42,13 +42,13 @@ func TestEchoedTokenNeverReachesTheClient(t *testing.T) {
 	if _, err := r.srv.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	for _, status := range []int{200, 400} {
+	for status, want := range map[int]int{200: 502, 400: 400} {
 		m.on(func(w http.ResponseWriter, q *http.Request, _ map[string]any) bool {
 			w.WriteHeader(status)
 			fmt.Fprintf(w, `{"error":{"message":"headers: %s"}}`, strings.NewReplacer("/", `\/`, "+", `\u002B`).Replace(q.Header.Get("Authorization")))
 			return true
 		})
-		if res := r.post("/v1/chat/completions", chat("hello")); res.status != status || strings.Contains(fmt.Sprint(res.json), token) {
+		if res := r.post("/v1/chat/completions", chat("hello")); res.status != want || strings.Contains(fmt.Sprint(res.json), token) {
 			t.Errorf("%d %s", res.status, res.raw)
 		}
 	}
@@ -77,6 +77,91 @@ func TestErrorInsideAStream(t *testing.T) {
 	}
 	if st := r.srv.metrics.Totals().Status; st["5xx"] != 3 || st["2xx"] != 3 {
 		t.Errorf("status classes: %v", st)
+	}
+}
+
+func streamOf(events ...string) func(http.ResponseWriter, *http.Request, map[string]any) bool {
+	return func(w http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, e := range events {
+			fmt.Fprintf(w, "data: %s\n\n", e)
+		}
+		return true
+	}
+}
+
+func TestEchoedTokenInTheMiddleOfAStream(t *testing.T) {
+	m := newMock(t, "p")
+	r := start(t, nil, backend(m, "chat"))
+	m.on(streamOf(`{"choices":[{"index":0,"delta":{"content":"hi"}}]}`, fmt.Sprintf(`"proxy error, headers: Bearer %s"`, backendToken), "[DONE]"))
+	res := r.post("/v1/chat/completions", chat("go", "stream", true))
+	contains(t, "stream", res.raw, secrets)
+	if strings.Count(res.raw, `"error":`) != 1 || !strings.HasSuffix(res.raw, "data: [DONE]\n\n") {
+		t.Errorf("%s", res.raw)
+	}
+	if st := r.srv.metrics.Totals().Status; st["5xx"] != 1 {
+		t.Errorf("status classes: %v", st)
+	}
+}
+
+// Some servers send an empty error with every event.
+func TestEmptyErrorFieldIsNotAFailure(t *testing.T) {
+	for _, empty := range []string{"null", `""`, "{}", "[]", "false"} {
+		m := newMock(t, "p")
+		r := start(t, nil, backend(m, "chat"))
+		half := `{"error":` + empty + `,"choices":[{"index":0,"delta":{"content":"half"},"finish_reason":null}]}`
+		m.on(streamOf(half, `{"error":`+empty+`,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, `{"error":`+empty+`,"choices":[],"usage":{}}`, "[DONE]"))
+		r.post("/v1/chat/completions", chat("go", "stream", true))
+		if st := r.srv.metrics.Totals().Status; st["2xx"] != 1 {
+			t.Errorf("error=%s: a complete stream is counted as %v", empty, st)
+		}
+		m.on(streamOf(half)) // the backend dies
+		if res := r.post("/v1/chat/completions", chat("go on", "stream", true)); !strings.Contains(res.raw, "stream_interrupted") {
+			t.Errorf("error=%s: a truncated answer ends like a complete one:\n%s", empty, res.raw)
+		}
+	}
+}
+
+// Like a 400, an error that the request caused says nothing about the health of the backend.
+func TestRequestErrorsInsideAStreamDoNotOpenTheCircuit(t *testing.T) {
+	const refused = `{"error":{"message":"Failed to call a function.","type":"invalid_request_error","code":"tool_use_failed","status_code":400}}`
+	m := newMock(t, "p")
+	r := start(t, nil, backend(m, "chat"))
+	m.on(streamOf(`{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`, refused))
+	for range 3 {
+		r.post("/v1/chat/completions", chat("a request the model cannot serve", "stream", true))
+	}
+	m.on(nil)
+	if res := r.post("/v1/chat/completions", chat("hello")); res.status != 200 {
+		t.Errorf("one client took the backend down for everybody: %d %s", res.status, res.raw)
+	}
+	m.on(streamOf(refused))
+	if res := r.post("/v1/chat/completions", chat("again", "stream", true)); res.status != 400 {
+		t.Errorf("as the first event: %d %s", res.status, res.raw)
+	}
+}
+
+func TestErrorInA200Answer(t *testing.T) {
+	bad, good := newMock(t, "bad"), newMock(t, "good")
+	b := backend(bad)
+	b.Priority = 1
+	r := start(t, nil, b, backend(good))
+	bad.on(func(w http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		oai.WriteJSON(w, 200, map[string]any{"error": map[string]any{"message": "engine died", "code": 502}})
+		return true
+	})
+	for i := range 4 {
+		if res := r.post("/v1/chat/completions", chat(fmt.Sprint("go ", i))); res.json["choices"] == nil {
+			t.Errorf("%d from %s: %s", res.status, res.header.Get("X-Topology-Backend"), res.raw)
+		}
+	}
+	if n := len(bad.seen("/v1/chat")); n != 3 {
+		t.Errorf("the dead backend got %d of 4 requests, want 3", n)
+	}
+	// Alone, it must not turn a stored task into a completed one that holds nothing but the error.
+	r = start(t, nil, b)
+	if o := execute(t, NewExecutor(r.srv), stored("chat", chat("work that can wait"), false)); o.Status < 400 || !o.Retry {
+		t.Errorf("task: status %d, retry %v, result %s", o.Status, o.Retry, o.Body)
 	}
 }
 

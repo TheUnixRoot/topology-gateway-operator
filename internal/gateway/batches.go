@@ -41,13 +41,14 @@ func errNoBatch() *oai.Error {
 	return &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "batch_not_found", Message: "Unknown batch."}
 }
 
-// batchTag is an opaque name for the tenant at one provider. It is keyed, so that nobody there can test guesses of a tenant or
-// of a gateway key. In passthrough mode the client has an account of its own and there is no tag.
+// batchTag is an opaque name for the tenant at one provider. Its key is the identity of the gateway and of the backend, not the
+// credential: a batch must not lose its owner when that is rotated. In passthrough mode the client has an account of its own and
+// there is no tag.
 func (t *turn) batchTag(b *config.Backend) string {
 	if b.Auth == config.AuthPassthrough {
 		return ""
 	}
-	h := hmac.New(sha256.New, []byte(t.sn.loaded.Tokens[b.Name]))
+	h := hmac.New(sha256.New, []byte(t.sn.cfg.Namespace+"/"+t.sn.cfg.Name+"/"+b.Name))
 	h.Write([]byte("batch-tenant:" + t.tenant))
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
@@ -373,7 +374,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, t *turn, body m
 	payload := oai.Clone(t.insp.Redacted).(map[string]any)
 	delete(payload, "stream")
 	delete(payload, "stream_options")
-	task, err := t.sn.store.Enqueue(r.Context(), batch.Task{Tenant: t.tenant, Endpoint: string(t.ep), Payload: oai.Encode(payload), LocalOnly: t.localOnly, Priority: priority})
+	task, err := t.sn.store.Enqueue(t.mem.untilSent(r.Context()), batch.Task{Tenant: t.tenant, Endpoint: string(t.ep), Payload: oai.Encode(payload), LocalOnly: t.localOnly, Priority: priority})
 	if err != nil {
 		t.fail(w, asError(err))
 		return

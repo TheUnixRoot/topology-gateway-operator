@@ -362,8 +362,10 @@ func matchEmail(s string, i, floor int) (int, int) {
 }
 
 // DetectPII returns the non-overlapping PII matches of s, in order.
-func DetectPII(s string) []Finding {
-	var out []Finding
+func DetectPII(s string) []Finding { return appendPII(nil, s) }
+
+// appendPII writes the matches of s to out, which must be empty.
+func appendPII(out []Finding, s string) []Finding {
 	floor, secretFloor := 0, 0
 	for i := 0; i < len(s); {
 		c := s[i]

@@ -471,3 +471,23 @@ func TestTenantOf(t *testing.T) {
 		t.Error("without gateway keys the header alone names the tenant")
 	}
 }
+
+// A task that may only run on premises stays there, also when the policy no longer finds a reason for it.
+func TestStoredTaskStaysLocal(t *testing.T) {
+	cloud, local := newMock(t, "cloud"), newMock(t, "onprem")
+	lb := backend(local, "chat", "batch")
+	lb.Local, lb.Priority = true, 200
+	r, _ := startBatch(t, allowLocal, backend(cloud, "chat", "batch"), lb)
+	if res := r.post("/v1/batch/tasks", map[string]any{"endpoint": "chat", "body": chat(health)}); res.status != 202 {
+		t.Fatalf("%d %s", res.status, res.raw)
+	}
+	r.cfg.Policy.Art9.Block = false
+	r.write(r.cfg)
+	if changed, err := r.srv.Reload(); !changed || err != nil {
+		t.Fatal(changed, err)
+	}
+	do(t, http.MethodPost, r.cfg.Endpoints.Batch.StoreURL+"/internal/drain?wait=true", nil)
+	if c := cloud.seen(""); len(c) != 0 || len(local.seen("/v1/chat")) != 1 {
+		t.Errorf("the task left the premises: %+v", c)
+	}
+}

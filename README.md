@@ -179,7 +179,7 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 | Auth | bearer key when `gatewayAuth.enabled` | `401` |
 | Parse | JSON up to 32 MiB and 1,000,000 values. Compressed and multipart bodies cannot be inspected and are refused | `400` `413` `415` |
 | 1 | **GDPR Art. 9** detector: an embedded English and Spanish lexicon, configurable | `451 gdpr_art9_blocked` |
-| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes, percent-encoding or base64 is read too | |
+| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes, URL encoding or base64 is read too | |
 | 3 | **Loops and cost**: repeated tool calls, identical requests, worst-case price | `429` |
 | 4 | **System 0**: domain, tier, cards and adapter, on redacted text only | |
 | 5 | **Upstream** with a circuit breaker per backend and failover | `502` `503` `504` |
@@ -196,12 +196,13 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 - Caches, sessions, loop counters, tasks and provider batches belong to a tenant: the API key together with `X-Tenant-Id` when
   `gatewayAuth` is on, so nobody reads the tasks of another key by naming its tenant. Without `gatewayAuth` the header is all there
   is, and it is not verified. Only a digest is kept. A client that changes its key no longer sees its earlier tasks.
-- An error of a backend that quotes the credential it received is replaced before the client sees it.
+- The credential of a backend never reaches a client: an error, or any other answer or stream event that quotes it, is replaced
+  or refused. Only dummies shorter than 16 characters (`none`, `EMPTY`) may appear inside a normal answer.
 
 **What it does not do.** The detectors are lexical and read text. They do not look into images, audio, PDFs or files uploaded
-straight to a provider (`input_file_id` of `/v1/batches`; such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or `REDACT` when something else in them was redacted), and
-can miss personal data in unusual spellings. Loop counters live in each replica. Treat the gateway as a strong layer, not as
-the whole of your GDPR compliance.
+straight to a provider with `input_file_id` of `/v1/batches`. Such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or
+`REDACT` when something else in them was redacted. The detectors can miss personal data in unusual spellings, and loop counters
+live in each replica. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
 
 ## HTTP API
 
@@ -288,13 +289,21 @@ Semantics that matter:
 - **Passthrough** is for one provider per gateway. The credential of the client only goes to the scheme and host of the first
   passthrough backend by priority; those elsewhere are never called and show in the status as `PassthroughOrigin`. Stored tasks
   never use passthrough backends, because the credential of a client is not stored.
-- **Circuit breakers** open on 5xx, 429, timeouts and errors inside a stream. Embedding calls have a circuit of their own: when
+- **Circuit breakers** open on 5xx, 429, timeouts and errors that arrive inside a stream or a 200. An error that blames the
+  request does not count. Embedding calls have a circuit of their own: when
   they fail, routing falls back to keywords and the chat goes on.
-- **Off-peak tasks** wait for the window of a backend that can run them; waiting costs no attempt. Turning
-  `endpoints.batch.offpeak` off deletes the volume and every stored task.
+- **Off-peak tasks** wait for the window of a backend that can run them, for a free slot and for a circuit to close. Waiting costs
+  no attempt. The store starts by itself within a minute after a window opens; the CronJob is one more trigger, so its schedule
+  need not match every window. Turning `endpoints.batch.offpeak` off deletes the volume and every stored task.
+- **Memory**: each pod admits about 256 MiB of requests at once, plus as much for the work on them, then answers `503 gateway_busy`
+  with `Retry-After`. Give the pods 1 GiB or more when you expect bodies of many megabytes.
 - **Broken references degrade, they do not break.** A missing backend, adapter or `Secret` is left out of the configuration and
   reported in the conditions (`BackendsSynced`, `Degraded`) and as an event. A policy that disappears or becomes
-  invalid is never replaced by a looser one: the pods get the stricter of the last good policy and the fail-closed defaults.
+  invalid is never replaced by a looser one: the pods get the stricter of the last good policy and the fail-closed defaults. An
+  operator that restarts in that state reads the last good policy from the ConfigMap `<gateway>-config`, so leave that one alone.
+- **Names that are taken**: the operator never touches or uses an object that does not belong to the gateway, and reports
+  `NameConflict`. With a foreign `<gateway>-batch-store` Service no task and no key is sent. With a foreign `<gateway>-config`
+  ConfigMap the operator removes the pods of the gateway, because they would send your tokens wherever that file says.
 
 ```
 $ kubectl get topology
@@ -306,6 +315,7 @@ $ kubectl get topology
   namespace. `webhook.enabled` refuses invalid specs at apply time and needs cert-manager or your own certificate.
   References to missing objects always show in the status, because objects may arrive in any order.
 - **Rotate** a token by changing its `Secret`: the pods roll. `gatewayAuth` accepts several keys, one per line.
+  Provider batches belong to a client by the names of the gateway, its namespace and the backend, so renaming one hides them.
 - **Metrics** of the data plane start with `topology_gateway_`, those of the operator with `topology_operator_`.
 - **Pods** run as non-root with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. They pass
   the `restricted` Pod Security level.
