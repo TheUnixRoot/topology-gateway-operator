@@ -106,7 +106,12 @@ func (s *Server) startDrain(ctx context.Context, force bool) (*drainRun, DrainRe
 	if run := s.run; run != nil {
 		if force && !run.force.Swap(true) {
 			s.markDrain(drainForced)
-			if err := s.store.lift(ctx); err != nil { // the forced drain also runs what waits for its window
+			// The forced drain also runs what waits for its window. This happens only once, so not even a client that is gone stops it.
+			wctx, cancel := writeContext()
+			err := s.store.lift(wctx)
+			cancel()
+			if err != nil {
+				run.force.Store(false) // so that the next request tries again
 				return nil, DrainResult{}, err
 			}
 		}

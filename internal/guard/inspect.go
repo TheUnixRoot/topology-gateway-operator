@@ -9,6 +9,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/unicode"
+
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
 )
 
@@ -355,22 +358,30 @@ func (w *walker) payload(s, payload string, isText bool, c scope) (out string, o
 		return s, false
 	}
 	ok = len(p) >= minMedia && evenLines(p)
-	if !isText {
-		head, _ := enc.DecodeString(p[:min(len(p), 1024)]) // an error at the cut does not matter
-		if !printable(string(head)) {
-			return s, ok
-		}
+	head, _ := enc.DecodeString(p[:min(len(p), 1024)]) // an error at the cut does not matter
+	wide := utf16Text(string(head))
+	if !isText && wide == nil && !printable(string(head)) {
+		return s, ok
 	}
 	var b strings.Builder // it makes no second copy of a large file
 	b.Grow(enc.DecodedLen(len(p)))
 	_, err := io.Copy(&b, base64.NewDecoder(enc, strings.NewReader(p)))
 	t := b.String()
-	if err != nil || !isText && !(printable(t) && utf8.ValidString(t)) {
+	if wide != nil && err == nil {
+		t, err = wide.NewDecoder().String(t)
+	}
+	if err != nil || !isText && !printable(t) {
 		return s, ok
 	}
 	r := w.plain(t, c)
+	if !utf8.ValidString(t) { // Latin-1, as spreadsheets on Windows write CSV files: only the letters outside ASCII differ
+		w.latin1(t, c)
+	}
 	if r == t {
 		return s, ok
+	}
+	if wide != nil {
+		r, _ = wide.NewEncoder().String(r) // the decoder left nothing that has no form in UTF-16
 	}
 	b.Reset()
 	b.Grow(len(s) - len(payload) + enc.EncodedLen(len(r)))
@@ -379,6 +390,49 @@ func (w *walker) payload(s, payload string, isText bool, c scope) (out string, o
 	_, _ = io.WriteString(e, r) // a Builder never fails
 	_ = e.Close()
 	return b.String(), true
+}
+
+// latin1 looks for special categories in a text of one byte per character. plain has found the rest.
+func (w *walker) latin1(s string, c scope) {
+	var b strings.Builder
+	b.Grow(len(s) + len(s)/8)
+	for i := range len(s) {
+		b.WriteRune(rune(s[i]))
+	}
+	_, _, id := w.find(s, c)
+	w.sc.scan(id, b.String())
+	if !c.system {
+		g := &w.groups[len(w.groups)-1]
+		g.texts = append(g.texts, b.String())
+	}
+}
+
+// utf16Text returns the encoding of a text whose first bytes look like UTF-16, as Windows tools write it: with a byte order mark,
+// or as mostly ASCII characters with a zero byte each. Both directions keep the mark.
+func utf16Text(head string) encoding.Encoding {
+	le, be := unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM), unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM)
+	switch {
+	case strings.HasPrefix(head, "\xff\xfe"):
+		return le
+	case strings.HasPrefix(head, "\xfe\xff"):
+		return be
+	}
+	ascii := func(b byte) bool { return b >= ' ' && b < 0x7f || b == '\n' || b == '\r' || b == '\t' }
+	var plain [2]int // characters of ASCII text, by the position of their byte
+	for i := 0; i+1 < len(head); i += 2 {
+		if a, b := head[i], head[i+1]; b == 0 && ascii(a) {
+			plain[0]++
+		} else if a == 0 && ascii(b) {
+			plain[1]++
+		}
+	}
+	switch half := len(head) / 4; {
+	case plain[0] > half:
+		return le
+	case plain[1] > half:
+		return be
+	}
+	return nil
 }
 
 func printable(s string) bool {
@@ -465,18 +519,64 @@ func (w *walker) plain(s string, c scope) string {
 	if s == "" {
 		return s
 	}
-	fs, levels, id := w.find(s, c)
-	w.sc.scan(id, s)
-	w.dec.view = s
+	text, cuts := withoutMedia(s)
+	fs, levels, id := w.find(text, c)
+	w.sc.scan(id, text)
+	w.dec.view = text
 	for range levels {
 		w.dec.next(nil)
 		w.sc.scan(id, w.dec.view)
 	}
 	if !c.system {
 		g := &w.groups[len(w.groups)-1]
-		g.texts, g.escaped = append(g.texts, s), g.escaped || levels > 0
+		g.texts, g.escaped = append(g.texts, text), g.escaped || levels > 0
+	}
+	shift := 0
+	for i := range fs { // back to the offsets of s. No match reaches over the comma in front of a cut
+		for ; len(cuts) > 0 && cuts[0].at <= fs[i].Start; cuts = cuts[1:] {
+			shift += cuts[0].n
+		}
+		fs[i].Start, fs[i].End = fs[i].Start+shift, fs[i].End+shift
 	}
 	return w.replace(s, fs)
+}
+
+// cut is a piece of a text that was left out: n bytes at this offset of the rest.
+type cut struct{ at, n int }
+
+// withoutMedia leaves out the images and other media inside a text, such as a screenshot in the JSON result of a tool or in
+// Markdown. Like a value that is only an image, their letters are no words.
+func withoutMedia(s string) (string, []cut) {
+	const mark = ";base64,"
+	var b strings.Builder
+	var cuts []cut
+	done := 0
+	for i := 0; ; {
+		k := strings.Index(s[i:], mark)
+		if k < 0 {
+			break
+		}
+		from := i + k + len(mark)
+		for i = from; i < len(s) && (isAlnum(s[i]) || strings.IndexByte("+/=-_", s[i]) >= 0 || strings.HasPrefix(s[i:], `\/`)); i++ {
+		}
+		if i-from < minMedia {
+			continue
+		}
+		p, enc := base64Payload(s[from:i])
+		if enc == nil {
+			continue
+		}
+		if head, _ := enc.DecodeString(p[:min(len(p), 1024)]); printable(string(head)) {
+			continue
+		}
+		b.WriteString(s[done:from])
+		cuts, done = append(cuts, cut{b.Len(), i - from}), i
+	}
+	if done == 0 {
+		return s, nil
+	}
+	b.WriteString(s[done:])
+	return b.String(), cuts
 }
 
 // find looks for PII in one text or key, and notes when a user names somebody. A marker counts as the value it stands for.

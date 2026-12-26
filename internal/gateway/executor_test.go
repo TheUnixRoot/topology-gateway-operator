@@ -704,3 +704,96 @@ func TestStoreCallsIgnoreTheProxy(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 }
+
+// A fault of a minute that opens no circuit must not keep the queue away from a backend for the rest of the night.
+func TestBackendIsUsedAgainAfterAShortFault(t *testing.T) {
+	for name, fault := range map[string]func(*http.Response){
+		"not found":        func(r *http.Response) { r.StatusCode = 404 },
+		"maintenance page": func(r *http.Response) { r.Body = io.NopCloser(strings.NewReader("<html>back soon</html>")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			small, big := offpeakBackend("small", "00:00-08:00", 1, "chat"), offpeakBackend("big", "00:00-08:00", 4, "chat")
+			big.Priority = 1
+			night(t, []config.Backend{small, big}, func(q *http.Request) (*http.Response, error) {
+				res, err := answer(q, 200)
+				if strings.HasPrefix(q.URL.Host, "big") && time.Now().Format("15:04") == "00:00" {
+					fault(res)
+					return res, err
+				}
+				select {
+				case <-time.After(time.Minute):
+				case <-q.Context().Done():
+					return nil, q.Context().Err()
+				}
+				return res, err
+			}, func(t *testing.T, r *nightRig) {
+				r.add(t, 200, "chat", chat("hello"))
+				r.drain()
+				time.Sleep(time.Hour)
+				if n, _ := r.count(t, "chat", "completed"); n != 200 {
+					t.Errorf("%d of 200 tasks of a minute done after an hour with 5 slots", n)
+				}
+			})
+		})
+	}
+}
+
+// Tasks that wait for a window follow it when it is moved, with and without a restart of the store.
+func TestTasksFollowAMovedWindow(t *testing.T) {
+	for name, restart := range map[string]bool{"reload": false, "restart": true} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "gateway.yaml")
+			cfg := config.Default()
+			cfg.Backends = []config.Backend{offpeakBackend("chatty", "12:00-14:00", 4, "chat"), offpeakBackend("decider", "00:00-20:00", 4, "decision")}
+			write := func() {
+				raw, err := config.Marshal(&cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write()
+			synctest.Test(t, func(t *testing.T) {
+				open := func() (*Server, *batch.Store, *batch.Server) {
+					s, err := New(Options{ConfigPath: path, SecretsDir: dir, Logger: slog.New(slog.DiscardHandler), Transport: roundTrip(func(q *http.Request) (*http.Response, error) { return answer(q, 200) })})
+					if err != nil {
+						t.Fatal(err)
+					}
+					st, err := batch.Open(filepath.Join(dir, "tasks.db"), time.Now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s, st, batch.NewServer(batch.ServerOptions{Store: st, Executor: NewExecutor(s), Logger: slog.New(slog.DiscardHandler)})
+				}
+				s, st, bs := open()
+				task, err := st.Enqueue(t.Context(), stored("chat", chat("hello"), false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(30 * time.Minute) // the store looked at it and put it back until 12:00
+				cfg.Backends[0].Batch.WindowUTC = "01:00-03:00"
+				write()
+				if restart {
+					bs.Close()
+					_ = st.Close()
+					_, st, bs = open()
+				} else if changed, err := s.Reload(); !changed || err != nil {
+					t.Fatal(changed, err)
+				}
+				time.Sleep(2 * time.Hour)
+				for _, r := range []string{"by itself", "after a request for a drain"} {
+					if g, err := st.Get(t.Context(), "x", task.ID); err != nil || g.Status != "completed" {
+						t.Errorf("%s in the new window, %s: %v", g.Status, r, err)
+					}
+					bs.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/drain", nil))
+					time.Sleep(time.Minute)
+				}
+				bs.Close()
+				_ = st.Close()
+			})
+		})
+	}
+}

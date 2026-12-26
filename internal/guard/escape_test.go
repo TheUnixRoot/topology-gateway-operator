@@ -319,3 +319,91 @@ func FuzzEscapes(f *testing.F) {
 		}
 	})
 }
+
+// Spreadsheets on Windows save CSV files in Latin-1, and browsers there send them as "application/vnd.ms-excel".
+func TestLatin1FilesAreRead(t *testing.T) {
+	e := engine(t, nil)
+	csv := "Nombre;DNI;Correo\r\nJos\xe9 Mu\xf1oz;12345678Z;ana@example.com\r\n" + strings.Repeat("Mar\xeda P\xe9rez;;\r\n", 20)
+	want := strings.NewReplacer("12345678Z", "[PII:ES_DNI_1]", "ana@example.com", "[PII:EMAIL_1]").Replace(csv)
+	for _, prefix := range []string{"data:application/vnd.ms-excel;base64,", "data:text/csv;base64,", ""} {
+		in := e.Inspect(map[string]any{"file": map[string]any{"file_data": prefix + b64(csv)}}, EndpointChat)
+		got, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(in.Redacted["file"].(map[string]any)["file_data"].(string), prefix))
+		if err != nil || string(got) != want {
+			t.Errorf("%q: %v %.80q", prefix, err, got)
+		}
+		in = e.Inspect(map[string]any{"file": map[string]any{"file_data": prefix + b64("El paciente tiene c\xe1ncer de pulm\xf3n"+strings.Repeat(" ", 300))}}, EndpointChat)
+		if !in.Art9 {
+			t.Errorf("%q: Art. 9 score %.2f", prefix, in.Art9Score)
+		}
+		// A broken character does not make a UTF-8 text unreadable.
+		if in = e.Inspect(map[string]any{"file": map[string]any{"file_data": prefix + b64("El paciente tiene cáncer de pulmón \xff"+strings.Repeat(" ", 300))}}, EndpointChat); !in.Art9 {
+			t.Errorf("%q: Art. 9 score %.2f", prefix, in.Art9Score)
+		}
+	}
+}
+
+// An image inside a text, as in Markdown or in the JSON result of a tool, is still no text. What is around it is.
+func TestImagesInsideATextAreNotReadAsText(t *testing.T) {
+	e := engine(t, nil)
+	raw := make([]byte, 1<<20)
+	for seed := range int64(12) {
+		rand.New(rand.NewSource(seed)).Read(raw)
+		copy(raw, "\x89PNG\r\n\x1a\n\x00\x00")
+		uri := "data:image/png;base64," + b64(string(raw))
+		tool := string(oai.Encode(map[string]any{"by": "ana@example.com", "shot": uri, "to": "12345678Z\n"}))
+		for name, s := range map[string]string{
+			"Markdown":       "From ana@example.com: ![shot](" + uri + ") and ![shot](" + uri + ") for 12345678Z",
+			"tool result":    tool,
+			"nested":         string(oai.Encode(map[string]any{"text": tool})),
+			"slashes in PHP": strings.ReplaceAll(tool, "/", `\/`),
+		} {
+			in := e.Inspect(chatBody(s), EndpointChat)
+			got := in.Redacted["messages"].([]any)[0].(map[string]any)["content"].(string)
+			want := strings.NewReplacer("ana@example.com", "[PII:EMAIL_1]", "12345678Z", "[PII:ES_DNI_1]").Replace(s)
+			if in.Art9 || got != want || !reflect.DeepEqual(in.PII, map[string]int{TypeEmail: 1, TypeDNI: 1}) {
+				t.Errorf("image %d, %s: Art. 9 score %.2f %v, PII %v", seed, name, in.Art9Score, in.Art9Categories, in.PII)
+			}
+		}
+	}
+	// Text stays text, whatever its label says.
+	for _, s := range []string{"![x](data:image/png;base64," + strings.Repeat("abcd", 100) + ") 12345678Z", "![x](data:image/png;base64,12345678Z)"} {
+		if in := e.Inspect(chatBody(s), EndpointChat); in.PII[TypeDNI] != 1 {
+			t.Errorf("%.60s: %v", s, in.PII)
+		}
+	}
+}
+
+// Notepad and PowerShell write UTF-16, with and without a byte order mark.
+func TestUTF16FilesAreRead(t *testing.T) {
+	e := engine(t, nil)
+	wide := func(s string, bigEndian bool) string {
+		var b []byte
+		for _, u := range utf16.Encode([]rune(s)) {
+			if bigEndian {
+				b = append(b, byte(u>>8), byte(u))
+			} else {
+				b = append(b, byte(u), byte(u>>8))
+			}
+		}
+		return string(b)
+	}
+	const text = "José Muñoz 😀;12345678Z;ana@example.com;€\r\n"
+	for _, big := range []bool{false, true} {
+		for _, bom := range []string{"", "\ufeff"} {
+			for _, prefix := range []string{"data:application/vnd.ms-excel;base64,", "data:text/plain;base64,", ""} {
+				read := func(s string) (*Inspection, string) {
+					in := e.Inspect(map[string]any{"file": map[string]any{"file_data": prefix + b64(wide(bom+s, big))}}, EndpointChat)
+					raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(in.Redacted["file"].(map[string]any)["file_data"].(string), prefix))
+					return in, string(raw)
+				}
+				want := wide(bom+strings.NewReplacer("12345678Z", "[PII:ES_DNI_1]", "ana@example.com", "[PII:EMAIL_1]").Replace(text), big)
+				if _, got := read(text); got != want {
+					t.Errorf("big endian %v, mark %q, %q: %q", big, bom, prefix, got)
+				}
+				if in, _ := read("El paciente tiene cáncer de pulmón"); !in.Art9 {
+					t.Errorf("big endian %v, mark %q, %q: Art. 9 score %.2f", big, bom, prefix, in.Art9Score)
+				}
+			}
+		}
+	}
+}

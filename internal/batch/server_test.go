@@ -1071,3 +1071,38 @@ func TestUnreadBodyHasADeadline(t *testing.T) {
 		t.Errorf("deadline in %s", d)
 	}
 }
+
+// A client that hangs up in the middle of a forced request must not leave a forced drain behind that never reaches the waiting tasks.
+func TestForceWorksWhenItsClientIsGone(t *testing.T) {
+	c := newClock()
+	st := newStore(t, c)
+	put(t, st, chat("a", "x", 0))
+	back := make(chan struct{}, 8)
+	x := &fakeExec{slots: func(time.Time, bool) int { return 1 }}
+	x.run = func(_ context.Context, _ Task, force bool) (Outcome, error) {
+		if !force {
+			back <- struct{}{}
+			return Outcome{NotBefore: c.Now().Add(20 * time.Hour)}, nil
+		}
+		return ok200(), nil
+	}
+	s := NewServer(ServerOptions{Store: st, Executor: x, Now: c.Now})
+	defer s.Close()
+	s.poll = time.Millisecond
+	if _, err := s.drain(t.Context(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	recv(t, back)
+	for n := int64(0); n == 0; time.Sleep(time.Millisecond) { // until the task waits for its window
+		n, _ = st.pending(t.Context())
+	}
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _ = s.drain(gone, true, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := s.drain(ctx, true, true); err != nil {
+		n, _ := st.pending(t.Context())
+		t.Errorf("the second forced request hangs too, %d task(s) wait 20 hours", n)
+	}
+}

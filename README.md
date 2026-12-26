@@ -179,7 +179,7 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 | Auth | bearer key when `gatewayAuth.enabled` | `401` |
 | Parse | JSON up to 32 MiB and 1,000,000 values. Compressed and multipart bodies cannot be inspected and are refused | `400` `413` `415` |
 | 1 | **GDPR Art. 9** detector: an embedded English and Spanish lexicon, configurable | `451 gdpr_art9_blocked` |
-| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes, URL encoding or base64 is read too | |
+| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes or URL encoding is read too, and so are text files sent as base64 (UTF-8, Latin-1 and UTF-16) | |
 | 3 | **Loops and cost**: repeated tool calls, identical requests, worst-case price | `429` |
 | 4 | **System 0**: domain, tier, cards and adapter, on redacted text only | |
 | 5 | **Upstream** with a circuit breaker per backend and failover | `502` `503` `504` |
@@ -201,7 +201,7 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 
 **What it does not do.** The detectors are lexical and read text. They do not look into images, audio, PDFs or files uploaded
 straight to a provider with `input_file_id` of `/v1/batches`. Such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or
-`REDACT` when something else in them was redacted. The detectors can miss personal data in unusual spellings, and loop counters
+`REDACT` when something else in them was redacted. A base64 file quoted inside a longer text is not decoded. The detectors can miss personal data in unusual spellings, and loop counters
 live in each replica. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
 
 ## HTTP API
@@ -295,8 +295,9 @@ Semantics that matter:
 - **Off-peak tasks** wait for the window of a backend that can run them, for a free slot and for a circuit to close. Waiting costs
   no attempt. The store starts by itself within a minute after a window opens; the CronJob is one more trigger, so its schedule
   need not match every window. Turning `endpoints.batch.offpeak` off deletes the volume and every stored task.
-- **Memory**: each pod admits about 256 MiB of requests at once, plus as much for the work on them, then answers `503 gateway_busy`
-  with `Retry-After`. Give the pods 1 GiB or more when you expect bodies of many megabytes.
+- **Memory**: each pod spends up to 256 MiB on the requests it holds, and as much on the work on them, then answers
+  `503 gateway_busy` with `Retry-After`. A body takes about twice its size until it is answered, so that is at most 128 MiB of
+  bodies at once. Give the pods 1 GiB or more when you expect bodies of many megabytes.
 - **Broken references degrade, they do not break.** A missing backend, adapter or `Secret` is left out of the configuration and
   reported in the conditions (`BackendsSynced`, `Degraded`) and as an event. A policy that disappears or becomes
   invalid is never replaced by a looser one: the pods get the stricter of the last good policy and the fail-closed defaults. An

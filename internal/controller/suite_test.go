@@ -389,5 +389,10 @@ func (w *world) quickstart(mutate ...func(*v1alpha1.TopologyGateway)) {
 	for _, m := range mutate {
 		m(g)
 	}
-	w.create(b, g)
+	w.create(b)
+	// The operator can see the gateway first and change the Deployment once more, after available has played its controller.
+	w.eventually("the operator sees the backend", func() error {
+		return mgr.GetClient().Get(w.ctx, client.ObjectKeyFromObject(b), &v1alpha1.InferenceBackend{})
+	})
+	w.create(g)
 }
