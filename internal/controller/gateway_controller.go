@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -135,7 +136,8 @@ type gatewayRun struct {
 	errs    []error
 	requeue time.Duration
 
-	published bool // the pods get the rendered configuration
+	published bool   // the pods get the rendered configuration
+	noPods    string // why the gateway may not run pods, and the way out
 }
 
 func (g *gatewayRun) condition(kind string, ok bool, reason, message string) {
@@ -271,7 +273,7 @@ func (g *gatewayRun) readiness(d *appsv1.Deployment, service bool) {
 	}
 	if d == nil {
 		g.st.ReadyReplicas, g.st.DesiredReplicas = 0, 0
-		ready(false, "DeploymentUnavailable", "the Deployment could not be written")
+		ready(false, "DeploymentUnavailable", "%s", cmp.Or(g.noPods, "the Deployment could not be written"))
 		return
 	}
 	desired := int32(1)
@@ -331,6 +333,8 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 		for _, name := range []string{n.Gateway, n.BatchStore} {
 			g.failed(remove(ctx, r, gw, &appsv1.Deployment{ObjectMeta: meta(name)}))
 		}
+		g.noPods = fmt.Sprintf("ConfigMap %q does not belong to this gateway (no owner reference to it). For security the gateway runs no pods, because they would send your tokens to the backends that this ConfigMap names. Make sure that nobody else needs it, then recover with: kubectl delete configmap %s -n %s", n.Config, n.Config, gw.Namespace)
+		g.issues = append([]Issue{{"NameConflict", g.noPods}}, g.issues...) // first, so that no list of other issues cuts it off
 	}
 	usable = usable && owned(gw, cm)
 

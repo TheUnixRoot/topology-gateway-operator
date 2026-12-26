@@ -61,11 +61,13 @@ You need a cluster, `kubectl`, `helm` and an OpenAI-compatible endpoint.
 ```sh
 git clone https://github.com/TheUnixRoot/topology-gateway-operator && cd topology-gateway-operator
 
-# 1. The images and the operator. With kind, load the images; otherwise push them to your registry and set the values.
-make docker-build
-kind load docker-image ghcr.io/theunixroot/topology-gateway:latest ghcr.io/theunixroot/topology-gateway-operator:latest
-helm install topology charts/topology-gateway-operator --namespace topology-system --create-namespace
+# 1. The operator, from the release.
+helm install topology --namespace topology-system --create-namespace \
+  https://github.com/TheUnixRoot/topology-gateway-operator/releases/download/v0.1.0/topology-gateway-operator-0.1.0.tgz
 ```
+
+To run your own build instead: `make docker-build`, load both images into the cluster (`kind load docker-image`) or push them to
+your registry, and install `charts/topology-gateway-operator`.
 
 2\. A URL and a token ([`config/samples/01-quickstart-url-token.yaml`](config/samples/01-quickstart-url-token.yaml)):
 
@@ -326,6 +328,24 @@ quickstart    quickstart    True    2          2         1                      
 - **Pods** run as non-root with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. They pass
   the `restricted` Pod Security level.
 
+## Security Model & Troubleshooting
+
+- **Tokens** stay in their `Secret`. The kubelet mounts them into the pods; the operator only checks and hashes them. They never
+  appear in a ConfigMap, status, event, log, metric or answer of the admin API.
+- **The ConfigMap `<gateway>-config` decides where tokens go**: it holds the URLs of the backends. The operator therefore only lets
+  pods run with a ConfigMap that belongs to the gateway by its owner reference, and never overwrites one that does not.
+- **What is refused is explained** in the conditions and events: `kubectl describe topologygateway <gateway> -n <ns>`.
+
+**The pods are gone and `Degraded` says `NameConflict`.** `<gateway>-config` lost its `OwnerReference`, for example in a restore or
+a manual edit, or somebody else created it. For security the operator removed the pods of the gateway and of the batch store. Stored
+tasks are kept. Look at the ConfigMap, make sure that nobody else needs it, and delete it:
+
+```sh
+kubectl delete configmap <gateway>-config -n <ns>
+```
+
+The operator writes a new one and starts the pods within a minute. The message in the condition has the command with your names.
+
 ## Development
 
 ```sh
@@ -335,6 +355,10 @@ make verify        # format, vet, drift of generated files, leak scan, chart, te
 make docker-build  # both images
 make e2e           # everything in an ephemeral kind cluster
 ```
+
+[`scripts/smoke-real-upstream.sh`](scripts/smoke-real-upstream.sh) streams a synthetic identity number through a local gateway to a
+real provider. It reads `UPSTREAM_URL`, `UPSTREAM_MODEL` and `UPSTREAM_API_KEY` from the environment and never stores or prints them.
+A tag `v*` publishes the images for amd64 and arm64 and the chart. See the [changelog](CHANGELOG.md).
 
 | Path | |
 |---|---|
@@ -353,12 +377,13 @@ Measured on 2026-12-26 on one Linux amd64 machine with 4 shared cores: Go 1.27.5
 | Check | Result |
 |---|---|
 | `go test -race ./...` with envtest | 416 tests, 832 with subtests, in 21 packages: 0 failed, 0 skipped, 2 min 9 s |
-| Statement coverage of `cmd` and `internal` | 95.5 % |
+| Statement coverage of `cmd` and `internal` | 95.5 % by all tests (`-coverpkg`), 94.0 % when each package only counts its own |
 | `scripts/e2e-kind.sh`: both images, the chart and both samples on a real cluster | 71 checks passed, 0 failed, 2 min 59 s |
 | `gofmt`, `go vet`, drift of generated files, private identifiers, `helm lint` | clean |
 | Image size | gateway 28.6 MB, operator 51.7 MB |
 
-The backends of the end-to-end test are mocks. Not tested: live providers, cert-manager, a real autoscaler, and arm64 images.
+The backends of the end-to-end test are mocks. Not tested: live providers, cert-manager, a real
+autoscaler, and running the arm64 images.
 
 ## License
 

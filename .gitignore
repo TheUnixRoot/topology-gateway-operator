@@ -8,3 +8,5 @@
 .idea/
 .vscode/
 kubeconfig*
+DONE*.flag
+watchdog_*.log

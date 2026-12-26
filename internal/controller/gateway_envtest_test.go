@@ -641,6 +641,34 @@ func TestPodsNeverRunWithAForeignConfiguration(t *testing.T) {
 	w.status("gw", v1alpha1.ConditionDegraded, true, "NameConflict")
 	w.status("gw", v1alpha1.ConditionReady, false, "DeploymentUnavailable")
 	w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "ChildError")
+
+	// The conditions and the events say why, and the exact way out, which works.
+	recovery := "kubectl delete configmap gw-config -n " + w.ns
+	explained := func(what, text string) {
+		t.Helper()
+		if !strings.Contains(text, "For security the gateway runs no pods") || !strings.Contains(text, recovery) {
+			t.Errorf("%s does not explain the recovery: %s", what, text)
+		}
+	}
+	for _, c := range w.gateway("gw").Status.Conditions {
+		if c.Type == v1alpha1.ConditionDegraded || c.Type == v1alpha1.ConditionReady {
+			explained(c.Type, c.Message)
+		}
+	}
+	for _, reason := range []string{"NameConflict", "NotReady"} {
+		w.event("gw", reason)
+		for _, e := range w.events("gw") {
+			if e.Reason == reason {
+				explained("event "+reason, e.Note)
+			}
+		}
+	}
+	w.delete(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "gw-config"}})
+	update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Labels = map[string]string{"wake": "up"} }) // objects of others are not watched
+	w.available("gw")
+	w.available("gw-batch-store")
+	w.status("gw", v1alpha1.ConditionReady, true, "Available")
+	w.status("gw", v1alpha1.ConditionDegraded, false, "AsExpected")
 }
 
 func TestQuotaDoesNotHideAForeignConfiguration(t *testing.T) {
