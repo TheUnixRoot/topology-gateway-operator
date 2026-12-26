@@ -31,7 +31,30 @@ type token struct {
 
 type transition struct{ from, to string }
 
-// breaker of one backend: closed -> open after N consecutive failures -> half-open after the pause (one probe) -> closed.
+// circuits of one backend. Embeddings have their own: the router calls them in the background, and an endpoint that is broken
+// there says nothing about the one that answers clients. Their state is never published as the state of the backend.
+type circuits struct{ main, embeddings *breaker }
+
+func newCircuits(name string, now func() time.Time, on func(string, string, string)) *circuits {
+	return &circuits{newBreaker(name, now, on), newBreaker(name, now, nil)}
+}
+
+func (c *circuits) of(capability string) *breaker {
+	if capability == config.CapEmbeddings {
+		return c.embeddings
+	}
+	return c.main
+}
+
+// status is the state of the main circuit with the calls of both.
+func (c *circuits) status() BackendStatus {
+	s, e := c.main.status(), c.embeddings.status()
+	s.Requests += e.Requests
+	s.Failures += e.Failures
+	return s
+}
+
+// breaker is one circuit of a backend: closed -> open after N consecutive failures -> half-open after the pause (one probe) -> closed.
 type breaker struct {
 	name string
 	now  func() time.Time

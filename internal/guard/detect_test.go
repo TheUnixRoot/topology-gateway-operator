@@ -125,6 +125,22 @@ func TestDNIMod23(t *testing.T) {
 	}
 }
 
+// An address that starts inside another match must not bring the rest of that match back.
+func TestAddressGluedToAnotherMatch(t *testing.T) {
+	for s, want := range map[string]string{
+		"IBAN ES91 2100 0418 4502 0005 1332.ana.perez@example.com": "IBAN [PII:EMAIL_1]",
+		"card 4111 1111 1111 1111-ana@example.com, 12345678Z":      "card [PII:EMAIL_1], [PII:ES_DNI_1]",
+		"tel 612 345 678-ana@example.com":                          "tel [PII:EMAIL_1]",
+		"612345678@example.com":                                    "[PII:EMAIL_1]",
+		"612 345 678.12345678Z.ana@example.com.":                   "[PII:EMAIL_1].",
+	} {
+		r := NewRedactor()
+		if got := r.Redact(s); got != want || r.Rehydrate(got) != s {
+			t.Errorf("%s: %s", s, got)
+		}
+	}
+}
+
 func TestChecksumsRejectAnyWrongDigit(t *testing.T) {
 	for ok, typ := range map[string]string{"ES9121000418450200051332": TypeIBAN, "4111111111111111": TypeCard} {
 		if types(ok) != typ {
@@ -314,6 +330,7 @@ var adversarial = map[string]string{
 	"digits": "1", "digits_sep": "1 ", "letters": "a", "at": "a@", "ats": "@", "dots": "a.a@a.", "sk": "sk-", "sk_run": "sk-a", "akia": "AKIA-", "eyJ": "eyJaaaaaaaa.", "eyJ_run": "eyJaaaaaa-", "iban": "ES91 2100 ", "plus": "+34 6",
 	"marker": "[PII:", "personal": "mi ", "art9": "epilepsia ", "both": "mi epilepsia ", "accents": "ñ", "zero_width": "\u200b", "ghp": "ghp_", "dni": "12345678 ", "card": "4111 1111 1111 111 ",
 	"rule_prefix": "aa bb ", "distinct": "",
+	"backslashes": `\`, "line_breaks": `\n`, "escaped_letters": `\\u0061`, "percent": "%25", "entities": "&amp;", "ampersands": "&", "escaped_dni": `\n12345678Z`, "escaped_at": `\na%40`,
 }
 
 // repeated builds an adversarial text; "distinct" has a different address each time, so that every marker is new.
@@ -328,7 +345,9 @@ func repeated(name string, n int) string {
 	return b.String()
 }
 
-// The cost must grow linearly. A quadratic scan takes about 64 times longer for 8 times the input; the limit is 24.
+// The cost must grow linearly: eight texts of 8 KB cost about as much as one of 64 KB, while a quadratic scan makes the large one 8
+// times slower; the limit is 3. Both sides take the same time, so other work on the machine hits both alike, and only a ratio that
+// is too high every time counts.
 func TestLinearTime(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -340,18 +359,26 @@ func TestLinearTime(t *testing.T) {
 	})
 	for name := range adversarial {
 		small, big := repeated(name, 8<<10), repeated(name, 64<<10)
-		cost := func(s string) time.Duration {
-			best := time.Hour
-			for range 8 {
-				t0 := time.Now()
+		cost := func(s string, times int) time.Duration {
+			t0 := time.Now()
+			for range times {
 				in := e.Inspect(chatBody(s), EndpointChat)
 				RehydrateJSON(in.Redactor, in.Redacted)
-				best = min(best, time.Since(t0))
 			}
-			return best
+			return time.Since(t0)
 		}
-		if a, b := cost(small), cost(big); float64(b)/float64(a) > 24 {
-			t.Errorf("%s: 8 KB %v, 64 KB %v", name, a, b)
+		for try := 1; ; try++ {
+			a, b := time.Hour, time.Hour
+			for range 4 {
+				a, b = min(a, cost(small, 8)), min(b, cost(big, 1))
+			}
+			if b <= 3*a {
+				break
+			}
+			if try == 5 {
+				t.Errorf("%s: 8 x 8 KB %v, 64 KB %v", name, a, b)
+				break
+			}
 		}
 	}
 }

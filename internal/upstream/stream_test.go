@@ -99,6 +99,7 @@ func TestStreamFirstEventFailover(t *testing.T) {
 		{"event that is not JSON", "invalid_response", true, sse("data: oops\n\n")},
 		{"error as the first event", "http_5xx", true, sse("data: {\"error\":{\"message\":\"overloaded\"}}\n\n")},
 		{"rate limit as the first event", "rate_limited", true, sse("data: {\"error\":{\"code\":\"429\"},\"choices\":[]}\n\n")},
+		{"error with choices as the first event", "http_5xx", true, sse("data: {\"error\":{\"message\":\"dead\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n")},
 		{"500", "http_5xx", true, answer(500, "{}")},
 		{"404", "not_found", false, answer(404, "{}")},
 	} {
@@ -199,6 +200,52 @@ func TestMidStreamFailuresOpenTheBreaker(t *testing.T) {
 	_, _ = drain(s)
 	if st := breakerOf(c, "a"); st.ConsecutiveFailures != 1 {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// Servers report a dead engine as an event when the 200 is already on the wire.
+func TestErrorEventInTheMiddleOfAStream(t *testing.T) {
+	pass := func(b *config.Backend) { b.Auth = config.AuthPassthrough }
+	secret := func(*config.Backend) {}
+	for _, tc := range []struct {
+		name, event string
+		auth        func(*config.Backend)
+		failed      bool
+	}{
+		{"5xx", `{"error":{"message":"engine died","code":500}}`, secret, true},
+		{"no status", `{"error":{"message":"engine died"}}`, secret, true},
+		{"with choices", `{"error":{"message":"engine died","code":"server_error"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, secret, true},
+		{"rate limit", `{"error":{"code":429}}`, secret, true},
+		{"quota of the client", `{"error":{"code":429}}`, pass, false},
+		{"refused by a filter", `{"error":{"code":400}}`, secret, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := serve(t, sse(chunk("a"), "data: "+tc.event+"\n\n", chunk("b"), done))
+			c := client(t, PoolOptions{}, backend("a", a.URL, 0, tc.auth))
+			for range 3 {
+				s := must(t, c, streaming()).Stream
+				_, _ = s.Next()
+				if data, err := s.Next(); err != nil || string(data) != tc.event {
+					t.Fatalf("%s %v", data, err)
+				}
+				for range 2 {
+					if _, err := s.Next(); err != ErrBackend {
+						t.Fatal(err)
+					}
+				}
+				_ = s.Close()
+			}
+			if s := breakerOf(c, "a"); (s.Breaker == StateOpen) != tc.failed || (s.Failures == 3) != tc.failed {
+				t.Errorf("%+v", s)
+			}
+		})
+	}
+	// Some servers send the field with every event.
+	for _, empty := range []string{"null", `""`, "{}", "[]", "false"} {
+		c, s := open(t, PoolOptions{}, sse(strings.ReplaceAll(chunk("a")+chunk("b")+finish+done, `{"choices"`, `{"error":`+empty+`,"choices"`)))
+		if text, err := drain(s); text != "ab" || err != io.EOF || breakerOf(c, "a").Failures != 0 {
+			t.Errorf("%s: %q %v", empty, text, err)
+		}
 	}
 }
 

@@ -134,6 +134,8 @@ func TestGuardPolicy(t *testing.T) {
 		{"eight words", rule("a b c d e f g h"), ""},
 		{"nine words", rule("a b c d e f g h i"), "spec.art9.extraRules[0].term"},
 		{"no words", rule("!!"), "spec.art9.extraRules[0].term"},
+		{"ordinal indicators", rule("ªº"), "spec.art9.extraRules[0].term"},
+		{"long term", rule(strings.Repeat("a", 129)), "spec.art9.extraRules[0].term"},
 		{"limits", func(g *G) { g.Spec.FinOps.MaxReqCostUSD, g.Spec.LoopGuard.WindowSeconds = p(-1.0), 0 }, "spec.finops.maxReqCostUSD spec.loopGuard.windowSeconds"},
 	})
 	g := &G{}
@@ -158,7 +160,18 @@ func TestTopologyGateway(t *testing.T) {
 		{"no backends", func(g *G) { g.Spec.Backends = nil }, "spec.backends"},
 		{"backends", func(g *G) { g.Spec.Backends = append(g.Spec.Backends, v1alpha1.GatewayBackendRef{Name: "b"}) }, "spec.backends[1].name"},
 		{"image", func(g *G) { g.Spec.Image.Repository, g.Spec.Image.Tag = "a@b", "x/y" }, "spec.image.repository spec.image.tag"},
-		{"digest", func(g *G) { g.Spec.Image.Tag = "sha256:0123" }, ""},
+		{"digest", func(g *G) { g.Spec.Image.Tag = "sha256:" + strings.Repeat("0a", 32) }, ""},
+		{"short digest", func(g *G) { g.Spec.Image.Tag = "sha256:0123" }, "spec.image.tag"},
+		{"two tags", func(g *G) { g.Spec.Image.Tag = "v1:2" }, "spec.image.tag"},
+		{"registry with port", func(g *G) {
+			g.Spec.Image.Repository, g.Spec.Image.Tag = "localhost:5000/my_team/gateway--x", "V1.2_rc-3"
+		}, ""},
+		{"registry address", func(g *G) { g.Spec.Image.Repository = "[2001:db8::1]:5000/gateway" }, ""},
+		{"short name", func(g *G) { g.Spec.Image.Repository = "gateway" }, ""},
+		{"tag in the repository", func(g *G) { g.Spec.Image.Repository = "ghcr.io/acme/gateway:v1.2" }, "spec.image.repository"},
+		{"tag after a port", func(g *G) { g.Spec.Image.Repository = "localhost:5000/gateway:v1" }, "spec.image.repository"},
+		{"URL as repository", func(g *G) { g.Spec.Image.Repository = "https://ghcr.io/acme/gateway" }, "spec.image.repository"},
+		{"upper case path", func(g *G) { g.Spec.Image.Repository = "ghcr.io/Acme/gateway" }, "spec.image.repository"},
 		{"selector", func(g *G) {
 			g.Spec.DomainSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "a", Operator: "Near"}}}
 		}, "spec.domainSelector.matchExpressions[0].operator"},

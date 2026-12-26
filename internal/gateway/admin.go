@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -40,7 +41,13 @@ func (s *Server) AdminHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(b)
 	})
-	api.HandleFunc("GET /api/v1/events/stream", func(w http.ResponseWriter, r *http.Request) { s.bus.ServeSSE(w, r, heartbeatInterval) })
+	api.HandleFunc("GET /api/v1/events/stream", func(w http.ResponseWriter, r *http.Request) {
+		// The read deadline of a body would end the stream, so it goes once the body, which means nothing here, has arrived.
+		if _, err := io.Copy(io.Discard, limitBody(w, r, 64<<10)); err == nil {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		}
+		s.bus.ServeSSE(w, r, heartbeatInterval)
+	})
 	api.HandleFunc("POST /api/v1/reload", func(w http.ResponseWriter, _ *http.Request) {
 		changed, err := s.Reload()
 		out := map[string]any{"ok": err == nil, "changed": changed, "configHash": s.snap.Load().loaded.Hash}
@@ -66,8 +73,16 @@ func (s *Server) AdminHandler() http.Handler {
 		oai.WriteJSON(w, http.StatusOK, map[string]any{"status": "ready", "configHash": s.snap.Load().loaded.Hash})
 	})
 	mux.Handle("GET /metrics", s.metrics.Handler())
-	mux.Handle("/", s.cors(s.adminAuth(api)))
-	return s.recovered(mux)
+	protected := s.cors(s.adminAuth(oai.CleanPaths(api)))
+	mux.Handle("/", protected)
+	return s.recovered(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz", "/readyz", "/metrics":
+			mux.ServeHTTP(w, r)
+		default: // mux would redirect //x with an HTML body before the key is checked
+			protected.ServeHTTP(w, r)
+		}
+	}))
 }
 
 func (s *Server) adminAuth(h http.Handler) http.Handler {
@@ -113,7 +128,10 @@ func (s *Server) adminStatus(_ context.Context, sn *snapshot) any {
 	c := sn.cfg
 	effective, model, name := config.RoutingLexical, "", ""
 	if b := c.EmbeddingBackend(); b != nil {
-		effective, model, name = config.RoutingSemantic, b.Models.Embeddings, b.Name
+		model, name = b.Models.Embeddings, b.Name
+	}
+	if sn.router.Semantic() {
+		effective = config.RoutingSemantic
 	}
 	ready, total := 0, 0
 	for _, x := range sn.router.Centroids() {

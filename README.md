@@ -1,0 +1,338 @@
+# Topology Gateway Operator
+
+[![CI](https://github.com/TheUnixRoot/topology-gateway-operator/actions/workflows/ci.yml/badge.svg)](https://github.com/TheUnixRoot/topology-gateway-operator/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**System 0 native LLM routing, guardrail and multimodal gateway operator for Kubernetes. Point it at a URL and a token
+`Secret`, and go.**
+
+You give it an OpenAI-compatible URL (vLLM, Ollama, NIM, OpenRouter, any hosted provider) and a `Secret` with its token. The
+operator runs a stateless, highly available gateway in front of it that:
+
+- **redacts personal data before anything leaves the pod**, and puts it back in the answer, also in the middle of a stream;
+- **refuses GDPR Art. 9 data** (health, religion, politics...) with `451`, or keeps it on backends inside your trust boundary;
+- **routes without asking a model**: domain, tier, facts and adapter are decided in process, by keywords and vectors;
+- **injects self-describing facts** (`FactualCard`) and **LoRA adapters** where they apply;
+- **exposes System 1 decisions, vision, image generation and batch work** behind the same guard;
+- **fails over** between backends with a circuit breaker each, and caps loops and worst-case cost;
+- **has no UI**: a headless admin API with OpenAPI 3.1, Prometheus metrics and a live event stream, ready for yours.
+
+| Layer | What it does here | Who decides |
+|---|---|---|
+| **System 0** | privacy guard, routing, tier, cards, adapter | deterministic code, plus vectors from an embeddings backend when there is one. Never a language model |
+| **System 1** | fast calibrated decisions, `POST /v1/systemone` | a small decision model |
+| **System 2** | chat, vision, images | your large models |
+
+## Architecture
+
+```
+  CONTROL PLANE                                                     you: kubectl / GitOps
+ ┌───────────────────────────────────────────────────────────────────────────────────────┐
+ │ InferenceBackend   LoRAAdapter   Domain   FactualCard   GuardPolicy   TopologyGateway │  6 CRDs
+ └───────────────────────────────────────────┬───────────────────────────────────────────┘
+                                             │ watch
+                              ┌──────────────▼──────────────┐      Secrets are mounted by the kubelet.
+                              │  topology-gateway-operator  │      The operator only checks and hashes them.
+                              └──────────────┬──────────────┘
+          ConfigMap gateway.yaml, no tokens  │  Deployment, Service, PDB, HPA, NetworkPolicy
+  DATA PLANE                                 │
+ ┌───────────────────────────────────────────▼───────────────────────────────────────────┐
+ │  gateway pods: stateless, hot reload                                                  │
+ │                                                                                       │
+ │  :8080  auth ─ parse ─ Art. 9 ─ PII ─ loops, cost ─ System 0 router ─ breaker ─ SSE   │──► chat, vision, images,
+ │                451              ↑ redact             domain tier     failover    │    │    System 1, embeddings,
+ │                                 └───────────────────── cards LoRA ───── rehydrate ┘   │    provider batches
+ │                                                                                       │
+ │  :9090  headless admin API · OpenAPI 3.1 · SSE events · Prometheus · probes           │◄── your UI, Prometheus
+ └───────────────────────────────────────────┬───────────────────────────────────────────┘
+                                             │ redacted tasks only (optional)
+                       ┌─────────────────────▼─────────────────────┐
+                       │ batch-store: 1 replica, SQLite WAL on PVC │◄── CronJob batch-drain, in the off-peak window
+                       └───────────────────────────────────────────┘
+```
+
+Both planes share one contract, `gateway.yaml` ([`internal/config`](internal/config/config.go)). Changes of domains, cards,
+adapters, policies and backends are hot-reloaded without restarting a pod. A changed `Secret` or image rolls the pods.
+
+## Quickstart
+
+You need a cluster, `kubectl`, `helm` and an OpenAI-compatible endpoint.
+
+```sh
+git clone https://github.com/TheUnixRoot/topology-gateway-operator && cd topology-gateway-operator
+
+# 1. The images and the operator. With kind, load the images; otherwise push them to your registry and set the values.
+make docker-build
+kind load docker-image ghcr.io/theunixroot/topology-gateway:latest ghcr.io/theunixroot/topology-gateway-operator:latest
+helm install topology charts/topology-gateway-operator --namespace topology-system --create-namespace
+```
+
+2\. A URL and a token ([`config/samples/01-quickstart-url-token.yaml`](config/samples/01-quickstart-url-token.yaml)):
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: llm-token
+stringData:
+  token: replace-me
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: llm
+spec:
+  baseURL: https://llm.example.com/v1
+  auth:
+    tokenSecretRef: {name: llm-token, key: token}
+  capabilities: [chat]
+  models:
+    chat: example-chat-model
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TopologyGateway
+metadata:
+  name: quickstart
+spec:
+  backends:
+    - name: llm
+```
+
+```sh
+# 3. Use it like any OpenAI-compatible API.
+kubectl apply -f config/samples/01-quickstart-url-token.yaml
+kubectl wait --for=condition=Ready topologygateway/quickstart --timeout=120s
+kubectl port-forward service/quickstart 8080:8080 9090:9090 &
+
+curl -si localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "topology-auto", "messages": [{"role": "user", "content": "Write to jane.doe@example.com about her order"}]}'
+```
+
+The provider receives `Write to [PII:EMAIL_1] about her order`. You read the address in the answer, and the decisions in the
+headers.
+
+## The full picture: System 0, System 1 and System 2
+
+[`config/samples/02-full-system0-system1-system2.yaml`](config/samples/02-full-system0-system1-system2.yaml) deploys local and
+hosted chat backends, embeddings, images, System 1, an adapter, two domains, two cards, an EU policy and the off-peak store.
+The parts that make it more than a proxy:
+
+```yaml
+kind: Domain                          # where a request belongs
+metadata: {name: customer-support}
+spec:
+  description: Customer questions about orders, invoices, payments, refunds, parcels and deliveries.
+  keywords: [order, customer, invoice, refund]          # used without embeddings
+  examples: [I was charged twice on my invoice]         # averaged into a centroid with embeddings
+  preferredTier: base
+  loraAdapterRef: support-tone
+  subdomains:
+    - {name: billing, keywords: [invoice, refund, charged]}
+---
+kind: LoRAAdapter                     # how it should sound
+metadata: {name: support-tone}
+spec: {backendRef: local-llm, adapterName: support-tone-v3, fallbackPolicy: base-model}
+---
+kind: FactualCard                     # what the model must know, and when
+metadata: {name: refund-policy}
+spec:
+  scope: {domains: [customer-support], subdomains: [billing]}
+  trigger: {mode: hybrid, keywords: [refund], examples: [How long does a refund take], minScore: 0.72}
+  placement: {slot: system-suffix, priority: 50, maxTokenBudget: 300}
+  content: Refunds are paid to the original payment method within 14 days after the return is received.
+```
+
+Ask the router what it would do. No language model is called:
+
+```sh
+curl -s localhost:8080/v1/chat/routing-preview -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "I was charged twice and want a refund"}]}' |
+  jq '{domain, subdomain, tier, tierReason, backend, lora, cards: [.cards[].name], routingMode, estimatedCostUSD}'
+```
+
+System 1 answers typed questions with calibrated numbers. `type` is `choice`, `score`, `noul` (yes or no) or `box`:
+
+```sh
+curl -s localhost:8080/v1/systemone -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "state": "The parcel arrived broken and the customer is angry",
+  "questions": {
+    "urgent": {"type": "noul", "instructions": "Does the customer need an answer today?"},
+    "team":   {"type": "choice", "instructions": "Which team handles it?", "criteria": {"billing": "Money", "shipping": "Parcels"}}
+  }}'
+# {"answers": {"urgent": {"type": "noul", "noul": 0.94}, "team": {"type": "choice", "choice": "shipping", ...}}}
+```
+
+Work that can wait goes to the off-peak queue, and runs when the window of its backend opens:
+
+```sh
+curl -s localhost:8080/v1/batch/tasks -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"endpoint": "chat", "body": {"messages": [{"role": "user", "content": "Summarise the incident report"}]}}'
+curl -s localhost:8080/v1/batch/tasks/$ID -H "Authorization: Bearer $KEY"
+```
+
+## The privacy pipeline
+
+Every endpoint runs the same steps in the same order. A step that refuses ends the request; nothing has left the pod by then.
+
+| Step | | Refusal |
+|---|---|---|
+| Auth | bearer key when `gatewayAuth.enabled` | `401` |
+| Parse | JSON up to 32 MiB and 1,000,000 values. Compressed and multipart bodies cannot be inspected and are refused | `400` `413` `415` |
+| 1 | **GDPR Art. 9** detector: an embedded English and Spanish lexicon, configurable | `451 gdpr_art9_blocked` |
+| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes, percent-encoding or base64 is read too | |
+| 3 | **Loops and cost**: repeated tool calls, identical requests, worst-case price | `429` |
+| 4 | **System 0**: domain, tier, cards and adapter, on redacted text only | |
+| 5 | **Upstream** with a circuit breaker per backend and failover | `502` `503` `504` |
+| 6 | **Rehydration** of JSON, SSE and tool-call arguments, also when a marker is split between events | |
+| 7 | **Telemetry**: metrics and events, without any text of the request | |
+
+- The original text only ever reaches a backend with `local: true`, and only with `pii.skipForLocalBackends: true`. With
+  `pii.redact: false` nothing is redacted.
+- With `art9.allowOnLocalBackends: true`, special-category requests are served by `local: true` backends only. When none is
+  available the answer is `451`, never a remote backend. Embeddings follow the same rule.
+- `failMode: audit` records violations instead of refusing them. It does not turn redaction off.
+- The map that undoes the redaction lives in memory for one request. Off-peak tasks are stored redacted, so their results keep
+  the markers.
+- Caches, sessions, loop counters, tasks and provider batches belong to a tenant: the API key together with `X-Tenant-Id` when
+  `gatewayAuth` is on, so nobody reads the tasks of another key by naming its tenant. Without `gatewayAuth` the header is all there
+  is, and it is not verified. Only a digest is kept. A client that changes its key no longer sees its earlier tasks.
+- An error of a backend that quotes the credential it received is replaced before the client sees it.
+
+**What it does not do.** The detectors are lexical and read text. They do not look into images, audio, PDFs or files uploaded
+straight to a provider (`input_file_id` of `/v1/batches`; such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or `REDACT` when something else in them was redacted), and
+can miss personal data in unusual spellings. Loop counters live in each replica. Treat the gateway as a strong layer, not as
+the whole of your GDPR compliance.
+
+## HTTP API
+
+| Data plane, `:8080` | |
+|---|---|
+| `POST /v1/chat/completions` | JSON and SSE, text and images. `X-Dry-Run: true` previews, `X-Execution-Mode: offpeak` queues |
+| `POST /v1/chat/routing-preview` | the full decision, without calling a model |
+| `POST /v1/systemone`, `POST /v1/decisions` | System 1 |
+| `POST /v1/images/generations` | image generation |
+| `POST` `GET /v1/batches`, `GET /v1/batches/{id}`, `POST /v1/batches/{id}/cancel` | the batch API of a provider |
+| `POST` `GET /v1/batch/tasks`, `GET` `DELETE /v1/batch/tasks/{id}` | the off-peak queue |
+| `GET /v1/models` | virtual models: `topology-auto`, `topology-s`, `-base`, `-xl`, `-xxl` |
+
+`model` can be a virtual model, the id of a model you configured (preferred, with failover) or anything else, which means
+automatic. Clients that hardcode a model name keep working.
+
+| Request header | |
+|---|---|
+| `X-Tenant-Id` | separates tenants that share an API key: caches, sessions, loop counters, tasks and batches |
+| `X-Session-Id` | conversation, else derived from its first messages |
+| `X-Upstream-Authorization` | credential for `auth.mode: passthrough` backends when the gateway has keys of its own. It goes to one provider only |
+
+| Response header | |
+|---|---|
+| `X-Topology-Domain`, `-Subdomain` | where the request was routed |
+| `X-Topology-Tier` | the tier chosen for the request |
+| `X-Topology-Backend` | the backend that answered |
+| `X-Topology-LoRA`, `-Cards` | what was applied |
+| `X-Topology-Fallback` | what failed before, as `backend=reason` |
+| `X-Topology-Routing-Mode` | `semantic` or `lexical` |
+| `X-Topology-PII-Redacted` | `true` or `false` |
+| `X-Topology-Guard-Action` | `ALLOW`, `REDACT`, `BLOCK_ART9`, `BLOCK_LOOP`, `BLOCK_COST`, `ART9_LOCAL_ONLY`, `ALLOW_UNINSPECTED`, `AUDIT_*` |
+| `X-Topology-Config-Hash` | equals `status.configHash` once the pod has reloaded |
+
+## Headless admin API
+
+The gateway ships no HTML. Port `:9090` has what a UI needs, described by [`docs/openapi.yaml`](docs/openapi.yaml) and served
+by every pod at `/api/v1/openapi.json`:
+
+| `:9090` | |
+|---|---|
+| `GET /api/v1/status` | version, configuration, routing mode, what is degraded |
+| `GET /api/v1/backends` | live circuit breakers and counters |
+| `GET /api/v1/domains`, `/cards`, `/loras` | the catalogue, centroids, activations and fallbacks |
+| `GET /api/v1/guard` | the effective policy and its counters |
+| `GET /api/v1/batch/stats` | the off-peak queue |
+| `GET /api/v1/events/stream` | live events (SSE) with `Last-Event-ID` and heartbeats |
+| `POST /api/v1/reload` | reload now |
+| `GET /metrics` `/healthz` `/readyz` | Prometheus and probes, always open |
+
+```js
+const res = await fetch(`${admin}/api/v1/events/stream`, { headers: { Authorization: `Bearer ${key}` } });
+// event: request
+// data: {"type":"request","domain":"customer-support","tier":"base","backend":"local-llm","status":200,"latencyMs":412,...}
+```
+
+- `adminAPI.authSecretRef` protects `/api/v1/*` with a bearer key. `EventSource` cannot send headers, so use `fetch`.
+- `adminAPI.corsOrigins` lists the origins of your UI. The default is none.
+- Counters and events belong to one replica. Aggregate with Prometheus, or read every pod.
+- No route returns a prompt, personal data or a token.
+
+## Custom resources
+
+All are namespaced and refer to objects of their own namespace. `kubectl explain topologygateway.spec` documents every field.
+
+| Kind | Main fields | Defaults worth knowing |
+|---|---|---|
+| **InferenceBackend** | `baseURL`, `auth.{mode, tokenSecretRef}`, `local`, `tier`, `capabilities`, `models`, `decision`, `diffusion`, `batch`, `pricing`, `timeoutSeconds`, `circuitBreaker` | `mode: secret`, `tier: base`, 60 s, circuit opens after 3 failures for 30 s |
+| **LoRAAdapter** | `backendRef`, `adapterName`, `injectionMode` (`header`, `model-name`), `headerName`, `version`, `fallbackPolicy` (`base-model`, `fail`) | `X-LoRA-Adapter`, `base-model` |
+| **Domain** | `description`, `keywords`, `examples`, `preferredTier`, `loraAdapterRef`, `systemPrompt`, `subdomains` | |
+| **FactualCard** | `scope.{domains, subdomains, tiers, executionModes}`, `trigger.{mode, keywords, examples, minScore}`, `placement.{slot, priority, maxTokenBudget}`, `content` | `always`, `system-suffix`, 350 tokens, `minScore: 0.72` |
+| **GuardPolicy** | `failMode`, `pii`, `art9.{block, threshold, allowOnLocalBackends, disabledCategories, extraRules}`, `finops.maxReqCostUSD`, `loopGuard` | fail closed, redact, block from 0.7, 1 USD, 5 repeats in 60 s |
+| **TopologyGateway** | `replicas`, `image`, `backends[].{name, priority}`, `policyRef`, selectors, `routing`, `endpoints`, `gatewayAuth`, `adminAPI`, `service`, `autoscaling`, `pdb`, `networkPolicy`, `metrics` | 2 replicas, `routing.mode: auto`, everything on but batch; without `policyRef` the fail-closed defaults apply |
+
+Semantics that matter:
+
+- **Tiers** are `s` < `base` < `xl` < `xxl`. The selector scores each request (length, reasoning, code, tools, history) and never
+  goes under `preferredTier`. A domain with an adapter uses the tier of the backend that serves it, unless the client names a tier.
+- **Failover** prefers the same tier, then higher tiers, then lower ones; inside a tier, the lowest `priority`.
+- **Cards** in `system-prefix` come first and do not depend on the client prompt, which keeps the prompt caches of the backends
+  warm. Cards share `routing.maxCardTokensPerRequest`; one that does not fit is left out whole.
+- **Selectors**: an omitted `domainSelector` or `factualCardSelector` selects every object of the namespace. Adapters come from
+  the selected domains; `loraSelector` adds others.
+- **Passthrough** is for one provider per gateway. The credential of the client only goes to the scheme and host of the first
+  passthrough backend by priority; those elsewhere are never called and show in the status as `PassthroughOrigin`. Stored tasks
+  never use passthrough backends, because the credential of a client is not stored.
+- **Circuit breakers** open on 5xx, 429, timeouts and errors inside a stream. Embedding calls have a circuit of their own: when
+  they fail, routing falls back to keywords and the chat goes on.
+- **Off-peak tasks** wait for the window of a backend that can run them; waiting costs no attempt. Turning
+  `endpoints.batch.offpeak` off deletes the volume and every stored task.
+- **Broken references degrade, they do not break.** A missing backend, adapter or `Secret` is left out of the configuration and
+  reported in the conditions (`BackendsSynced`, `Degraded`) and as an event. A policy that disappears or becomes
+  invalid is never replaced by a looser one: the pods get the stricter of the last good policy and the fail-closed defaults.
+
+```
+$ kubectl get topology
+```
+
+## Operating it
+
+- **Install** with the [chart](charts/topology-gateway-operator). `watchNamespaces` replaces the `ClusterRole` by one `Role` per
+  namespace. `webhook.enabled` refuses invalid specs at apply time and needs cert-manager or your own certificate.
+  References to missing objects always show in the status, because objects may arrive in any order.
+- **Rotate** a token by changing its `Secret`: the pods roll. `gatewayAuth` accepts several keys, one per line.
+- **Metrics** of the data plane start with `topology_gateway_`, those of the operator with `topology_operator_`.
+- **Pods** run as non-root with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. They pass
+  the `restricted` Pod Security level.
+
+## Development
+
+```sh
+make build         # bin/gateway and bin/operator
+make test          # unit tests and the envtest suite, with the race detector
+make verify        # format, vet, drift of generated files, leak scan, chart, tests
+make docker-build  # both images
+make e2e           # everything in an ephemeral kind cluster
+```
+
+| Path | |
+|---|---|
+| `api/v1alpha1` | the six types |
+| `cmd/gateway`, `cmd/operator` | the two binaries. `gateway` also has `batch-store`, `batch-drain` and `healthcheck` |
+| `internal/guard`, `router`, `vsr`, `cards` | System 0 |
+| `internal/upstream`, `batch`, `telemetry`, `gateway` | the data plane |
+| `internal/controller`, `webhook`, `validation` | the control plane |
+| `internal/config` | the contract between both |
+
+### Verified results
+
+<!-- results -->
+
+## License
+
+[MIT](LICENSE)

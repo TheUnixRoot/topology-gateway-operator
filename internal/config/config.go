@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -275,6 +277,21 @@ type Art9Rule struct {
 	Weight   float64 `json:"weight"`
 }
 
+// Valid reports whether the detector can use the rule.
+func (r Art9Rule) Valid() bool {
+	return slices.Contains(Art9Categories, r.Category) && ValidArt9Term(r.Term) && r.Weight >= 0 && r.Weight <= 1
+}
+
+// MaxArt9TermWords is the longest user-defined term the detector matches.
+const MaxArt9TermWords = 8
+
+// ValidArt9Term reports whether the detector finds 1 to MaxArt9TermWords words in a term of up to 128 characters. Unicode counts the
+// ordinal indicators as letters, the detector does not.
+func ValidArt9Term(term string) bool {
+	return len(strings.Fields(term)) <= MaxArt9TermWords && utf8.RuneCountInString(term) <= 128 &&
+		strings.ContainsFunc(term, func(c rune) bool { return c != 'ª' && c != 'º' && (unicode.IsLetter(c) || unicode.IsDigit(c)) })
+}
+
 // FinOps caps.
 type FinOps struct {
 	MaxReqCostUSD float64 `json:"maxReqCostUSD"`
@@ -422,6 +439,45 @@ func (d *Domain) Subdomain(name string) *Subdomain {
 		}
 	}
 	return nil
+}
+
+// ForeignPassthrough names the passthrough backends that never get the credential of the client, in the order of the
+// configuration. A provider key belongs to one provider, so only one origin receives it: that of the first passthrough backend by
+// priority, then name. A backend that only serves embeddings does not count, because the gateway calls it for itself.
+func (c *GatewayConfig) ForeignPassthrough() []string {
+	client := func(b *Backend) bool {
+		return b.Auth == AuthPassthrough && slices.ContainsFunc(b.Capabilities, func(s string) bool { return s != CapEmbeddings })
+	}
+	var home *Backend
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		if client(b) && (home == nil || b.Priority < home.Priority || (b.Priority == home.Priority && b.Name < home.Name)) {
+			home = b
+		}
+	}
+	var out []string
+	for i := range c.Backends {
+		if b := &c.Backends[i]; client(b) && origin(b.BaseURL) != origin(home.BaseURL) {
+			out = append(out, b.Name)
+		}
+	}
+	return out
+}
+
+// origin is the scheme and host of a URL, without the default port.
+func origin(baseURL string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	host := strings.ToLower(u.Host)
+	switch u.Scheme {
+	case "http":
+		host = strings.TrimSuffix(host, ":80")
+	case "https":
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return u.Scheme + "://" + host
 }
 
 // EmbeddingBackend returns the backend used by the semantic router, or nil when the gateway routes lexically.
@@ -628,8 +684,7 @@ func (c *GatewayConfig) Validate() error {
 	}
 	for _, r := range c.Policy.Art9.ExtraRules {
 		oneOf("policy.art9.extraRules", r.Category, Art9Categories...)
-		if !strings.ContainsFunc(r.Term, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) ||
-			len(strings.Fields(r.Term)) > 8 || utf8.RuneCountInString(r.Term) > 128 || !(r.Weight >= 0 && r.Weight <= 1) {
+		if !ValidArt9Term(r.Term) || !(r.Weight >= 0 && r.Weight <= 1) {
 			bad("policy.art9.extraRules: a term needs 1 to 8 words, up to 128 characters, and a weight between 0 and 1")
 		}
 	}
@@ -654,7 +709,28 @@ func Marshal(c *GatewayConfig) ([]byte, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return yaml.Marshal(c)
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	return yaml.JSONToYAML(escapeControls(raw))
+}
+
+// escapeControls escapes the characters of a JSON document that YAML refuses or changes when they are written as they are.
+func escapeControls(raw []byte) []byte {
+	odd := func(r rune) bool { return (r >= 0x7F && r <= 0x9F) || r == 0xFFFE || r == 0xFFFF }
+	if !bytes.ContainsFunc(raw, odd) {
+		return raw
+	}
+	var b bytes.Buffer
+	for _, r := range string(raw) { // valid UTF-8: it comes from json.Marshal
+		if odd(r) {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.Bytes()
 }
 
 // Parse reads gateway.yaml. Unknown fields are an error: a typo must not silently disable a control. Fields that are missing

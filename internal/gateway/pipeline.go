@@ -2,13 +2,12 @@ package gateway
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"mime"
 	"net/http"
 	"slices"
 	"strconv"
@@ -34,6 +33,12 @@ const (
 
 const errPolicy = "topology_policy_violation"
 
+// Reasons of a gdpr_art9_blocked error that can pass, unlike "block".
+const (
+	noLocalBackend   = "no_local_backend"
+	localBackendDown = "no_local_backend_available"
+)
+
 // turn is the state of one request on its way through the pipeline.
 type turn struct {
 	srv   *Server
@@ -44,18 +49,22 @@ type turn struct {
 	capability string
 	mode       string // config.ModeLive | config.ModeBatch
 	stream     bool
+	dry        bool // a preview leaves no trace in the state of live traffic
 
 	tenant, session string
+	opening         string // id of the first turn of a conversation that is only known by its messages
 	clientAuth      string
 	requested       string // model named by the client
 	tier            string // tier named by the client
 	pin             string // upstream model named by the client
 
 	insp      *guard.Inspection
+	usage     guard.Usage // worst case of the redacted body
 	action    string
 	localOnly bool
 	batchMode string
 	allow     func(*config.Backend) bool // extra backend filter of the batch executor
+	prefer    func(*config.Backend) bool // backends the batch executor tries first
 	acquire   func(*config.Backend) error
 
 	route  router.Decision
@@ -76,25 +85,33 @@ func (s *Server) newTurn(ep guard.Endpoint, capability string) *turn {
 // fromHTTP takes what the pipeline needs from the request headers. No client header is ever forwarded upstream.
 func (t *turn) fromHTTP(r *http.Request, body map[string]any) {
 	auth := r.Header.Get("Authorization")
-	t.tenant = tenantOf(r)
+	t.tenant = tenantOf(t.sn.cfg, r)
 	t.clientAuth = r.Header.Get("X-Upstream-Authorization")
 	if t.clientAuth == "" && !t.sn.cfg.Auth.Required { // the key of the gateway itself must not travel upstream
 		t.clientAuth = auth
 	}
-	t.session = sessionOf(r, body)
+	t.session, t.opening = sessionOf(r, body)
 	t.stream = body["stream"] == true
 	t.model(body)
 }
 
-// tenantOf returns an opaque id: the raw header may be personal data and is neither stored nor exported.
-func tenantOf(r *http.Request) string {
-	id := "anonymous"
-	if v := r.Header.Get("X-Tenant-Id"); v != "" {
-		id = "t:" + v
-	} else if v := r.Header.Get("Authorization"); v != "" {
-		id = "k:" + v
+// tenantOf returns an opaque id: the raw header may be personal data and is neither stored nor exported. With gateway keys the
+// header only divides the holder of a key, who could name anybody there. The id is keyed with the gateway because the task store
+// keeps it: a plain hash of a credential could be looked up, and compared between installations.
+func tenantOf(cfg *config.GatewayConfig, r *http.Request) string {
+	id, name, credential := "anonymous", r.Header.Get("X-Tenant-Id"), r.Header.Get("Authorization")
+	switch {
+	case cfg.Auth.Required:
+		key, _ := bearerToken(r)
+		id = "k:" + key + "\x00t:" + name
+	case name != "":
+		id = "t:" + name
+	case credential != "":
+		id = "k:" + credential
 	}
-	return digest(id)
+	h := hmac.New(sha256.New, []byte(cfg.Namespace+"/"+cfg.Name))
+	h.Write([]byte(id))
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 func digest(s string) string {
@@ -102,24 +119,39 @@ func digest(s string) string {
 	return hex.EncodeToString(h[:16])
 }
 
-// sessionOf groups the turns of one conversation: an explicit id, or the first user message, which an agent resends every time.
-func sessionOf(r *http.Request, body map[string]any) string {
+// sessionOf groups the turns of one conversation by an explicit id or, without one, by the messages that an agent resends every
+// time: those before the first answer and the answer itself. Many conversations open with the same words, so the first turn has
+// nothing to continue; it returns session == opening, and later turns name it to find what their own first turn decided.
+func sessionOf(r *http.Request, body map[string]any) (session, opening string) {
 	for _, h := range []string{"X-Session-Id", "X-Conversation-Id"} {
 		if v := r.Header.Get(h); v != "" {
-			return digest("h:" + v)
+			return digest("h:" + v), ""
 		}
 	}
 	for _, k := range []string{"session_id", "conversation_id", "prompt_cache_key"} {
 		if v, _ := body[k].(string); v != "" {
-			return digest("b:" + v)
+			return digest("b:" + v), ""
 		}
 	}
-	for _, m := range oai.Messages(body) {
-		if oai.Role(m) == "user" {
-			return digest("m:" + string(oai.Encode(m["content"])))
-		}
+	msgs := oai.Messages(body)
+	if len(msgs) == 0 {
+		id := digest("x:" + string(oai.Encode(body)))
+		return id, id
 	}
-	return digest("x:" + string(oai.Encode(body)))
+	var seen []any
+	for _, m := range msgs {
+		if oai.Role(m) == "assistant" {
+			opening = digest("m:" + string(oai.Encode(seen)))
+			return digest("a:" + string(oai.Encode(append(seen, oai.Text(m["content"]), m["tool_calls"])))), opening
+		}
+		text := any(oai.Text(m["content"])) // without the cache marks that agents move from message to message
+		if text == "" {
+			text = m["content"]
+		}
+		seen = append(seen, oai.Role(m), text)
+	}
+	opening = digest("m:" + string(oai.Encode(seen)))
+	return opening, opening
 }
 
 // model interprets the model named by the client: a virtual tier, the id of a configured upstream model, or anything else,
@@ -147,6 +179,7 @@ func (t *turn) guardRequest(body map[string]any, checkLoops bool) *oai.Error {
 	pol := t.sn.cfg.Policy
 	audit := pol.FailMode == "audit"
 	t.insp = t.sn.guard.Inspect(body, t.ep)
+	t.usage = guard.WorstCase(t.insp.Redacted, t.ep)
 	if t.insp.Uninspectable {
 		t.action = actionUninspected
 	}
@@ -161,7 +194,7 @@ func (t *turn) guardRequest(body map[string]any, checkLoops bool) *oai.Error {
 		case pol.Art9.AllowOnLocalBackends:
 			t.localOnly = true
 			if len(t.candidates()) == 0 {
-				return t.art9Blocked("no_local_backend")
+				return t.art9Blocked(noLocalBackend)
 			}
 			t.action = actionArt9Local
 		default:
@@ -183,7 +216,7 @@ func (t *turn) guardRequest(body map[string]any, checkLoops bool) *oai.Error {
 			}
 		}
 	}
-	return t.costGuard(audit)
+	return t.costGuard()
 }
 
 func (t *turn) art9Blocked(reason string) *oai.Error {
@@ -206,8 +239,8 @@ func (t *turn) note(action, rule string) {
 }
 
 // costGuard refuses a request that no candidate can serve under the cap. Dearer candidates are filtered out later, so the cap
-// holds whatever the router and the failover decide.
-func (t *turn) costGuard(audit bool) *oai.Error {
+// holds whatever the router and the failover decide. It runs again after the routing, which may have added prompts and cards.
+func (t *turn) costGuard() *oai.Error {
 	limit := t.sn.cfg.Policy.FinOps.MaxReqCostUSD
 	if limit <= 0 {
 		return nil
@@ -225,14 +258,17 @@ func (t *turn) costGuard(audit bool) *oai.Error {
 	if cheapest <= limit {
 		return nil
 	}
-	if audit {
-		t.note(guard.BlockCost, "max_req_cost_usd")
+	const rule = "max_req_cost_usd"
+	if t.sn.cfg.Policy.FailMode == "audit" {
+		if t.ev.Rule != rule {
+			t.note(guard.BlockCost, rule)
+		}
 		return nil
 	}
-	t.block(guard.BlockCost, "max_req_cost_usd")
+	t.block(guard.BlockCost, rule)
 	return &oai.Error{Status: http.StatusTooManyRequests, Type: errPolicy, Code: "request_cost_exceeded",
 		Message: fmt.Sprintf("The worst-case cost of $%.4f is over the limit of $%.4f per request.", cheapest, limit),
-		Extra:   map[string]any{"rule": "max_req_cost_usd", "limit_usd": limit, "estimated_usd": cheapest}}
+		Extra:   map[string]any{"rule": rule, "limit_usd": limit, "estimated_usd": cheapest}}
 }
 
 func (t *turn) worstCase(b *config.Backend) float64 {
@@ -240,12 +276,14 @@ func (t *turn) worstCase(b *config.Backend) float64 {
 	if (t.batchMode != "" || t.mode == config.ModeBatch) && b.Batch.DiscountFactor != nil {
 		discount = *b.Batch.DiscountFactor
 	}
-	return guard.Cost(b.Pricing, t.ep, guard.WorstCase(t.insp.Redacted, t.ep), discount)
+	u := t.usage
+	u.InputTokens += int64(oai.EstimateTokens(t.prompt.Identity) + oai.EstimateTokens(t.prompt.Domain) + t.sel.Tokens)
+	return guard.Cost(b.Pricing, t.ep, u, discount)
 }
 
 // requirement describes the backends this turn may use.
 func (t *turn) requirement() upstream.Requirement {
-	return upstream.Requirement{Capability: t.capability, Tier: t.vsr.Tier, LocalOnly: t.localOnly, LoRA: t.lora, PinModel: t.pin, BatchMode: t.batchMode,
+	return upstream.Requirement{Capability: t.capability, Tier: t.vsr.Tier, LocalOnly: t.localOnly, LoRA: t.lora, PinModel: t.pin, BatchMode: t.batchMode, Prefer: t.prefer,
 		Allow: func(b *config.Backend) bool {
 			if t.allow != nil && !t.allow(b) {
 				return false
@@ -262,7 +300,7 @@ func (t *turn) candidates() []*config.Backend { return t.sn.client.Candidates(t.
 func (t *turn) routeRequest(ctx context.Context) {
 	cfg, body := t.sn.cfg, t.insp.Redacted
 	text := routingText(t.ep, body)
-	t.route = t.sn.router.Route(ctx, router.Query{TenantID: t.tenant, ConversationKey: t.session, Text: text, LocalOnly: t.localOnly})
+	t.route = t.sn.router.Route(ctx, router.Query{TenantID: t.tenant, ConversationKey: t.session, OpeningKey: t.opening, Text: text, LocalOnly: t.localOnly, DryRun: t.dry})
 	d := cfg.Domain(t.route.Domain)
 	sub := d.Subdomain(t.route.Subdomain)
 	if d != nil {
@@ -287,9 +325,14 @@ func (t *turn) routeRequest(ctx context.Context) {
 			}
 		}
 		key := t.tenant + "/" + t.session
-		in.Sticky = t.srv.sticky.Get(key)
+		if t.session != t.opening {
+			if in.Sticky = t.srv.sticky.Get(key); in.Sticky == "" && t.opening != "" {
+				in.Sticky = t.srv.sticky.Get(t.tenant + "/" + t.opening)
+			}
+		}
 		t.vsr = vsr.Decide(in)
-		if t.vsr.Agentic && t.tier == "" {
+		t.followBackend()
+		if t.vsr.Agentic && t.tier == "" && !t.dry {
 			t.srv.sticky.Put(key, t.vsr.Tier)
 		}
 		t.followLoRA()
@@ -302,8 +345,10 @@ func (t *turn) routeRequest(ctx context.Context) {
 			c.Score = func(card string) (float64, bool) { return t.sn.router.CardScore(v, card) }
 		}
 		t.sel = t.sn.cards.Select(c)
-		for _, n := range t.sel.Names() {
-			t.srv.metrics.CardHit(n)
+		if !t.dry {
+			for _, n := range t.sel.Names() {
+				t.srv.metrics.CardHit(n)
+			}
 		}
 	}
 	if t.ep == guard.EndpointChat {
@@ -327,6 +372,19 @@ func (t *turn) routeRequest(ctx context.Context) {
 		t.prompt = cards.Prompt{Identity: cfg.Routing.SystemIdentityPrompt, Domain: strings.Join(parts, "\n\n")}
 	}
 	t.ev.Domain, t.ev.Subdomain, t.ev.Tier, t.ev.RoutingMode, t.ev.Cards = t.route.Domain, t.route.Subdomain, t.vsr.Tier, t.route.Mode, t.sel.Names()
+}
+
+// followBackend takes the tier of the backend that will answer when the client named its model, or when no backend has the tier
+// that was decided. Otherwise cards, failover and telemetry would work with a tier that nobody serves.
+func (t *turn) followBackend() {
+	cs := t.candidates()
+	if t.tier != "" || len(cs) == 0 || cs[0].Tier == t.vsr.Tier {
+		return
+	}
+	t.vsr.Tier, t.vsr.Reason = cs[0].Tier, t.vsr.Reason+"_nearest"
+	if t.pin != "" && cs[0].Model(t.capability) == t.pin {
+		t.vsr.Reason = "pinned_model"
+	}
 }
 
 // followLoRA moves an automatic decision to the tier of the backend that serves the adapter of the domain: the adapter was
@@ -370,6 +428,8 @@ func (t *turn) build(b *config.Backend, _ string) (map[string]any, error) {
 		cards.Compose(body, t.prompt, t.sel)
 	case guard.EndpointSystemOne:
 		addFacts(body, t.sel)
+	case guard.EndpointBatches:
+		t.tagBatch(body, b)
 	}
 	return body, nil // the client sets the model
 }
@@ -399,6 +459,9 @@ func addFacts(body map[string]any, sel cards.Selection) {
 
 // call is step 5.
 func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
+	if e := t.costGuard(); e != nil {
+		return nil, e
+	}
 	res, err := t.sn.client.Do(ctx, upstream.Call{Requirement: t.requirement(), Build: t.build, Stream: t.stream, ClientAuth: t.clientAuth})
 	t.failovers(res)
 	if err != nil {
@@ -407,7 +470,7 @@ func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
 			e = &oai.Error{Status: http.StatusBadGateway, Type: "upstream_error", Code: "upstream_failed", Message: "The upstream call failed."}
 		}
 		if t.localOnly && (e.Code == "no_backend_available" || e.Code == "backends_unavailable") {
-			b := t.art9Blocked("no_local_backend_available")
+			b := t.art9Blocked(localBackendDown)
 			if v, ok := e.Extra["retry_after"]; ok {
 				b.Extra["retry_after"] = v
 			}
@@ -494,37 +557,6 @@ func writeError(w http.ResponseWriter, e *oai.Error) {
 	oai.WriteError(w, e)
 }
 
-// readBody enforces the size limit and refuses what cannot be inspected.
-func readBody(w http.ResponseWriter, r *http.Request) (map[string]any, *oai.Error) {
-	bad := func(status int, code, msg string) *oai.Error {
-		return &oai.Error{Status: status, Type: "invalid_request_error", Code: code, Message: msg}
-	}
-	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
-		return nil, bad(http.StatusUnsupportedMediaType, "unsupported_encoding", "Compressed bodies cannot be inspected; send the request uncompressed.")
-	}
-	if ct := r.Header.Get("Content-Type"); ct != "" {
-		if mt, _, err := mime.ParseMediaType(ct); err != nil || strings.HasPrefix(mt, "multipart/") {
-			return nil, bad(http.StatusUnsupportedMediaType, "unsupported_media_type", "Send the request as application/json.")
-		}
-	}
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
-	_ = rc.SetReadDeadline(time.Time{})
-	if err != nil {
-		var big *http.MaxBytesError
-		if errors.As(err, &big) {
-			return nil, bad(http.StatusRequestEntityTooLarge, "request_too_large", "The request body is over 32 MiB.")
-		}
-		return nil, bad(http.StatusBadRequest, "unreadable_body", "The request body could not be read.")
-	}
-	body, err := oai.DecodeObject(raw)
-	if err != nil {
-		return nil, bad(http.StatusBadRequest, "invalid_json", "The request body is not a valid JSON object.")
-	}
-	return body, nil
-}
-
 const maxRoutingText = 8000
 
 // routingText is what the System 0 router looks at. The body is already redacted.
@@ -539,26 +571,31 @@ func routingText(ep guard.Endpoint, body map[string]any) string {
 	case guard.EndpointImages:
 		text, _ = body["prompt"].(string)
 	case guard.EndpointSystemOne:
-		var b strings.Builder
-		flatten(&b, body["state"])
+		var instructions strings.Builder
 		if qs, ok := body["questions"].(map[string]any); ok {
 			for _, k := range sortedKeys(qs) {
 				q, _ := qs[k].(map[string]any)
-				flatten(&b, q["instructions"])
+				flatten(&instructions, q["instructions"])
 			}
 		}
-		text = b.String()
+		var state strings.Builder
+		flatten(&state, body["state"])
+		ask := bothEnds(instructions.String(), maxRoutingText/2)
+		return bothEnds(state.String(), maxRoutingText-len(ask)) + ask
 	}
-	if len(text) > maxRoutingText {
-		text = strings.ToValidUTF8(text[:maxRoutingText], "")
+	return bothEnds(text, maxRoutingText)
+}
+
+// bothEnds shortens a text in the middle: people paste a log and ask at the end, or ask first and then paste.
+func bothEnds(s string, limit int) string {
+	if len(s) <= limit {
+		return s
 	}
-	return text
+	half := (limit - 1) / 2
+	return strings.ToValidUTF8(s[:half], "") + "\n" + strings.ToValidUTF8(s[len(s)-half:], "")
 }
 
 func flatten(b *strings.Builder, v any) {
-	if b.Len() > maxRoutingText {
-		return
-	}
 	switch x := v.(type) {
 	case string:
 		b.WriteString(x)

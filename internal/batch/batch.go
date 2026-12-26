@@ -84,6 +84,9 @@ type Outcome struct {
 	Backend string
 	Retry   bool // put back to pending, up to MaxAttempts
 	Error   string
+	// NotBefore is set when no backend was called: its window is closed, or its circuit is open. The task goes back to pending
+	// until then and keeps the attempt. Together with Retry it still counts as a sign of an outage.
+	NotBefore time.Time
 }
 
 // Executor runs tasks. The gateway pipeline implements it.

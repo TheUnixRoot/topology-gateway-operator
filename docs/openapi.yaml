@@ -13,8 +13,11 @@ info:
     **Admin API (9090).** Read-only state for dashboards, plus a reload. It never returns credentials, prompts or card contents.
     Browsers may call it from the origins listed in `adminAPI.corsOrigins`.
 
-    Bodies must be uncompressed JSON of at most 32 MiB: what cannot be inspected is refused. Client headers are never forwarded to
-    a backend; the token of `X-Upstream-Authorization` only reaches backends with `passthrough` authentication.
+    Bodies must be uncompressed JSON of at most 32 MiB and 1,000,000 values: what cannot be inspected is refused. A gateway that is
+    busy with large bodies answers 503 (`gateway_busy`). A client that stops reading an answer is disconnected, after 30 seconds in a
+    stream and 2 minutes otherwise. Client headers are never forwarded to a backend; the token of `X-Upstream-Authorization` only
+    reaches backends with `passthrough` authentication, and only one provider: the scheme and host of the first of them by priority.
+    Passthrough backends elsewhere are never called for a client.
 
     Every error uses the envelope of the `Error` schema. An error found after a stream started travels as its last event, because
     the status 200 is already on the wire.
@@ -50,7 +53,8 @@ paths:
 
         With `stream: true` the answer is a server-sent event stream closed by `data: [DONE]`. Redacted personal data is restored in
         the answer when the policy says so, also when a marker is split across events. A stream that starts repeating itself is cut
-        with `finish_reason: "stop"` and a `topology_notice` object.
+        with `finish_reason: "stop"` for every open choice and a `topology_notice` object. A JSON document asked for with
+        `response_format` is never cut.
 
         `X-Dry-Run: true` returns the routing decision instead of an answer and calls no chat backend.
         `X-Execution-Mode: offpeak` queues the request, when off-peak tasks are enabled, and answers with the task.
@@ -131,7 +135,7 @@ paths:
       description: |
         Runs the guard and the router on a chat request and returns every decision, together with the exact messages a backend would
         get: redacted and with the cards injected. No chat backend is called. Same as `X-Dry-Run: true`. It does not count for the
-        identical-request limit.
+        identical-request limit nor as an activation of the cards, and does not change the pin of the conversation.
       parameters:
         - $ref: '#/components/parameters/TenantId'
         - $ref: '#/components/parameters/SessionId'
@@ -162,13 +166,15 @@ paths:
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '429': {$ref: '#/components/responses/GuardLimit'}
         '451': {$ref: '#/components/responses/Art9Blocked'}
+        '503': {$ref: '#/components/responses/NoBackend'}
 
   /v1/models:
     get:
       operationId: listModels
       tags: [Data plane]
       summary: List the virtual models
-      description: The tiers and capabilities this gateway can serve, as OpenAI model objects. Upstream model ids are not listed.
+      description: |
+        The tiers and capabilities of the enabled endpoints, as OpenAI model objects. Upstream model ids are not listed.
       responses:
         '200':
           description: The models.
@@ -701,14 +707,18 @@ components:
       name: X-Tenant-Id
       in: header
       description: |
-        Isolates caches, conversation pins, loop counters and off-peak tasks. Only a digest of it is kept. Without it the bearer key
-        identifies the tenant.
+        Isolates caches, conversation pins, loop counters and off-peak tasks. Only a keyed digest of it is kept. When gateway
+        authentication is required, the tenant is the bearer key together with this header, so it divides the holder of one key and
+        never reaches the data of another key. Without gateway authentication nobody verifies the header; when it is missing, the
+        `Authorization` header identifies the tenant.
       schema: {type: string}
       example: acme
     SessionId:
       name: X-Session-Id
       in: header
-      description: Groups the turns of one conversation for pinning and loop detection. Defaults to a digest of the first user message.
+      description: |
+        Groups the turns of one conversation for pinning and loop detection. Defaults to a digest of the messages up to the first
+        answer; a first turn without this header never continues another conversation.
       schema: {type: string}
     ExecutionMode:
       name: X-Execution-Mode
@@ -721,8 +731,9 @@ components:
       name: X-Upstream-Authorization
       in: header
       description: |
-        Value of the `Authorization` header for backends with `passthrough` authentication, for example `Bearer <token>`. When gateway
-        authentication is disabled, `Authorization` itself is used as a fallback.
+        Value of the `Authorization` header for backends with `passthrough` authentication, for example `Bearer <token>`. It only
+        reaches the scheme and host of the first of these backends by priority. When gateway authentication is disabled,
+        `Authorization` itself is used as a fallback.
       schema: {type: string, format: password}
     Limit:
       name: limit
@@ -756,7 +767,9 @@ components:
       description: Subdomain, when one matched.
       schema: {type: string}
     X-Topology-Tier:
-      description: Tier chosen for the request.
+      description: |
+        Tier chosen for the request. When the client names an upstream model, or no backend has the wanted tier, it is the tier of the
+        preferred backend. After a failover the backend that answered may have another one.
       schema: {$ref: '#/components/schemas/Tier'}
     X-Topology-Backend:
       description: Backend that answered.
@@ -896,7 +909,7 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
           example: {error: {message: no such task, type: invalid_request_error, param: null, code: task_not_found}}
     RequestTooLarge:
-      description: The body is over 32 MiB (`request_too_large`).
+      description: The body is over 32 MiB or holds more than 1,000,000 JSON values (`request_too_large`).
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -951,8 +964,8 @@ components:
               value: {error: {message: The LoRA adapter is not available., type: upstream_error, param: null, code: lora_adapter_unavailable}}
     NoBackend:
       description: |
-        No configured backend can serve the request (`no_backend_available`), or the circuit breakers of all of them are open
-        (`backends_unavailable`, with `retry_after`).
+        No configured backend can serve the request (`no_backend_available`), the circuit breakers of all of them are open
+        (`backends_unavailable`, with `retry_after`), or too many large bodies are in flight (`gateway_busy`, with `retry_after`).
       headers:
         Retry-After: {$ref: '#/components/headers/Retry-After'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
@@ -964,6 +977,8 @@ components:
               value: {error: {message: No backend can serve this request., type: upstream_error, param: null, code: no_backend_available}}
             open:
               value: {error: {message: All backends are temporarily unavailable., type: upstream_error, param: null, code: backends_unavailable, retry_after: 30}}
+            busy:
+              value: {error: {message: Too many large requests are in progress., type: server_error, param: null, code: gateway_busy, retry_after: 5}}
     UpstreamTimeout:
       description: The last candidate did not answer in time (`upstream_timeout`).
       headers:
@@ -1013,7 +1028,7 @@ components:
                 | 451 | `gdpr_art9_blocked` |
                 | 500 | `internal_error` |
                 | 502 | `upstream_failed`, `lora_adapter_unavailable`, `batch_store_unavailable` |
-                | 503 | `no_backend_available`, `backends_unavailable`, `event_stream_unavailable` |
+                | 503 | `no_backend_available`, `backends_unavailable`, `gateway_busy`, `event_stream_unavailable` |
                 | 504 | `upstream_timeout` |
               examples:
                 - invalid_json
@@ -1026,6 +1041,7 @@ components:
                 - request_cost_exceeded
                 - no_backend_available
                 - backends_unavailable
+                - gateway_busy
                 - upstream_failed
                 - upstream_timeout
                 - lora_adapter_unavailable
@@ -1267,6 +1283,7 @@ components:
         size: {type: string, pattern: '^[0-9]+x[0-9]+$', examples: [1024x1024]}
         num_inference_steps: {type: integer, minimum: 1, description: Limited to the maximum of the backend.}
         response_format: {type: string, enum: [url, b64_json]}
+        stream: {type: boolean, description: 'Ignored: the answer is always one JSON document.'}
     ImageResponse:
       type: object
       required: [data]
@@ -1535,16 +1552,21 @@ components:
             diffusion: {type: string}
             embeddings: {type: string}
             decision: {type: string}
-        credentialReady: {type: boolean, description: False when the backend needs a token that could not be read. It is then never called.}
+        credentialReady:
+          type: boolean
+          description: |
+            False when the backend needs a token that could not be read, or when it uses `passthrough` authentication on another
+            scheme or host than the first passthrough backend by priority. It then never serves a client.
         breaker:
           type: object
+          description: Circuit of the calls that serve clients. The embedding calls of the router have their own, which is not shown.
           required: [state, consecutiveFailures]
           properties:
             state: {$ref: '#/components/schemas/BreakerState'}
             consecutiveFailures: {type: integer}
             openUntil: {type: [string, 'null'], format: date-time}
-        requests: {type: integer}
-        failures: {type: integer}
+        requests: {type: integer, description: 'Calls to this backend, embeddings included.'}
+        failures: {type: integer, description: 'Calls that failed, embeddings included.'}
         failoversFrom: {type: integer, description: Requests that left this backend for another one.}
 
     DomainList:
@@ -1727,7 +1749,7 @@ components:
         piiRedacted: {type: boolean}
         guardAction: {$ref: '#/components/schemas/GuardAction'}
         rule: {type: string}
-        detail: {type: string, description: 'Short code: outcome of a failed attempt, loop reason or configuration hash.'}
+        detail: {type: string, description: 'Short code: outcome of a failed attempt, loop reason, how a stream failed or configuration hash.'}
         stream: {type: boolean}
         from: {type: string, description: Backend that was left or previous breaker state.}
         to: {type: string, description: Backend that took over or new breaker state.}

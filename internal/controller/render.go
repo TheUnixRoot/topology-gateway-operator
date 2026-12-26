@@ -3,12 +3,15 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/validation"
 )
 
@@ -28,6 +31,8 @@ type Inputs struct {
 	Domains  []v1alpha1.Domain
 	Cards    []v1alpha1.FactualCard
 	Policy   *v1alpha1.GuardPolicy // nil when it does not exist
+	// LastPolicy is the published policy, or nil. Only needed when Policy cannot be used.
+	LastPolicy *config.Policy
 	// SecretProblem describes why a referenced key cannot be used, or returns "".
 	SecretProblem func(v1alpha1.SecretKeyRef) string
 }
@@ -40,8 +45,8 @@ type Rendered struct {
 }
 
 // Render builds gateway.yaml from the custom resources. It is pure and never fails: broken objects are left out and reported,
-// and whatever weakens the policy is replaced by the fail-closed defaults. Domains, cards and adapters outside the selectors
-// and disabled objects are ignored.
+// and a policy that cannot be used never loosens the published one. Domains, cards and adapters outside the selectors and
+// disabled objects are ignored.
 func Render(in Inputs) Rendered {
 	gw := in.Gateway.DeepCopy()
 	validation.DefaultTopologyGateway(gw)
@@ -128,17 +133,18 @@ func Render(in Inputs) Rendered {
 	}
 
 	if s.PolicyRef != "" {
-		switch p := in.Policy; {
-		case p == nil:
-			r.PolicyIssues = append(r.PolicyIssues, issuef("PolicyNotFound", "GuardPolicy %q not found: the fail-closed defaults apply", s.PolicyRef))
+		p, errs := usablePolicy(in.Policy)
+		switch {
+		case in.Policy == nil:
+			c.Policy = tighten(in.LastPolicy, nil)
+			r.PolicyIssues = append(r.PolicyIssues, issuef("PolicyNotFound", "GuardPolicy %q not found: %s", s.PolicyRef,
+				inForce(c.Policy, "the last published policy")))
+		case len(errs) > 0:
+			c.Policy = tighten(in.LastPolicy, p.Art9.ExtraRules)
+			r.PolicyIssues = append(r.PolicyIssues, issuef("PolicyInvalid", "GuardPolicy %q is invalid, %s: %v", s.PolicyRef,
+				inForce(c.Policy, "the last published policy and by the extraRules of this one that are valid"), errs.ToAggregate()))
 		default:
-			p = p.DeepCopy()
-			validation.DefaultGuardPolicy(p)
-			if errs := validation.GuardPolicy(p); len(errs) > 0 {
-				r.PolicyIssues = append(r.PolicyIssues, issuef("PolicyInvalid", "GuardPolicy %q is invalid, the fail-closed defaults apply: %v", s.PolicyRef, errs.ToAggregate()))
-			} else {
-				c.Policy = policyConfig(p)
-			}
+			c.Policy = p
 		}
 	}
 
@@ -170,6 +176,9 @@ func Render(in Inputs) Rendered {
 	c.Normalize()
 	if (s.Routing.Mode == v1alpha1.RoutingModeSemantic || (s.Routing.Mode != v1alpha1.RoutingModeLexical && s.Routing.EmbeddingBackendRef != "")) && c.EmbeddingBackend() == nil {
 		other(issuef("EmbeddingsUnavailable", "no usable embeddings backend: the gateway routes lexically"))
+	}
+	for _, name := range c.ForeignPassthrough() {
+		other(issuef("PassthroughOrigin", "InferenceBackend %q never gets the credential of the client: its origin (scheme, host and port) is not the one of the first passthrough backend", name))
 	}
 	return r
 }
@@ -242,6 +251,70 @@ func cardConfig(k *v1alpha1.FactualCard) config.Card {
 		ExecutionModes: toStrings(s.Scope.ExecutionModes), Trigger: string(s.Trigger.Mode), Keywords: s.Trigger.Keywords, Examples: s.Trigger.Examples,
 		MinScore: *s.Trigger.MinScore, Slot: string(s.Placement.Slot), Priority: int(*s.Placement.Priority), MaxTokens: int(s.Placement.MaxTokenBudget),
 		Content: s.Content}
+}
+
+// usablePolicy converts a policy. With errors the data plane must not get it: only some of its rules can be good.
+func usablePolicy(p *v1alpha1.GuardPolicy) (config.Policy, field.ErrorList) {
+	if p == nil {
+		return config.Policy{}, nil
+	}
+	p = p.DeepCopy()
+	validation.DefaultGuardPolicy(p)
+	x, errs := policyConfig(p), validation.GuardPolicy(p)
+	if len(errs) == 0 { // the data plane has the last word
+		if _, err := guard.NewEngine(x); err != nil {
+			errs = append(errs, field.Invalid(field.NewPath("spec"), field.OmitValueType{}, err.Error()))
+		}
+	}
+	return x, errs
+}
+
+// tighten returns the fail-closed defaults, made stricter field by field by the last published policy and by more rules: text
+// that was refused must not start to leave because a policy broke or went away. It is stable: tightening its own result
+// changes nothing.
+func tighten(last *config.Policy, rules []config.Art9Rule) config.Policy {
+	p := config.DefaultPolicy() // no other value of the fields that are not set below is stricter
+	if last != nil {
+		p.Name = last.Name
+		p.PII.Rehydrate = last.PII.Rehydrate
+		p.Art9.Threshold = max(0, min(p.Art9.Threshold, last.Art9.Threshold))
+		p.FinOps.MaxReqCostUSD = lowerCap(p.FinOps.MaxReqCostUSD, last.FinOps.MaxReqCostUSD)
+		p.LoopGuard.MaxToolRepeats = lowerCap(p.LoopGuard.MaxToolRepeats, last.LoopGuard.MaxToolRepeats)
+		p.LoopGuard.MaxIdenticalRequests = lowerCap(p.LoopGuard.MaxIdenticalRequests, last.LoopGuard.MaxIdenticalRequests)
+		p.LoopGuard.WindowSeconds = max(p.LoopGuard.WindowSeconds, last.LoopGuard.WindowSeconds)
+		rules = slices.Concat(last.Art9.ExtraRules, rules)
+	}
+	seen := map[config.Art9Rule]bool{}
+	for _, r := range rules {
+		if !seen[r] && r.Valid() {
+			p.Art9.ExtraRules = append(p.Art9.ExtraRules, r)
+		}
+		seen[r] = true
+	}
+	// One rule that the detector refuses must not take the others with it.
+	if _, err := guard.NewEngine(p); err != nil {
+		p.Art9.ExtraRules = slices.DeleteFunc(p.Art9.ExtraRules, func(r config.Art9Rule) bool {
+			_, err := guard.NewEngine(config.Policy{Art9: config.Art9Policy{DisabledCategories: config.Art9Categories, ExtraRules: []config.Art9Rule{r}}})
+			return err != nil
+		})
+	}
+	return p
+}
+
+// lowerCap returns the stricter of a cap and another one that may be 0, which means none.
+func lowerCap[T int | float64](limit, other T) T {
+	if other <= 0 {
+		return limit
+	}
+	return min(limit, other)
+}
+
+// inForce describes the result of tighten.
+func inForce(p config.Policy, by string) string {
+	if policyHash(p) == policyHash(config.DefaultPolicy()) {
+		return "the fail-closed defaults apply"
+	}
+	return "the fail-closed defaults apply, tightened by " + by
 }
 
 // policyConfig converts a policy whose defaults are filled.

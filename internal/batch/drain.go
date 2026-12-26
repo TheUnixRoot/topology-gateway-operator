@@ -24,6 +24,31 @@ const (
 	outageStreak  = 3
 	outagePause   = 5 * time.Second
 	outagePauseMx = 5 * time.Minute
+
+	endShutdown = "shutdown"
+)
+
+// Modes of the drain mark in the store, which survives a restart.
+const (
+	drainNone = iota
+	drainNormal
+	drainForced
+)
+
+func drainMode(force bool) int {
+	if force {
+		return drainForced
+	}
+	return drainNormal
+}
+
+// ending is what the end of one execution says about the backends.
+type ending int
+
+const (
+	silent   ending = iota // nothing: the task was deferred, deleted or interrupted
+	answered               // they work
+	failing                // the task has to be retried
 )
 
 // drainRun is the one drain that may be active.
@@ -60,8 +85,11 @@ func (s *Server) startDrain(ctx context.Context, force bool) (*drainRun, DrainRe
 		return nil, DrainResult{}, errUnavailable("the batch store is shutting down")
 	}
 	if run := s.run; run != nil {
-		if force {
-			run.force.Store(true)
+		if force && !run.force.Swap(true) {
+			s.markDrain(drainForced)
+			if err := s.store.lift(ctx); err != nil { // the forced drain also runs what waits for its window
+				return nil, DrainResult{}, err
+			}
 		}
 		n, err := s.store.pending(ctx)
 		return run, run.result(DrainAlreadyRunning, n), err
@@ -80,22 +108,49 @@ func (s *Server) startDrain(ctx context.Context, force bool) (*drainRun, DrainRe
 		run := &drainRun{done: make(chan struct{})}
 		run.force.Store(force)
 		s.run = run
+		s.markDrain(drainMode(force))
 		s.wg.Go(func() { s.loop(run) })
 		return run, DrainResult{State: state, Pending: pending}, nil
 	}
+	s.markDrain(drainNone)
 	s.purge()
 	return nil, DrainResult{State: state, Pending: pending}, nil
 }
 
+// resume goes on with a drain that a restart interrupted. The CronJob would only ask again in the next window.
+func (s *Server) resume() {
+	ctx, cancel := writeContext()
+	defer cancel()
+	mode, err := s.store.drainMark(ctx)
+	if err == nil && mode != drainNone {
+		_, _, err = s.startDrain(ctx, mode == drainForced)
+	}
+	if err != nil {
+		s.log.Error("interrupted batch drain not resumed", "error", err)
+	}
+}
+
+func (s *Server) markDrain(mode int) {
+	ctx, cancel := writeContext()
+	defer cancel()
+	if err := s.store.setDrainMark(ctx, mode); err != nil {
+		s.log.Error("batch store write failed", "op", "mark", "error", err)
+	}
+}
+
 func (s *Server) loop(run *drainRun) {
+	var reason string
 	defer func() {
 		s.mu.Lock()
+		if reason != endShutdown {
+			s.markDrain(drainNone)
+		}
 		s.run = nil
 		s.mu.Unlock()
 		close(run.done)
 	}()
 	s.log.Info("batch drain started", "force", run.force.Load())
-	reason := s.dispatch(run)
+	reason = s.dispatch(run)
 	ctx, cancel := writeContext()
 	defer cancel()
 	if err := s.store.drained(ctx); err != nil {
@@ -110,18 +165,19 @@ func (s *Server) dispatch(run *drainRun) (reason string) {
 	var (
 		inflight, streak int
 		pauseUntil       time.Time
-		done             = make(chan bool) // true: the task has to be retried
+		done             = make(chan ending)
 		tick             = time.NewTicker(s.poll)
 	)
 	defer tick.Stop()
-	ended := func(retry bool) {
+	ended := func(e ending) {
 		inflight--
-		if !retry {
+		switch e {
+		case answered:
 			streak, pauseUntil = 0, time.Time{}
-			return
-		}
-		if streak++; streak >= outageStreak {
-			pauseUntil = s.now().Add(min(outagePause<<min(streak-outageStreak, 10), outagePauseMx))
+		case failing:
+			if streak++; streak >= outageStreak {
+				pauseUntil = s.now().Add(min(outagePause<<min(streak-outageStreak, 10), outagePauseMx))
+			}
 		}
 	}
 	defer func() {
@@ -131,7 +187,7 @@ func (s *Server) dispatch(run *drainRun) (reason string) {
 	}()
 	for {
 		if s.stop.Err() != nil {
-			return "shutdown"
+			return endShutdown
 		}
 		now := s.now()
 		slots := s.exec.Slots(now, run.force.Load())
@@ -162,10 +218,10 @@ func (s *Server) dispatch(run *drainRun) (reason string) {
 				}
 			}
 		}
-		// The tick notices new tasks, more slots, a closed window and retries that became due.
+		// The tick notices new tasks, more slots, a closed window, and delayed tasks that became due.
 		select {
-		case retry := <-done:
-			ended(retry)
+		case e := <-done:
+			ended(e)
 		case <-tick.C:
 		case <-s.stop.Done():
 		}
@@ -210,25 +266,39 @@ func (s *Server) remove(tenant, id string) error {
 	return nil
 }
 
-func (s *Server) runTask(run *drainRun, t *running) (retry bool) {
+func (s *Server) runTask(run *drainRun, t *running) ending {
 	defer func() {
 		s.tasksMu.Lock()
 		delete(s.tasks, t.ID)
 		s.tasksMu.Unlock()
 		t.cancel()
 	}()
-	out, err := s.execute(t, run.force.Load())
+	force := run.force.Load()
+	out, err := s.execute(t, force)
 	out, status := settle(out, err, t.Attempts)
+	deferred := !out.NotBefore.IsZero()
 	ctx, cancel := writeContext()
 	defer cancel()
 
+	end := answered
+	if out.Retry { // also when it was the last attempt
+		end = failing
+	}
 	var found bool
 	switch {
 	case status != StatusCompleted && s.kill.Err() != nil:
 		// Interrupted by the shutdown: not the fault of the task.
+		end = silent
 		found, err = s.store.requeue(ctx, t.seq, Outcome{}, time.Time{}, true)
+	case deferred:
+		if !out.Retry {
+			end = silent
+		}
+		if !force && run.force.Load() { // forced meanwhile: the window does not matter any more
+			out.NotBefore = s.now()
+		}
+		found, err = s.store.requeue(ctx, t.seq, out, out.NotBefore, true)
 	case status == StatusPending:
-		retry = true
 		found, err = s.store.requeue(ctx, t.seq, out, s.now().Add(s.backoff*time.Duration(t.Attempts*t.Attempts)), false)
 	default:
 		found, err = s.store.finish(ctx, t.seq, status, out)
@@ -249,11 +319,13 @@ func (s *Server) runTask(run *drainRun, t *running) (retry bool) {
 		s.log.Error("batch store write failed", "op", "finish", "task", t.ID, "error", err)
 	case !found:
 		s.log.Info("batch task cancelled", "task", t.ID)
-		return false
+		return silent
+	case deferred:
+		s.log.Debug("batch task deferred", "task", t.ID, "endpoint", t.Endpoint, "until", out.NotBefore, "error", out.Error)
 	default:
 		s.log.Info("batch task ended", "task", t.ID, "endpoint", t.Endpoint, "status", status, "httpStatus", out.Status, "backend", out.Backend, "attempt", t.Attempts)
 	}
-	return retry
+	return end
 }
 
 func (s *Server) execute(t *running, force bool) (out Outcome, err error) {
@@ -272,7 +344,7 @@ func settle(o Outcome, err error, attempts int) (Outcome, string) {
 	if err != nil {
 		// Only the code is kept: the text of a foreign error may hold a URL or a piece of the request.
 		var e *oai.Error
-		o.Body, o.Error, o.Retry = nil, "execution_failed", true
+		o.Body, o.Error, o.Retry, o.NotBefore = nil, "execution_failed", true, time.Time{}
 		if errors.As(err, &e) {
 			o.Status, o.Error = e.Status, e.Code
 			o.Retry = e.Status >= 500 || e.Status == http.StatusTooManyRequests || e.Status == http.StatusRequestTimeout
@@ -287,7 +359,7 @@ func settle(o Outcome, err error, attempts int) (Outcome, string) {
 		o.Body, o.Error, o.Retry = nil, "invalid_result", false
 	}
 	switch {
-	case o.Retry && attempts < MaxAttempts:
+	case !o.NotBefore.IsZero(), o.Retry && attempts < MaxAttempts:
 		return o, StatusPending
 	case !o.Retry && o.Error == "" && o.Status >= 200 && o.Status < 300:
 		return o, StatusCompleted

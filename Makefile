@@ -88,7 +88,7 @@ helm-lint: helm ## Lint and render the chart.
 	helm template test $(CHART) >/dev/null
 
 .PHONY: verify
-verify: check-fmt vet check-leaks helm-lint test ## Run every local check.
+verify: check-fmt vet check-drift check-leaks helm-lint test ## Run every local check.
 
 ##@ Build
 .PHONY: build

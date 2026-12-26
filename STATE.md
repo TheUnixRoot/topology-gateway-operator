@@ -11,8 +11,8 @@ Resume here: read this file, continue with the first milestone that is not done.
 | H4 API types, CRDs, RBAC | done |
 | H5 Reconcilers, webhooks, operator | done |
 | H6 envtest suite | done |
-| H7 Images, chart, samples, CI, kind e2e | images, chart, samples and CI done; full kind run pending |
-| H8 Adversarial review, README, DONE.flag | pending |
+| H7 Images, chart, samples, CI, kind e2e | done; first full kind run 71 passed, 0 failed |
+| H8 Adversarial review, README, DONE.flag | in progress: round 1 (63 findings) fixed, round 2 pending |
 
 ## Toolchain (checked on the build machine)
 

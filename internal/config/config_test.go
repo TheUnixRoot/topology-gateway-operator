@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"sigs.k8s.io/yaml"
 )
 
 func sample() *GatewayConfig {
@@ -47,6 +50,51 @@ func TestRoundTripIsCanonical(t *testing.T) {
 	}
 	if e := c.EmbeddingBackend(); e == nil || e.Name != "z" {
 		t.Fatalf("embedding backend: %+v", e)
+	}
+}
+
+// Everything a string of the API server can hold reaches the data plane unchanged, and the bytes of ordinary documents stay the
+// ones of yaml.Marshal: another hash would reload every gateway on an upgrade.
+func TestMarshalKeepsEveryCharacter(t *testing.T) {
+	c := sample()
+	c.Cards[0].Content = "say <b> & \"más\"\n\ttabs, 日本 😀, \u2028 \u00a0 \ufeff: # - {x}\n"
+	raw, err := Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain, err := yaml.Marshal(c); err != nil || !bytes.Equal(raw, plain) {
+		t.Errorf("the bytes of an ordinary document changed: %v\n%s\n---\n%s", err, raw, plain)
+	}
+	var all strings.Builder
+	for r := rune(1); r < 0x10000; r++ {
+		if utf8.ValidRune(r) {
+			all.WriteRune(r)
+		}
+	}
+	for _, s := range []string{"say \u0093hello\u0094", "\u0085", `a literal \u0093 and \\` + "\u007f", all.String()} {
+		c.Cards[0].Content, c.Routing.SystemIdentityPrompt = s, s
+		raw, err := Marshal(c)
+		if err != nil {
+			t.Errorf("%.20q: %v", s, err)
+			continue
+		}
+		back, err := Parse(raw)
+		if err != nil {
+			t.Errorf("%.20q: %v", s, err)
+		} else if back.Cards[0].Content != s || back.Routing.SystemIdentityPrompt != s {
+			t.Errorf("%.20q was changed", s)
+		}
+	}
+}
+
+func TestValidArt9Term(t *testing.T) {
+	for term, want := range map[string]bool{"a": true, "1.ª fase": true, "a b c d e f g h": true, "a b c d e f g h i": false, "": false, "--": false,
+		"ªº": false, strings.Repeat("ñ", 128): true, strings.Repeat("ñ", 129): false} {
+		c := sample()
+		c.Policy.Art9.ExtraRules = []Art9Rule{{Category: "HEALTH", Term: term, Weight: 1}}
+		if _, err := Marshal(c); ValidArt9Term(term) != want || (err == nil) != want {
+			t.Errorf("%q: %v, %v", term, ValidArt9Term(term), err)
+		}
 	}
 }
 
@@ -162,4 +210,30 @@ func TestWatch(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestForeignPassthrough(t *testing.T) {
+	b := func(name, url, auth string, prio int) Backend {
+		return Backend{Name: name, BaseURL: url, Auth: auth, Priority: prio, Capabilities: []string{CapChat, CapEmbeddings}}
+	}
+	embeddings := b("e", "https://e.example/v1", AuthPassthrough, 0)
+	embeddings.Capabilities = []string{CapEmbeddings}
+	for name, c := range map[string]struct {
+		backends []Backend
+		want     string
+	}{
+		"none": {nil, ""},
+		"only passthrough counts": {[]Backend{b("s", "https://s.example/v1", AuthSecret, 1), b("n", "https://n.example/v1", AuthNone, 1),
+			b("a", "https://a.example/v1", AuthPassthrough, 2)}, ""},
+		"embeddings alone never carry it": {[]Backend{embeddings, b("a", "https://a.example/v1", AuthPassthrough, 1)}, ""},
+		"same origin":                     {[]Backend{b("a", "https://a.example/v1", AuthPassthrough, 1), b("b", "https://A.example:443/v2/", AuthPassthrough, 2)}, ""},
+		"other host, scheme and port": {[]Backend{b("a", "https://a.example/v1", AuthPassthrough, 1), b("b", "https://b.example/v1", AuthPassthrough, 2),
+			b("c", "http://a.example/v1", AuthPassthrough, 3), b("d", "https://a.example:8443/v1", AuthPassthrough, 4)}, "b c d"},
+		"the priority decides, not the position": {[]Backend{b("a", "https://a.example", AuthPassthrough, 9), b("b", "https://b.example", AuthPassthrough, 1)}, "a"},
+		"the name breaks the tie":                {[]Backend{b("z", "https://z.example", AuthPassthrough, 1), b("b", "https://b.example", AuthPassthrough, 1)}, "z"},
+	} {
+		if got := strings.Join((&GatewayConfig{Backends: c.backends}).ForeignPassthrough(), " "); got != c.want {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
 }

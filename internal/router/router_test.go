@@ -923,3 +923,43 @@ func TestEmptyText(t *testing.T) {
 		t.Fatalf("%+v", d)
 	}
 }
+
+func TestDryRunChangesNoPin(t *testing.T) {
+	cfg := testConfig()
+	st := NewState()
+	r := New(cfg, nil, st, Options{})
+	route := func(text string, dry bool) Decision {
+		return r.Route(context.Background(), Query{TenantID: "t", ConversationKey: "c", Text: text, DryRun: dry})
+	}
+	if d := route("golang code", true); d.Domain != "software" || st.Stats().Pins != 0 {
+		t.Fatalf("%+v, %d pins", d, st.Stats().Pins)
+	}
+	route("golang code", false)
+	if d := route("hello", true); d.Domain != "software" || !d.Pinned {
+		t.Errorf("the pin is not read: %+v", d)
+	}
+	st.putPin(hashParts("t", "c"), pin{domain: "gone", used: time.Now()}, time.Hour)
+	if route("hello", true); st.Stats().Pins != 1 {
+		t.Error("a dry run removed a pin")
+	}
+	if route("hello", false); st.Stats().Pins != 0 {
+		t.Error("the pin of a domain that no longer exists stays")
+	}
+}
+
+func TestOpeningKey(t *testing.T) {
+	r := New(testConfig(), nil, NewState(), Options{})
+	route := func(key, opening, text string) Decision {
+		return r.Route(context.Background(), Query{TenantID: "t", ConversationKey: key, OpeningKey: opening, Text: text})
+	}
+	route("open", "open", "golang code")
+	if d := route("open", "open", "hello"); d.Matched || d.Pinned {
+		t.Errorf("a first turn continues another conversation: %+v", d)
+	}
+	if d := route("later", "open", "hello"); d.Domain != "software" || !d.Pinned {
+		t.Errorf("the second turn lost the domain: %+v", d)
+	}
+	if d := route("other", "", "hello"); d.Matched {
+		t.Errorf("%+v", d)
+	}
+}

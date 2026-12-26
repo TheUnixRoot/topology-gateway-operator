@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -145,11 +147,11 @@ func TestEndToEnd(t *testing.T) {
 	if x.Status != StatusCompleted || string(x.Result) != `{"ok":true}` || x.Backend != "cheap" || x.HTTPStatus != 200 || x.Attempts != 1 || x.Payload != nil {
 		t.Fatalf("%+v", x)
 	}
-	l, err := e.List(t.Context(), "a", 5, "")
+	l, _, err := e.List(t.Context(), "a", 5, "")
 	if err != nil || len(l) != 1 || l[0].Result != nil {
 		t.Fatalf("%+v %v", l, err)
 	}
-	if l, err := e.List(t.Context(), "b", 0, ""); err != nil || len(l) != 0 {
+	if l, _, err := e.List(t.Context(), "b", 0, ""); err != nil || len(l) != 0 {
 		t.Fatalf("%+v %v", l, err)
 	}
 	_, err = e.Get(t.Context(), "b", id)
@@ -576,7 +578,7 @@ func TestHTTPErrors(t *testing.T) {
 	if got := status(t, e, "POST", "/internal/tasks", good, `{"endpoint":"chat","tenant":"b","id":"x","status":"completed","payload":{}}`); got != 201 {
 		t.Fatal(got)
 	}
-	if l, err := e.List(t.Context(), "a", 1, ""); err != nil || len(l) != 1 || l[0].Status != StatusPending || l[0].ID == "x" {
+	if l, _, err := e.List(t.Context(), "a", 1, ""); err != nil || len(l) != 1 || l[0].Status != StatusPending || l[0].ID == "x" {
 		t.Fatalf("%+v %v", l, err)
 	}
 }
@@ -622,7 +624,7 @@ func TestClientErrors(t *testing.T) {
 	wantCode(t, err, 404, "task_not_found")
 	_, err = c.Enqueue(t.Context(), Task{Tenant: "a", Endpoint: EndpointChat, Payload: json.RawMessage(`nope`)})
 	wantCode(t, err, 400, "invalid_payload")
-	_, err = c.List(t.Context(), "", 0, "")
+	_, _, err = c.List(t.Context(), "", 0, "")
 	wantCode(t, err, 400, "tenant_required")
 	if calls.Load() != n {
 		t.Fatal("an invalid call reached the store")
@@ -696,5 +698,249 @@ func TestDrainCLI(t *testing.T) {
 				t.Fatalf("leaks a credential: %s", all)
 			}
 		})
+	}
+}
+
+// A task whose window is closed waits without losing an attempt, does not hold up the others, and is no sign of an outage.
+func TestDeferredTaskKeepsItsAttempts(t *testing.T) {
+	x := &fakeExec{slots: func(time.Time, bool) int { return 1 }}
+	e := newEnv(t, x)
+	opens := e.clock.Now().Add(6 * time.Hour)
+	var deferred atomic.Int64
+	x.run = func(_ context.Context, task Task, _ bool) (Outcome, error) {
+		if strings.Contains(string(task.Payload), "later") && e.clock.Now().Before(opens) {
+			deferred.Add(1)
+			return Outcome{NotBefore: opens}, nil
+		}
+		return ok200(), nil
+	}
+	var ids []string
+	for range 2 * outageStreak {
+		ids = append(ids, e.add(t, "later"))
+	}
+	now := e.add(t, "now")
+	r, err := e.Drain(t.Context(), false, false)
+	if err != nil || r.State != DrainStarted {
+		t.Fatalf("%+v %v", r, err)
+	}
+	until(t, func() bool { return e.task(t, now).Status == StatusCompleted })
+	for _, id := range ids {
+		if got := e.task(t, id); got.Status != StatusPending || got.Attempts != 0 || got.Error != "" {
+			t.Fatalf("%+v", got)
+		}
+	}
+	if n := deferred.Load(); n != int64(len(ids)) {
+		t.Errorf("%d executions of %d closed tasks", n, len(ids))
+	}
+	e.clock.Set(opens)
+	if r := e.drainWait(t, false); r.Pending != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if got := e.task(t, ids[0]); got.Status != StatusCompleted || got.Attempts != 1 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// Forcing an active drain also runs what waits for its window.
+func TestForceJoinsAnActiveDrain(t *testing.T) {
+	x := &fakeExec{}
+	e := newEnv(t, x)
+	x.run = func(_ context.Context, _ Task, force bool) (Outcome, error) {
+		if !force {
+			return Outcome{NotBefore: e.clock.Now().Add(time.Hour)}, nil
+		}
+		return ok200(), nil
+	}
+	id := e.add(t, "x")
+	if _, err := e.Drain(t.Context(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool { return x.calls.Load() == 1 && e.task(t, id).Status == StatusPending })
+	if r := e.drainWait(t, true); r.Pending != 0 || r.Processed != 1 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// With an open circuit nothing is sent: the drain pauses, but the attempts stay.
+func TestOpenCircuitPausesWithoutChargingAttempts(t *testing.T) {
+	x := &fakeExec{slots: func(time.Time, bool) int { return 1 }}
+	e := newEnv(t, x)
+	tried := make(chan string, 100)
+	x.run = func(_ context.Context, task Task, _ bool) (Outcome, error) {
+		tried <- task.ID
+		return Outcome{Status: 503, Error: "backends_unavailable", Retry: true, NotBefore: e.clock.Now().Add(time.Second)}, nil
+	}
+	id := e.add(t, "x")
+	for range 20 {
+		e.add(t, "x")
+	}
+	if _, err := e.Drain(t.Context(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	for range outageStreak {
+		recv(t, tried)
+	}
+	select {
+	case <-tried:
+		t.Fatal("no pause after repeated failures")
+	case <-time.After(50 * time.Millisecond):
+	}
+	for range 2 * MaxAttempts {
+		until(t, func() bool { return e.task(t, id).Status == StatusPending })
+		until(t, func() bool { e.clock.Add(outagePauseMx); return len(tried) > 0 })
+		if got := recv(t, tried); got != id {
+			t.Fatalf("probe with %s, want the oldest task", got)
+		}
+	}
+	until(t, func() bool { got := e.task(t, id); return got.Status == StatusPending && got.Attempts == 0 })
+}
+
+// A task that fails for the last time is as much a sign of an outage as the ones before.
+func TestLastAttemptDoesNotEndTheOutagePause(t *testing.T) {
+	x := &fakeExec{slots: func(time.Time, bool) int { return 1 }}
+	e := newEnv(t, x)
+	e.srv.backoff = time.Nanosecond
+	tried := make(chan struct{}, 100)
+	x.run = func(context.Context, Task, bool) (Outcome, error) {
+		tried <- struct{}{}
+		return Outcome{Status: 502, Retry: true}, nil
+	}
+	for range 20 {
+		e.add(t, "x")
+	}
+	if _, err := e.Drain(t.Context(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	for range outageStreak {
+		recv(t, tried)
+	}
+	select {
+	case <-tried:
+		t.Fatal("no pause")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if st, err := e.Stats(t.Context()); err != nil || st.Failed != 1 {
+		t.Fatalf("%+v %v: the third failure has to be the last attempt of a task", st, err)
+	}
+}
+
+// The process is replaced in the middle of the window: the CronJob will not ask again until tomorrow.
+func TestInterruptedDrainResumesAfterARestart(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		c := newClock()
+		st := newStore(t, c)
+		for range 3 {
+			put(t, st, chat("a", "x", 0))
+		}
+		entered := make(chan struct{}, 8)
+		slots := func(_ time.Time, f bool) int { // only the forced drain finds an open window
+			if f == force {
+				return 1
+			}
+			return 0
+		}
+		hang := &fakeExec{slots: slots, run: func(ctx context.Context, _ Task, _ bool) (Outcome, error) {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return Outcome{}, ctx.Err()
+		}}
+		start := func(x *fakeExec) *Server { return NewServer(ServerOptions{Store: st, Executor: x, Now: c.Now}) }
+		first := start(hang)
+		first.grace = time.Millisecond
+		if r, err := first.drain(t.Context(), force, false); err != nil || r.State != DrainStarted {
+			t.Fatal(r, err)
+		}
+		recv(t, entered)
+		first.Close()
+
+		exec := &fakeExec{slots: slots}
+		second := start(exec)
+		until(t, func() bool { n, _ := st.pending(t.Context()); return n == 0 })
+		until(t, func() bool { m, err := st.drainMark(t.Context()); return err == nil && m == drainNone })
+		second.Close()
+		if n := exec.calls.Load(); n != 3 {
+			t.Errorf("force %v: %d executions of 3 tasks", force, n)
+		}
+
+		// A drain that ended by itself is not resumed.
+		put(t, st, chat("a", "x", 0))
+		idle := &fakeExec{slots: slots}
+		third := start(idle)
+		third.Close()
+		if n := idle.calls.Load(); n != 0 {
+			t.Errorf("force %v: a finished drain was resumed", force)
+		}
+	}
+}
+
+func until(t *testing.T, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(20 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("timeout")
+		}
+	}
+}
+
+func TestNoHTMLAnswers(t *testing.T) {
+	e := newEnv(t, &fakeExec{})
+	hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, p := range []string{"//healthz", "/./healthz", "/internal", "/internal//stats", "/nope"} {
+		resp, err := hc.Get(e.http.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 404 || strings.Contains(resp.Header.Get("Content-Type"), "html") || strings.Contains(string(raw), "<") {
+			t.Errorf("%s: %d %s %q", p, resp.StatusCode, resp.Header.Get("Content-Type"), raw)
+		}
+	}
+}
+
+// deadlineConn records the last read deadline of the server side of a connection.
+type deadlineConn struct {
+	net.Conn
+	last *atomic.Pointer[time.Time]
+}
+
+func (c deadlineConn) SetReadDeadline(t time.Time) error {
+	c.last.Store(&t)
+	return c.Conn.SetReadDeadline(t)
+}
+
+type deadlineListener struct {
+	net.Listener
+	last atomic.Pointer[time.Time]
+}
+
+func (l *deadlineListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return deadlineConn{c, &l.last}, nil
+}
+
+// A caller without a key announces a body and never sends it: the connection must not stay for ever.
+func TestUnreadBodyHasADeadline(t *testing.T) {
+	e := newEnv(t, &fakeExec{}, "key")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &deadlineListener{Listener: ln}
+	hs := &http.Server{Handler: e.srv.Handler()}
+	go func() { _ = hs.Serve(l) }()
+	defer hs.Close()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprint(c, "POST /internal/tasks HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n")
+	until(t, func() bool { d := l.last.Load(); return d != nil && !d.IsZero() })
+	if d := time.Until(*l.last.Load()); d > transferTime {
+		t.Errorf("deadline in %s", d)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -56,6 +57,8 @@ type scope struct {
 // group collects the user texts of one request, to score them together.
 type group struct {
 	texts    []string
+	views    []string // the same texts without their escapes
+	escaped  bool     // some view differs from its text
 	identity bool
 }
 
@@ -86,6 +89,9 @@ func (e *Engine) Inspect(body map[string]any, ep Endpoint) *Inspection {
 	for _, g := range w.groups {
 		if len(g.texts) > 1 || g.identity { // the identity may come from a key or a number
 			w.sc.scan(g.identity, g.texts...)
+			if g.escaped {
+				w.sc.scan(g.identity, g.views...)
+			}
 		}
 	}
 	in.Art9Score, in.Art9Categories = e.categories(w.sc.best)
@@ -188,7 +194,8 @@ func (w *walker) key(k string, c scope) string {
 	if c.free {
 		return w.plain(k, c)
 	}
-	return w.replace(k, DetectPII(k), c)
+	fs, _, _ := w.find(k, c)
+	return w.replace(k, fs)
 }
 
 func (w *walker) walk(v any, key string, c scope) any {
@@ -219,7 +226,8 @@ func (w *walker) walk(v any, key string, c scope) any {
 		})
 	}
 	if s, ok := number(v); ok && (c.free || c.batch && !c.system && !numericParams[key]) {
-		if r := w.replace(s, DetectPII(s), c); r != s {
+		fs, _, _ := w.find(s, c)
+		if r := w.replace(s, fs); r != s {
 			return r
 		}
 	}
@@ -322,22 +330,30 @@ func countNodes(v any) int {
 
 func (w *walker) text(s, key string, c scope) string {
 	if mime, payload, ok := dataURI(s); ok {
-		enc := codec(payload)
-		if enc == nil {
-			return w.plain(s, c)
+		if out, ok := w.payload(payload, textual(mime), c); ok {
+			return s[:len(s)-len(payload)] + out
 		}
-		out := w.encoded(payload, enc, textual(mime), c)
-		if out == payload && len(payload) < minMedia {
-			return w.plain(s, c)
-		}
-		return s[:len(s)-len(payload)] + out
-	}
-	if mediaKeys[key] && len(s) >= minMedia {
-		if enc := codec(s); enc != nil {
-			return w.encoded(s, enc, false, c)
+	} else if mediaKeys[key] {
+		if out, ok := w.payload(s, false, c); ok {
+			return out
 		}
 	}
 	return w.plain(s, c)
+}
+
+// payload inspects base64. ok is false when the letters themselves must be read as text: they are not base64, or they may only
+// look like it because they are few or have line breaks.
+func (w *walker) payload(s string, isText bool, c scope) (out string, ok bool) {
+	p, _ := unescape(s, nil)                                          // "=" is "%3D" in a URL
+	p = strings.ReplaceAll(strings.ReplaceAll(p, "\n", ""), "\r", "") // encoders for files and mail wrap the lines
+	enc := codec(p)
+	if enc == nil {
+		return s, false
+	}
+	if out := w.encoded(p, enc, isText, c); out != p {
+		return out, true
+	}
+	return s, p == s && len(s) >= minMedia
 }
 
 // encoded inspects a base64 payload when its content is text, whatever its label says. Media is returned as it is.
@@ -414,24 +430,34 @@ func (w *walker) plain(s string, c scope) string {
 	if s == "" {
 		return s
 	}
-	fs := DetectPII(s)
-	w.sc.scan(hasIdentity(fs), s)
+	fs, views, id := w.find(s, c)
+	for _, v := range views {
+		w.sc.scan(id, v)
+	}
 	if !c.system {
 		g := &w.groups[len(w.groups)-1]
-		g.texts = append(g.texts, s)
+		g.texts, g.views = append(g.texts, s), append(g.views, views[len(views)-1])
+		g.escaped = g.escaped || len(views) > 1
 	}
-	return w.replace(s, fs, c)
+	return w.replace(s, fs)
 }
 
-func (w *walker) replace(s string, fs []Finding, c scope) string {
+// find looks for PII in one text or key, and notes when a user names somebody. A marker counts as the value it stands for.
+func (w *walker) find(s string, c scope) (fs []Finding, views []string, identity bool) {
+	fs, views = detect(s)
+	identity = hasIdentity(fs) || slices.ContainsFunc(views, hasIdentityMarker)
+	if identity && !c.system {
+		w.groups[len(w.groups)-1].identity = true
+	}
+	return fs, views, identity
+}
+
+func (w *walker) replace(s string, fs []Finding) string {
 	if len(fs) == 0 {
 		return s
 	}
 	for _, f := range fs {
 		w.pii[f.Type]++
-	}
-	if !c.system && hasIdentity(fs) {
-		w.groups[len(w.groups)-1].identity = true
 	}
 	if w.red == nil {
 		return s

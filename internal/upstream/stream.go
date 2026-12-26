@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,8 @@ var (
 	ErrStalled = errors.New("the backend stopped sending")
 	// ErrInterrupted means that the stream ended before the answer was complete.
 	ErrInterrupted = errors.New("the stream was interrupted")
+	// ErrBackend means that the backend reported an error in the middle of a stream. That event was returned before.
+	ErrBackend = errors.New("the backend reported an error")
 
 	errTooLarge = errors.New("event too large")
 	errCut      = errors.New("event cut short")
@@ -45,6 +48,9 @@ type Stream struct {
 	choices map[int]bool
 	err     error // sticky
 
+	auth string // Authorization value sent, to keep it out of the error events
+	mode string // how the backend authenticates
+
 	finished atomic.Bool // every choice has a finish_reason
 	once     sync.Once
 	br       *breaker
@@ -57,8 +63,8 @@ func newStream(body io.ReadCloser, d *deadline, idle time.Duration, cfg config.B
 }
 
 // Next returns the payload of the next `data:` event. It returns io.EOF after [DONE], or when the connection ends after every
-// choice has finished. Other errors match ErrStalled or ErrInterrupted; when the caller's context ended they also match its
-// error. Only the time spent waiting inside Next counts as silence, and comments do not break it. The caller owns the slice.
+// choice has finished. An event with an error is the last one: ErrBackend follows it. Other errors match ErrStalled or
+// ErrInterrupted; when the caller's context ended they also match its error. Only the time spent waiting inside Next counts as silence, and comments do not break it. The caller owns the slice.
 func (s *Stream) Next() ([]byte, error) {
 	if s.first != nil {
 		data := s.first
@@ -75,8 +81,14 @@ func (s *Stream) Next() ([]byte, error) {
 		s.err = s.end()
 		return nil, s.err
 	}
-	s.note(data)
-	return data, nil
+	if status := embeddedError(data); status != 0 {
+		_, v, _ := classify(status, s.mode)
+		s.err = ErrBackend
+		s.release(v, false)
+	} else {
+		s.note(data)
+	}
+	return scrub(s.auth, data), nil
 }
 
 // end classifies the end of the stream and releases it.
@@ -224,13 +236,15 @@ func (s *Stream) readLine() ([]byte, error) {
 	}
 }
 
-// embeddedError returns the status of an error sent as the first event of a 200 stream, or 0. 502 when it names none.
+// embeddedError returns the status of an error sent as an event of a 200 stream, or 0. 502 when it names none. Next to choices an
+// empty error is only a field that a server always sends.
 func embeddedError(data []byte) int {
 	var e struct {
 		Error   json.RawMessage   `json:"error"`
 		Choices []json.RawMessage `json:"choices"`
 	}
-	if json.Unmarshal(data, &e) != nil || len(e.Error) == 0 || string(e.Error) == "null" || len(e.Choices) > 0 {
+	if json.Unmarshal(data, &e) != nil || !present(e.Error) ||
+		(len(e.Choices) > 0 && slices.Contains([]string{`""`, "{}", "[]", "false"}, string(e.Error))) {
 		return 0
 	}
 	var d struct {

@@ -37,6 +37,7 @@ func (c *client) read(e map[string]any) {
 					Function struct{ Name, Arguments string }
 					Custom   struct{ Input string }
 				} `json:"tool_calls"`
+				FunctionCall struct{ Name, Arguments string } `json:"function_call"`
 			}
 		}
 	}
@@ -53,6 +54,8 @@ func (c *client) read(e map[string]any) {
 		add("refusal", ch.Delta.Refusal)
 		add("reasoning", ch.Delta.Reasoning)
 		add("reasoning_content", ch.Delta.ReasoningContent)
+		add("legacy name", ch.Delta.FunctionCall.Name)
+		add("legacy args", ch.Delta.FunctionCall.Arguments)
 		for _, tc := range ch.Delta.ToolCalls {
 			add(fmt.Sprint("name", tc.Index), tc.Function.Name)
 			add(fmt.Sprint("args", tc.Index), tc.Function.Arguments)
@@ -199,6 +202,27 @@ func TestStreamFinishReleasesInTheSameEvent(t *testing.T) {
 	rest := s.Flush()
 	if len(rest) != 1 || string(oai.Encode(rest[0]["choices"])) != `[{"delta":{"content":"["},"finish_reason":null,"index":1}]` {
 		t.Fatalf("%v", rest)
+	}
+}
+
+// Older clients send "functions" and get delta.function_call.
+func TestStreamLegacyFunctionCall(t *testing.T) {
+	r := streamRedactor()
+	r.Map["[PII:SECRET_KEY_1]"] = "mail"
+	events := []string{
+		`{"choices":[{"index":0,"delta":{"function_call":{"name":"[PII:SECRET_KEY_1]","arguments":""}}}]}`,
+		`{"choices":[{"index":0,"delta":{"function_call":{"arguments":"{\"to\":\"[PII:EM"}}}]}`,
+		`{"choices":[{"index":0,"delta":{"function_call":{"arguments":"AIL_1]\"}"},"content":"[PII:"}}]}`,
+		`{"choices":[{"index":0,"delta":{"function_call":{"arguments":" [PII:"},"tool_calls":[{"index":0,"function":{"arguments":"[PI"}}]}}]}`,
+	}
+	want := map[string]string{"0.legacy name": "mail", "0.legacy args": `{"to":"a\"n\\a@example.com"} [PII:`, "0.content": "[PII:", "0.args0": "[PI"}
+	if got, _ := replay(t, r, events...); !reflect.DeepEqual(got, want) { // released by Flush
+		t.Errorf("%q", got)
+	}
+	for _, last := range []string{`{"choices":[{"index":0,"finish_reason":"function_call"}]}`, `{"choices":[{"index":0,"delta":{"function_call":{"arguments":""}},"finish_reason":"function_call"}]}`} {
+		if got, flushed := replay(t, r, append(events[:4:4], last)...); !reflect.DeepEqual(got, want) || len(flushed) != 0 {
+			t.Errorf("%q, flushed %v", got, flushed)
+		}
 	}
 }
 

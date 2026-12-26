@@ -36,6 +36,8 @@ type TextLoop struct {
 	window  [windowSentences]sentence
 	n       int
 	fenced  bool
+	midLine bool // the last sentence did not end its line
+	item    bool // the current line is an item of a list
 	reason  string
 }
 
@@ -123,7 +125,12 @@ func sentenceEnd(b []byte, from int) (end, next int) {
 }
 
 func (l *TextLoop) sentence(raw []byte) {
+	endsLine := bytes.HasSuffix(raw, []byte("\n"))
 	raw = bytes.TrimSpace(raw)
+	if !l.midLine {
+		raw, l.item = listItem(raw)
+	}
+	l.midLine = !endsLine
 	if bytes.HasPrefix(raw, []byte("```")) {
 		if bytes.Count(raw, []byte("```"))%2 == 1 {
 			l.fenced = !l.fenced
@@ -133,7 +140,7 @@ func (l *TextLoop) sentence(raw []byte) {
 	if l.fenced || len(raw) < minSentence {
 		return
 	}
-	s := normalize(raw)
+	s := normalize(raw, l.item)
 	if s.runes < minSentence {
 		return
 	}
@@ -165,9 +172,24 @@ func (l *TextLoop) sentence(raw []byte) {
 	}
 }
 
-// normalize hashes the comparable form of a sentence: lower case, without Markdown marks, single blanks and every number as 0,
-// so that a counter does not hide a cycle. Rows of data (JSON, tables, mostly digits) keep their numbers: there they are the content.
-func normalize(raw []byte) sentence {
+// listItem tells whether a line starts with a bullet or an ordinal, and returns the line without it.
+func listItem(line []byte) (rest []byte, ok bool) {
+	for _, bullet := range []string{"- ", "* ", "+ ", "• "} {
+		if rest, ok = bytes.CutPrefix(line, []byte(bullet)); ok {
+			return rest, true
+		}
+	}
+	rest = bytes.TrimLeft(line, "0123456789")
+	if len(rest) == len(line) || len(rest) == 0 || rest[0] != '.' && rest[0] != ')' || len(rest) > 1 && rest[1] != ' ' {
+		return line, false
+	}
+	return rest[1:], true
+}
+
+// normalize hashes the comparable form of a sentence: lower case, without Markdown marks, single blanks and every number that
+// stands alone as 0, so that a counter does not hide a cycle. A number inside a name (node-7, [PII:EMAIL_7]) tells one thing from
+// another and stays. So do all the numbers of data (list items, JSON, tables, mostly digits): there they are the content.
+func normalize(raw []byte, item bool) sentence {
 	letters, digits := 0, 0
 	for _, c := range raw {
 		switch {
@@ -177,16 +199,24 @@ func normalize(raw []byte) sentence {
 			letters++
 		}
 	}
-	data := digits >= letters || strings.IndexByte("\"{[|<", raw[0]) >= 0
+	data := item || digits >= letters || strings.IndexByte("\"{[|<", raw[0]) >= 0
 	s := sentence{hash: 14695981039346656037} // FNV-1a
 	add := func(r rune) {
 		s.hash = (s.hash ^ uint64(r)) * 1099511628211
 		s.runes++
 	}
-	blank, number := false, false
+	blank, number, name := false, false, false
 	for i := 0; i < len(raw); {
 		r, w := utf8.DecodeRune(raw[i:])
 		i += w
+		inName := name
+		switch {
+		case strings.ContainsRune("-_./", r): // joins the parts of a name
+		case r >= 0x2E80: // written without blanks: "第3次" is a counter
+			name = false
+		default:
+			name = unicode.IsLetter(r) || unicode.IsDigit(r)
+		}
 		if unicode.IsSpace(r) || strings.ContainsRune("`*_>#~", r) {
 			blank, number = true, false
 			continue
@@ -195,7 +225,7 @@ func normalize(raw []byte) sentence {
 			add(' ')
 		}
 		blank = false
-		if r >= '0' && r <= '9' && !data {
+		if r >= '0' && r <= '9' && !data && (number || !inName) {
 			if !number {
 				add('0')
 			}

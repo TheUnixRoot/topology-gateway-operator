@@ -42,12 +42,12 @@ type Pool struct {
 	maxResponse int64
 
 	mu       sync.Mutex
-	breakers map[breakerKey]*breaker
+	breakers map[breakerKey]*circuits
 }
 
 // NewPool returns an empty pool.
 func NewPool(o PoolOptions) *Pool {
-	p := &Pool{now: o.Now, onBreaker: o.OnBreaker, timeout: o.Timeout, maxResponse: o.MaxResponseBytes, breakers: map[breakerKey]*breaker{}}
+	p := &Pool{now: o.Now, onBreaker: o.OnBreaker, timeout: o.Timeout, maxResponse: o.MaxResponseBytes, breakers: map[breakerKey]*circuits{}}
 	if p.now == nil {
 		p.now = time.Now
 	}
@@ -100,7 +100,8 @@ func configuredTimeout(b *config.Backend, capability string) time.Duration {
 // Snapshot returns the client of one configuration. Breakers of backends that are not in it any more are dropped. The
 // configuration must not change afterwards.
 func (p *Pool) Snapshot(l *config.Loaded) *Client {
-	c := &Client{pool: p, cfg: l.Config, tokens: make(map[string]string, len(l.Tokens)), breakers: make(map[string]*breaker, len(l.Config.Backends))}
+	c := &Client{pool: p, cfg: l.Config, tokens: make(map[string]string, len(l.Tokens)), breakers: make(map[string]*circuits, len(l.Config.Backends)),
+		foreign: l.Config.ForeignPassthrough()}
 	for k, v := range l.Tokens {
 		if v != "" && validHeaderValue(v) {
 			c.tokens[k] = v
@@ -108,13 +109,13 @@ func (p *Pool) Snapshot(l *config.Loaded) *Client {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	keep := make(map[breakerKey]*breaker, len(l.Config.Backends))
+	keep := make(map[breakerKey]*circuits, len(l.Config.Backends))
 	for i := range l.Config.Backends {
 		b := &l.Config.Backends[i]
 		k := breakerKey{b.Name, b.BaseURL}
 		br := p.breakers[k]
 		if br == nil {
-			br = newBreaker(b.Name, p.now, p.onBreaker)
+			br = newCircuits(b.Name, p.now, p.onBreaker)
 		}
 		keep[k] = br
 		c.breakers[b.Name] = br
@@ -123,7 +124,7 @@ func (p *Pool) Snapshot(l *config.Loaded) *Client {
 	p.breakers = keep
 	for k, br := range old {
 		if keep[k] == nil {
-			br.retire()
+			br.main.retire()
 		}
 	}
 	return c

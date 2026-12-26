@@ -390,3 +390,22 @@ func TestServeSSEDropsAClientThatStopsReading(t *testing.T) {
 		}
 	})
 }
+
+// The writes to a HEAD response never fail, so the handler would stay after the client left.
+func TestServeSSEAnswersHeadAtOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b, w, done := NewBus(4), httptest.NewRecorder(), make(chan struct{})
+	go func() {
+		defer close(done)
+		b.ServeSSE(w, httptest.NewRequest(http.MethodHead, "/", nil).WithContext(ctx), time.Hour)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HEAD keeps the handler, its connection and a subscription")
+	}
+	if ct := w.Header().Get("Content-Type"); w.Code != 200 || ct != "text/event-stream" || w.Body.Len() != 0 {
+		t.Errorf("%d %q %q", w.Code, ct, w.Body)
+	}
+}

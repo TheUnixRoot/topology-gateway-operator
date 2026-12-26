@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
@@ -425,12 +427,13 @@ func TestGracefulShutdown(t *testing.T) {
 
 func TestProviderBatches(t *testing.T) {
 	m := newMock(t, "cloud")
+	newBatchAPI(m)
 	r := start(t, func(c *config.GatewayConfig) { c.Endpoints.Batch.Enabled = true }, backend(m))
 	res := r.post("/v1/batches", map[string]any{"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
 	if res.status != 200 || res.json["id"] != "cloud~batch_1" {
 		t.Fatalf("%d %s", res.status, res.raw)
 	}
-	if got := r.get("/v1/batches/cloud~batch_1"); got.status != 200 || got.json["status"] != "completed" {
+	if got := r.get("/v1/batches/cloud~batch_1"); got.status != 200 || got.json["status"] != "validating" {
 		t.Errorf("%d %s", got.status, got.raw)
 	}
 	if got := r.post("/v1/batches/cloud~batch_1/cancel", nil); got.status != 200 {
@@ -510,5 +513,392 @@ func TestDomainAdapter(t *testing.T) {
 	}
 	if l := do(t, "GET", r.admin.URL+"/api/v1/loras", nil); !strings.Contains(l.raw, `"fallbacks":2`) {
 		t.Errorf("counters: %s", l.raw)
+	}
+}
+
+func TestLongTextIsRoutedByBothEnds(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat", "decision"))
+	logs := strings.Repeat("2026-01-01 info request served fine\n", 1000)
+	ask := func(state any, instructions string) map[string]any {
+		return map[string]any{"state": state, "questions": map[string]any{"q": map[string]any{"type": "noul", "instructions": instructions}}}
+	}
+	for name, tc := range map[string]struct {
+		path string
+		body any
+	}{
+		"question after the log":           {"/v1/chat/completions", chat(logs + "\nWhy does my kubernetes cluster print this?")},
+		"question before the log":          {"/v1/chat/completions", chat("Why does my kubernetes cluster print this?\n" + logs)},
+		"instructions after a long state":  {"/v1/systemone", ask(logs, "Is the kubernetes cluster down?")},
+		"end of a long state":              {"/v1/systemone", ask([]any{logs, "the kubernetes cluster is down"}, "Is it urgent?")},
+		"end of a state, long instruction": {"/v1/systemone", ask([]any{logs, "the kubernetes cluster is down"}, logs)},
+	} {
+		if res := r.post(tc.path, tc.body); res.header.Get("X-Topology-Domain") != "infra" || res.header.Get("X-Topology-Cards") != "runbook" {
+			t.Errorf("%s: %d, domain %q cards %q", name, res.status, res.header.Get("X-Topology-Domain"), res.header.Get("X-Topology-Cards"))
+		}
+	}
+	for _, s := range []string{strings.Repeat("a", maxRoutingText), strings.Repeat("ñ", maxRoutingText), strings.Repeat("€", 5*maxRoutingText)} {
+		if got := bothEnds(s, maxRoutingText); len(got) > maxRoutingText || !utf8.ValidString(got) || len(s) <= maxRoutingText && got != s {
+			t.Errorf("%d bytes became %d, valid %v", len(s), len(got), utf8.ValidString(got))
+		}
+	}
+}
+
+func TestTierIsTheOneOfTheBackend(t *testing.T) {
+	small, big, spare := newMock(t, "small"), newMock(t, "big"), newMock(t, "spare")
+	s, b, x := backend(small, "chat"), backend(big, "chat"), backend(spare, "chat")
+	s.Tier, b.Tier, b.Models.Chat, x.Tier = "s", "xl", "big-model", "xl"
+	xlCard := func(c *config.GatewayConfig) { c.Cards[0].Tiers = []string{"xl"} }
+	check := func(t *testing.T, res reply, backend, tier, cards string) {
+		t.Helper()
+		if h := res.header; h.Get("X-Topology-Backend") != backend || h.Get("X-Topology-Tier") != tier || h.Get("X-Topology-Cards") != cards {
+			t.Errorf("backend %q tier %q cards %q, want %q %q %q", h.Get("X-Topology-Backend"), h.Get("X-Topology-Tier"), h.Get("X-Topology-Cards"), backend, tier, cards)
+		}
+	}
+	t.Run("model named by the client", func(t *testing.T) {
+		r := start(t, xlCard, s, b, x)
+		check(t, r.post("/v1/chat/completions", chat("kubernetes", "model", "big-model")), "big", "xl", "runbook")
+		check(t, r.post("/v1/chat/completions", chat("kubernetes", "model", "topology-s")), "small", "s", "")
+		if p := r.post("/v1/chat/routing-preview", chat("kubernetes", "model", "big-model")); p.json["tierReason"] != "pinned_model" {
+			t.Errorf("reason %v", p.json["tierReason"])
+		}
+		big.on(func(w writer, _ *request, _ map[string]any) bool { w.WriteHeader(500); return true })
+		check(t, r.post("/v1/chat/completions", chat("kubernetes", "model", "big-model")), "spare", "xl", "runbook")
+	})
+	t.Run("no backend of the wanted tier", func(t *testing.T) {
+		r := start(t, xlCard, x)
+		check(t, r.post("/v1/chat/completions", chat("kubernetes")), "spare", "xl", "runbook")
+	})
+}
+
+func TestImplicitConversations(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat"))
+	user := func(s string) any { return map[string]any{"role": "user", "content": s} }
+	assistant := func(s string) any { return map[string]any{"role": "assistant", "content": s} }
+	domain := func(msgs ...any) string {
+		t.Helper()
+		return r.post("/v1/chat/completions", map[string]any{"messages": msgs}, "Authorization", "Bearer app-key").header.Get("X-Topology-Domain")
+	}
+	system := func(s string) any { return map[string]any{"role": "system", "content": s} }
+	// One user goes from a greeting to a domain; the others open with the same words.
+	if d := domain(user("hello"), assistant("Hi!"), user("my kubernetes cluster is down")); d != "infra" {
+		t.Fatalf("domain %q", d)
+	}
+	if d := domain(user("hello"), assistant("Hi!"), user("my kubernetes cluster is down"), assistant("Since when?"), user("since monday")); d != "infra" {
+		t.Errorf("the conversation lost its domain: %q", d)
+	}
+	for name, msgs := range map[string][]any{
+		"first turn":      {user("hello")},
+		"another answer":  {user("hello"), assistant("Good morning!"), user("since monday")},
+		"another prompt":  {system("You sell shoes."), user("hello"), assistant("Hi!"), user("since monday")},
+		"two user turns":  {user("hello"), user("anybody there?")},
+		"another opening": {user("hello"), user("anybody there?"), assistant("Hi!"), user("since monday")},
+	} {
+		if d := domain(msgs...); d != "general" {
+			t.Errorf("%s: got the domain %q of somebody else", name, d)
+		}
+	}
+	// What the first turn decided holds on the second one, also when the client moves its cache marks.
+	domain(user("my kubernetes cluster is down"))
+	marked := map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "my kubernetes cluster is down", "cache_control": map[string]any{"type": "ephemeral"}}}}
+	if d := domain(marked, assistant("Since when?"), user("since monday")); d != "infra" {
+		t.Errorf("the second turn lost the domain: %q", d)
+	}
+}
+
+// coder is a request of a coding agent, which keeps the highest tier it reached.
+func coder(text string, history ...any) map[string]any {
+	tool := func(name string) any {
+		return map[string]any{"type": "function", "function": map[string]any{"name": name}}
+	}
+	return map[string]any{"messages": append(history, map[string]any{"role": "user", "content": text}), "tools": []any{tool("edit_file"), tool("read_file")}}
+}
+
+func TestImplicitConversationsDoNotShareTheTier(t *testing.T) {
+	small, big := newMock(t, "small"), newMock(t, "big")
+	s, b := backend(small, "chat"), backend(big, "chat")
+	s.Tier, b.Tier, b.Models.Chat = "base", "xl", "big-model"
+	r := start(t, nil, s, b)
+	tier := func(body map[string]any, model string, h ...string) string {
+		body["model"] = model
+		return r.post("/v1/chat/completions", body, h...).header.Get("X-Topology-Tier")
+	}
+	if got := tier(coder("hi"), "big-model"); got != "xl" {
+		t.Fatalf("tier %q", got)
+	}
+	if got := tier(coder("hi"), ""); got != "base" {
+		t.Errorf("a new conversation starts at %q", got)
+	}
+	if got := tier(coder("go on", map[string]any{"role": "user", "content": "hi"}, map[string]any{"role": "assistant", "content": "Hi!"}), ""); got != "xl" {
+		t.Errorf("the second turn dropped to %q", got)
+	}
+	// A preview shows the tier but does not remember it.
+	body := coder("hi")
+	body["model"] = "big-model"
+	if p := r.post("/v1/chat/routing-preview", body, "X-Session-Id", "s1"); p.json["tier"] != "xl" || p.json["agentic"] != true {
+		t.Fatalf("preview %s", p.raw)
+	}
+	if got := tier(coder("hi"), "", "X-Session-Id", "s1"); got != "base" {
+		t.Errorf("the preview raised the live conversation to %q", got)
+	}
+}
+
+func TestCostCapCountsTheInjectedPrompt(t *testing.T) {
+	m := newMock(t, "cloud")
+	b := backend(m, "chat")
+	b.Pricing = config.Pricing{InputPer1M: 10, OutputPer1M: 10}
+	long := strings.Repeat("Follow the runbook. ", 1000) // 5000 tokens, $0.05
+	for name, edit := range map[string]func(*config.GatewayConfig){
+		"domain prompt": func(c *config.GatewayConfig) { c.Domains[0].SystemPrompt = long },
+		"identity":      func(c *config.GatewayConfig) { c.Routing.SystemIdentityPrompt = long },
+		"card": func(c *config.GatewayConfig) {
+			c.Routing.MaxCardTokensPerRequest, c.Cards[0].MaxTokens, c.Cards[0].Content = 5000, 5000, long
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m.forget()
+			r := start(t, func(c *config.GatewayConfig) { c.Policy.FinOps.MaxReqCostUSD = 0.01; edit(c) }, b)
+			for _, path := range []string{"/v1/chat/completions", "/v1/chat/routing-preview"} {
+				res := r.post(path, chat("kubernetes", "max_tokens", 1))
+				if res.status != 429 || res.code() != "request_cost_exceeded" || res.header.Get("X-Topology-Guard-Action") != "BLOCK_COST" {
+					t.Errorf("%s: %d %s", path, res.status, res.raw)
+				}
+			}
+			if len(m.seen("")) != 0 {
+				t.Error("the request went out over the cap")
+			}
+			r.cfg.Policy.FailMode = "audit"
+			r.write(r.cfg)
+			if _, err := r.srv.Reload(); err != nil {
+				t.Fatal(err)
+			}
+			before := r.srv.metrics.Totals().GuardRule["audit_max_req_cost_usd"]
+			if res := r.post("/v1/chat/completions", chat("kubernetes", "max_tokens", 5000)); res.status != 200 || res.header.Get("X-Topology-Guard-Action") != "AUDIT_COST" {
+				t.Errorf("audit: %d %v", res.status, res.header)
+			}
+			if n := r.srv.metrics.Totals().GuardRule["audit_max_req_cost_usd"] - before; n != 1 {
+				t.Errorf("one request counted %d times", n)
+			}
+		})
+	}
+}
+
+func TestDryRunLeavesNoTrace(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat"))
+	r.post("/v1/chat/routing-preview", chat("kubernetes"), "X-Session-Id", "s1")
+	r.post("/v1/chat/completions", chat("kubernetes"), "X-Session-Id", "s1", "X-Dry-Run", "true")
+	if a := do(t, "GET", r.admin.URL+"/api/v1/cards", nil); !strings.Contains(a.raw, `"activations":0`) {
+		t.Errorf("a preview counted as an activation: %s", a.raw)
+	}
+	if d := r.post("/v1/chat/completions", chat("good morning"), "X-Session-Id", "s1").header.Get("X-Topology-Domain"); d != "general" {
+		t.Errorf("the preview pinned the live conversation to %q", d)
+	}
+	// It still shows what a live request would get.
+	r.post("/v1/chat/completions", chat("kubernetes"), "X-Session-Id", "s2")
+	if p := r.post("/v1/chat/routing-preview", chat("good morning"), "X-Session-Id", "s2"); p.json["domain"] != "infra" || p.json["pinned"] != true {
+		t.Errorf("preview of a pinned conversation: %s", p.raw)
+	}
+}
+
+func TestModelsFollowTheEndpoints(t *testing.T) {
+	m := newMock(t, "cloud")
+	for name, tc := range map[string]struct {
+		off  func(*config.Endpoints)
+		gone []string
+	}{
+		"systemone": {func(e *config.Endpoints) { e.SystemOne = false }, []string{"topology-systemone", `"decision"`}},
+		"images":    {func(e *config.Endpoints) { e.Images = false }, []string{"topology-diffusion", `"diffusion"`}},
+		"chat":      {func(e *config.Endpoints) { e.Chat = false }, []string{"topology-auto", "topology-base", `"chat"`, `"vision"`}},
+		"batch":     {func(e *config.Endpoints) { e.Batch.Enabled = false }, []string{`"batch"`}},
+	} {
+		all := []string{"topology-auto", "topology-base", "topology-systemone", "topology-diffusion", `"chat"`, `"vision"`, `"decision"`, `"diffusion"`, `"batch"`}
+		res := start(t, func(c *config.GatewayConfig) { c.Endpoints.Batch.Enabled = true; tc.off(&c.Endpoints) }, backend(m)).get("/v1/models")
+		for _, x := range all {
+			if strings.Contains(res.raw, x) == slices.Contains(tc.gone, x) {
+				t.Errorf("without %s: %s in %s", name, x, res.raw)
+			}
+		}
+	}
+}
+
+func TestRejectedCallsCostNothing(t *testing.T) {
+	m := newMock(t, "cloud")
+	b := backend(m, "decision")
+	b.Pricing.DecisionPer1KCalls = 1000
+	r := start(t, func(c *config.GatewayConfig) { c.Policy.FinOps.MaxReqCostUSD = 0 }, b)
+	cost := func() bool {
+		return strings.Contains(do(t, "GET", r.admin.URL+"/metrics", nil).raw, "\ntopology_gateway_cost_usd_total{")
+	}
+	m.on(func(w writer, _ *request, _ map[string]any) bool {
+		oai.WriteJSON(w, 400, map[string]any{"error": map[string]any{"message": "bad"}})
+		return true
+	})
+	if res := r.post("/v1/systemone", decision("x")); res.status != 400 || cost() {
+		t.Errorf("status %d, charged %v", res.status, cost())
+	}
+	m.on(nil)
+	if res := r.post("/v1/systemone", decision("x")); res.status != 200 || !cost() {
+		t.Errorf("status %d, charged %v", res.status, cost())
+	}
+}
+
+func TestEffectiveModeIsWhatRequestsGet(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m))
+	n := 0
+	check := func(want string) {
+		t.Helper()
+		n++
+		got := r.post("/v1/chat/completions", chat(fmt.Sprint("kubernetes ", n))).header.Get("X-Topology-Routing-Mode")
+		st := do(t, "GET", r.admin.URL+"/api/v1/status", nil).json["routing"].(map[string]any)
+		if got != want || st["effectiveMode"] != want || st["embeddingBackend"] != "cloud" {
+			t.Errorf("requests are routed %q, status says %v, want %q", got, st, want)
+		}
+	}
+	check("lexical") // no centroids yet
+	if err := r.srv.snap.Load().router.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	check("semantic")
+	m.on(func(w writer, q *request, _ map[string]any) bool {
+		if q.URL.Path != "/v1/embeddings" {
+			return false
+		}
+		w.WriteHeader(500)
+		return true
+	})
+	check("lexical")
+}
+
+func TestStreamFlagOnJSONEndpoints(t *testing.T) {
+	m, second := newMock(t, "cloud"), newMock(t, "second")
+	r := start(t, nil, backend(m), backend(second))
+	for _, x := range []*mock{m, second} {
+		x.on(func(w writer, _ *request, body map[string]any) bool {
+			if body["stream"] == nil && body["stream_options"] == nil {
+				return false
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: image_generation.completed\ndata: {\"b64_json\":\"aGk=\"}\n\n")
+			return true
+		})
+	}
+	one := decision("x")
+	one["stream"], one["stream_options"] = true, map[string]any{}
+	for path, body := range map[string]any{"/v1/images/generations": map[string]any{"prompt": "a cat", "stream": true}, "/v1/systemone": one} {
+		m.forget()
+		second.forget()
+		if res := r.post(path, body); res.status != 200 || len(m.seen(path))+len(second.seen(path)) != 1 {
+			t.Errorf("%s: status %d after %d calls: %s", path, res.status, len(m.seen(path))+len(second.seen(path)), res.raw)
+		}
+	}
+	for _, v := range []any{"true", 1, []any{}} {
+		m.forget()
+		if res := r.post("/v1/chat/completions", chat("hi", "stream", v)); res.status != 400 || res.code() != "invalid_stream" || len(m.seen("/v1/chat")) != 0 {
+			t.Errorf("stream %v: %d %s", v, res.status, res.raw)
+		}
+	}
+	if res := r.post("/v1/chat/completions", chat("hi", "stream", nil)); res.status != 200 {
+		t.Errorf("stream null: %d %s", res.status, res.raw)
+	}
+}
+
+func TestStreamedJSONDocumentIsNotCut(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat"))
+	row := "[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"
+	for name, doc := range map[string]string{
+		"rows of a matrix": "{\"matrix\": [\n" + strings.Repeat("  "+row+",\n", 15) + "  " + row + "\n]}",
+		"equal records":    `{"seats":[` + strings.Repeat(`{"holder":null,"status":"assigned","price":25,"class":"economy"},`, 60) + `{}]}`,
+	} {
+		m.on(func(w writer, _ *request, _ map[string]any) bool { streamEcho(w, doc, 8); return true })
+		for _, kind := range []string{"json_object", "json_schema"} {
+			res := r.post("/v1/chat/completions", chat("as JSON", "stream", true, "response_format", map[string]any{"type": kind}))
+			if content, _, evs, _ := sse(t, res.raw); content != doc {
+				t.Errorf("%s, %s: %d of %d bytes, last event %v", name, kind, len(content), len(doc), evs[len(evs)-1])
+			}
+		}
+	}
+	// The reasoning before the document is still watched.
+	m.on(func(w writer, _ *request, _ map[string]any) bool {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for range 200 {
+			fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"reasoning_content":"I will now check the cluster state once more. "}}]}`+"\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		return true
+	})
+	res := r.post("/v1/chat/completions", chat("as JSON", "stream", true, "response_format", map[string]any{"type": "json_object"}))
+	if _, _, evs, _ := sse(t, res.raw); evs[len(evs)-1]["topology_notice"] == nil {
+		t.Errorf("%d events, last %v", len(evs), evs[len(evs)-1])
+	}
+}
+
+func TestTextLoopFinishesEveryOpenChoice(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat"))
+	m.on(func(w writer, _ *request, _ map[string]any) bool {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"length"},{"index":2,"delta":{"content":"b"},"finish_reason":null}]}`+"\n\n")
+		for range 200 {
+			fmt.Fprint(w, `data: {"choices":[{"index":1,"delta":{"content":"I will now check the cluster state once more. "}}]}`+"\n\n")
+		}
+		return true
+	})
+	res := r.post("/v1/chat/completions", chat("go", "stream", true, "n", 3))
+	_, _, evs, done := sse(t, res.raw)
+	finished := map[string]any{}
+	for _, e := range evs {
+		for _, c := range e["choices"].([]any) {
+			if c := c.(map[string]any); c["finish_reason"] != nil {
+				if i := fmt.Sprint(c["index"]); finished[i] != nil {
+					t.Errorf("choice %s finished twice", i)
+				} else {
+					finished[i] = c["finish_reason"]
+				}
+			}
+		}
+	}
+	if fmt.Sprint(finished) != "map[0:length 1:stop 2:stop]" || !done {
+		t.Errorf("finish reasons %v, done %v", finished, done)
+	}
+}
+
+func TestStreamEventInSeveralDataLines(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat"))
+	m.on(func(w writer, _ *request, _ map[string]any) bool {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"x\",\ndata:  \"choices\":[{\"index\":0,\r\ndata:  \"delta\":{\"content\":\"hello\"}}]}\n\ndata: not\ndata: json\n\ndata: [DONE]\n\n")
+		return true
+	})
+	res := r.post("/v1/chat/completions", chat("go", "stream", true))
+	if want := `data: {"choices":[{"delta":{"content":"hello"},"index":0}],"id":"x"}` + "\n\ndata: not\ndata: json\n\ndata: [DONE]\n\n"; res.raw != want {
+		t.Errorf("%q\nwant %q", res.raw, want)
+	}
+}
+
+func TestErrorEventInsideAStream(t *testing.T) {
+	m := newMock(t, "cloud")
+	r := start(t, nil, backend(m, "chat"))
+	for name, tail := range map[string]string{"closed properly": "data: [DONE]\n\n", "cut": ""} {
+		m.on(func(w writer, _ *request, _ map[string]any) bool {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"content":"a"}}]}`+"\n\n"+`data: {"error":{"message":"engine died","code":500}}`+"\n\n"+tail)
+			return true
+		})
+		res := r.post("/v1/chat/completions", chat("go "+name, "stream", true))
+		if strings.Count(res.raw, `"error"`) != 1 || !strings.Contains(res.raw, "engine died") || !strings.HasSuffix(res.raw, "data: [DONE]\n\n") {
+			t.Errorf("%s: %s", name, res.raw)
+		}
+		eventually(t, "the event", func() bool { evs := r.srv.bus.Recent(1); return len(evs) == 1 && evs[0].Type == "request" })
+		if e := r.srv.bus.Recent(1)[0]; e.Status != 502 || e.Detail != "stream_error" {
+			t.Errorf("%s: event %+v", name, e)
+		}
+	}
+	if st := r.srv.metrics.Totals().Status; st["2xx"] != 0 {
+		t.Errorf("metrics %v", st)
 	}
 }

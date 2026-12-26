@@ -48,7 +48,10 @@ func markerName(typ string) string {
 }
 
 // Redact returns s with every PII match replaced by its marker.
-func (r *Redactor) Redact(s string) string { return r.apply(s, DetectPII(s)) }
+func (r *Redactor) Redact(s string) string {
+	fs, _ := detect(s)
+	return r.apply(s, fs)
+}
 
 func (r *Redactor) apply(s string, fs []Finding) string {
 	if len(fs) == 0 {
@@ -103,6 +106,16 @@ func eachMarker(s string, f func(from, to int)) {
 			f(from, i)
 		}
 	}
+}
+
+// hasIdentityMarker tells whether s was redacted before and named somebody: a stored task, or a client that sends an answer back.
+func hasIdentityMarker(s string) (found bool) {
+	eachMarker(s, func(from, to int) {
+		name := s[from+len(markerPrefix) : to-1]
+		typ := strings.TrimRight(name, "0123456789")
+		found = found || len(typ) > 1 && len(typ) < len(name) && identifies(strings.TrimSuffix(typ, "_"))
+	})
+	return found
 }
 
 func isMarkerByte(c byte) bool { return c >= 'A' && c <= 'Z' || isDigit(c) || c == '_' }

@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -23,20 +22,22 @@ import (
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 )
 
-// MaxArt9TermWords is the longest user-defined term the detector matches.
-const MaxArt9TermWords = 8
-
 var (
 	spec          = field.NewPath("spec")
 	pathRE        = regexp.MustCompile(`^/[A-Za-z0-9_./-]*$`)
 	sizeRE        = regexp.MustCompile(`^[0-9]{2,5}x[0-9]{2,5}$`)
 	adapterRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$`)
 	headerRE      = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	repositoryRE  = regexp.MustCompile(`^(([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]+)?/)?` + imagePath + `(/` + imagePath + `)*$`)
+	tagRE         = regexp.MustCompile(`^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|sha256:[a-f0-9]{64})$`)
 	originRE      = regexp.MustCompile(`^(\*|https?://[^\s/]+)$`)
 	cronFieldRE   = regexp.MustCompile(`^[0-9A-Za-z*?,/-]+$`)
 	cronMacros    = []string{"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
 	reservedHeads = []string{"authorization", "content-type", "content-length", "host", "connection", "transfer-encoding", "accept", "accept-encoding", "cookie"}
 )
+
+// imagePath is one part of the path of an image name.
+const imagePath = `[a-z0-9]+((\.|__?|-+)[a-z0-9]+)*`
 
 func enum[T ~string](p *field.Path, v T, allowed ...T) field.ErrorList {
 	if slices.Contains(allowed, v) {
@@ -312,8 +313,8 @@ func GuardPolicy(p *v1alpha1.GuardPolicy) (errs field.ErrorList) {
 	for i, r := range s.Art9.ExtraRules {
 		x := art9.Child("extraRules").Index(i)
 		category(x.Child("category"), r.Category)
-		if words := strings.Fields(r.Term); len(words) > MaxArt9TermWords || !strings.ContainsFunc(r.Term, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) {
-			errs = append(errs, field.Invalid(x.Child("term"), field.OmitValueType{}, fmt.Sprintf("must have 1 to %d words with letters or digits", MaxArt9TermWords)))
+		if !config.ValidArt9Term(r.Term) {
+			errs = append(errs, field.Invalid(x.Child("term"), field.OmitValueType{}, fmt.Sprintf("must have 1 to %d words with letters or digits, in up to 128 characters", config.MaxArt9TermWords)))
 		}
 		errs = append(errs, between(x.Child("weight"), r.Weight, 0, 1)...)
 	}
@@ -350,11 +351,11 @@ func TopologyGateway(g *v1alpha1.TopologyGateway) (errs field.ErrorList) {
 		errs = append(errs, between(spec.Child("replicas"), *s.Replicas, 0, 50)...)
 	}
 	img := spec.Child("image")
-	if s.Image.Repository == "" || strings.ContainsAny(s.Image.Repository, " \t\n@") {
+	if !repositoryRE.MatchString(s.Image.Repository) {
 		errs = append(errs, field.Invalid(img.Child("repository"), s.Image.Repository, "must be an image name without tag or digest"))
 	}
-	if s.Image.Tag == "" || strings.ContainsAny(s.Image.Tag, " \t\n/@") {
-		errs = append(errs, field.Invalid(img.Child("tag"), s.Image.Tag, "must be a tag or a sha256: digest"))
+	if !tagRE.MatchString(s.Image.Tag) {
+		errs = append(errs, field.Invalid(img.Child("tag"), s.Image.Tag, "must be a tag, or a digest such as sha256: and 64 hexadecimal digits"))
 	}
 	bp := spec.Child("backends")
 	if len(s.Backends) == 0 {

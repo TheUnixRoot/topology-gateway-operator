@@ -112,6 +112,9 @@ func (e *Engine) categories(best []float64) (score float64, cats []string) {
 	return score, cats
 }
 
+// identifies tells whether a type of PII says who the text is about.
+func identifies(typ string) bool { return typ != TypeIPv4 && typ != TypeSecret }
+
 func hasIdentity(fs []Finding) bool {
-	return slices.ContainsFunc(fs, func(f Finding) bool { return f.Type != TypeIPv4 && f.Type != TypeSecret })
+	return slices.ContainsFunc(fs, func(f Finding) bool { return identifies(f.Type) })
 }

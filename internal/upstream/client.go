@@ -48,7 +48,8 @@ type Client struct {
 	pool     *Pool
 	cfg      *config.GatewayConfig
 	tokens   map[string]string
-	breakers map[string]*breaker // by backend name
+	breakers map[string]*circuits // by backend name
+	foreign  []string             // passthrough backends that must not see the credential of the client
 }
 
 // Requirement says which backends may serve a call and in which order they are preferred.
@@ -60,6 +61,7 @@ type Requirement struct {
 	PinModel   string                     // prefer backends whose model for the capability equals it
 	BatchMode  string                     // "", config.BatchProvider or config.BatchOffpeak: also needs the batch capability in that mode
 	Allow      func(*config.Backend) bool // extra filter, may be nil
+	Prefer     func(*config.Backend) bool // goes before every other preference, may be nil
 }
 
 // Call is one logical request. It may need several attempts.
@@ -123,14 +125,16 @@ func (c *Client) credentialReady(b *config.Backend) bool {
 	switch b.Auth {
 	case config.AuthSecret:
 		return c.tokens[b.Name] != ""
-	case config.AuthNone, config.AuthPassthrough:
+	case config.AuthPassthrough:
+		return !slices.Contains(c.foreign, b.Name)
+	case config.AuthNone:
 		return true
 	}
 	return false
 }
 
 // Candidates returns the backends that may serve the requirement, best first. Backends with an open breaker are included;
-// backends whose credential is missing are not.
+// backends without a usable credential are not.
 func (c *Client) Candidates(r Requirement) []*config.Backend {
 	var lora *config.LoRA
 	if r.LoRA != "" {
@@ -140,7 +144,7 @@ func (c *Client) Candidates(r Requirement) []*config.Backend {
 	}
 	type ranked struct {
 		b    *config.Backend
-		rank [4]int
+		rank [5]int
 	}
 	var l []ranked
 	for i := range c.cfg.Backends {
@@ -150,8 +154,9 @@ func (c *Client) Candidates(r Requirement) []*config.Backend {
 			(lora != nil && !home && lora.Fallback == "fail") || (r.Allow != nil && !r.Allow(b)) {
 			continue
 		}
+		preferred := r.Prefer == nil || r.Prefer(b)
 		pinned := r.PinModel != "" && b.Model(r.Capability) == r.PinModel
-		l = append(l, ranked{b, [4]int{btoi(!pinned), tierDistance(r.Tier, b.Tier), btoi(!home), b.Priority}})
+		l = append(l, ranked{b, [5]int{btoi(!preferred), btoi(!pinned), tierDistance(r.Tier, b.Tier), btoi(!home), b.Priority}})
 	}
 	slices.SortStableFunc(l, func(x, y ranked) int {
 		if d := slices.Compare(x.rank[:], y.rank[:]); d != 0 {
@@ -239,10 +244,10 @@ func (c *Client) Do(ctx context.Context, call Call) (*Result, error) {
 			return res, nil
 		}
 	}
-	return res, c.exhausted(cands, res.Attempts)
+	return res, c.exhausted(r.Capability, cands, res.Attempts)
 }
 
-func (c *Client) exhausted(cands []*config.Backend, attempts []Attempt) *oai.Error {
+func (c *Client) exhausted(capability string, cands []*config.Backend, attempts []Attempt) *oai.Error {
 	open, timeouts := 0, 0
 	for _, a := range attempts {
 		switch a.Outcome {
@@ -254,9 +259,9 @@ func (c *Client) exhausted(cands []*config.Backend, attempts []Attempt) *oai.Err
 	}
 	switch {
 	case open == len(attempts):
-		wait := c.breakers[cands[0].Name].retryAfter()
+		wait := c.breakers[cands[0].Name].of(capability).retryAfter()
 		for _, b := range cands[1:] {
-			wait = min(wait, c.breakers[b.Name].retryAfter())
+			wait = min(wait, c.breakers[b.Name].of(capability).retryAfter())
 		}
 		return &oai.Error{Status: 503, Type: "service_unavailable", Code: "backends_unavailable",
 			Message: "every backend for this request is temporarily unavailable", Extra: map[string]any{"retry_after": wait}}
@@ -438,7 +443,7 @@ type reply struct {
 
 // exchange runs one attempt with its breaker accounting. A nil reply means that the next candidate should be tried.
 func (c *Client) exchange(ctx context.Context, x exchange) (*reply, Attempt) {
-	start, br := time.Now(), c.breakers[x.b.Name]
+	start, br := time.Now(), c.breakers[x.b.Name].of(x.capability)
 	at := Attempt{Backend: x.b.Name}
 	tok, ok := br.acquire()
 	if !ok {
@@ -506,7 +511,7 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 		if tooLarge || err != nil {
 			raw = nil
 		}
-		return c.refused(x, resp.StatusCode, resp.Header, raw, at)
+		return refused(x, resp.StatusCode, resp.Header, raw, at)
 	}
 	if !x.stream {
 		raw, tooLarge, err := readCapped(resp, c.pool.maxResponse)
@@ -518,7 +523,7 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 			return nil, neutral
 		}
 		at.Outcome = OutcomeOK
-		return &reply{status: resp.StatusCode, header: resp.Header, body: raw}, success
+		return &reply{status: resp.StatusCode, header: resp.Header, body: scrub(x.auth, raw)}, success
 	}
 	s := newStream(resp.Body, d, timeout, x.b.Breaker)
 	first, err := s.read()
@@ -535,13 +540,13 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 	}
 	if status := embeddedError(first); status != 0 {
 		at.Status = status
-		return c.refused(x, status, resp.Header, first, at)
+		return refused(x, status, resp.Header, first, at)
 	}
 	if !d.timer.Stop() { // expired in this very moment
 		return nil, broken(d, errTimeout, at)
 	}
 	s.note(first)
-	s.first = first
+	s.first, s.auth, s.mode = scrub(x.auth, first), x.auth, x.b.Auth
 	keep = true
 	at.Outcome = OutcomeOK
 	return &reply{status: resp.StatusCode, header: resp.Header, stream: s}, neutral
@@ -561,48 +566,40 @@ func broken(d *deadline, err error, at *Attempt) verdict {
 }
 
 // refused classifies a status that is not 2xx. Only the errors that belong to the client produce a reply.
-func (c *Client) refused(x exchange, status int, h http.Header, raw []byte, at *Attempt) (*reply, verdict) {
-	pass := func() *reply { return &reply{status: status, header: h, body: c.clientError(x, status, h, raw)} }
+func refused(x exchange, status int, h http.Header, raw []byte, at *Attempt) (*reply, verdict) {
+	outcome, v, pass := classify(status, x.b.Auth)
+	at.Outcome = outcome
+	if !pass {
+		return nil, v
+	}
+	return &reply{status: status, header: h, body: clientError(x.auth, status, h, raw)}, v
+}
+
+// classify a status that is not 2xx for a backend with this authentication mode. pass means that the error is the client's.
+func classify(status int, mode string) (outcome string, v verdict, pass bool) {
 	switch {
 	case status >= 500:
-		at.Outcome = OutcomeHTTP5xx
-		return nil, failure
+		return OutcomeHTTP5xx, failure, false
 	case status == http.StatusTooManyRequests:
-		at.Outcome = OutcomeRateLimited
-		if x.b.Auth == config.AuthPassthrough { // the quota of one client must not open the circuit for everybody
-			return nil, neutral
+		if mode == config.AuthPassthrough { // the quota of one client must not open the circuit for everybody
+			return OutcomeRateLimited, neutral, false
 		}
-		return nil, failure
+		return OutcomeRateLimited, failure, false
 	case status == http.StatusRequestTimeout:
-		at.Outcome = OutcomeTimeout
-		return nil, failure
+		return OutcomeTimeout, failure, false
 	case status == http.StatusNotFound:
-		at.Outcome = OutcomeNotFound
-		return nil, success
+		return OutcomeNotFound, success, false
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		at.Outcome = OutcomeAuth
-		if x.b.Auth == config.AuthPassthrough { // the credential is the client's own
-			return pass(), success
-		}
-		return nil, success
+		return OutcomeAuth, success, mode == config.AuthPassthrough // the credential is the client's own
 	case status >= 400:
-		at.Outcome = OutcomeClientError
-		return pass(), success
+		return OutcomeClientError, success, true
 	}
-	at.Outcome = OutcomeInvalidResponse // redirects
-	return nil, neutral
+	return OutcomeInvalidResponse, neutral, false // redirects
 }
 
 // clientError returns the JSON body of an upstream error, or wraps it. A body that quotes the credential is replaced.
-func (c *Client) clientError(x exchange, status int, h http.Header, raw []byte) []byte {
-	leaks := false
-	if x.auth != "" {
-		cred := x.auth
-		if _, v, ok := strings.Cut(cred, " "); ok && v != "" {
-			cred = v
-		}
-		leaks = bytes.Contains(raw, []byte(cred)) || bytes.Contains(raw, bytes.Trim(oai.Encode(cred), `"`))
-	}
+func clientError(auth string, status int, h http.Header, raw []byte) []byte {
+	leaks := quotes(raw, auth)
 	if !leaks && isObject(raw) {
 		return raw
 	}
@@ -611,6 +608,68 @@ func (c *Client) clientError(x exchange, status int, h http.Header, raw []byte) 
 		msg = t
 	}
 	return oai.Encode((&oai.Error{Status: status, Type: "invalid_request_error", Code: "upstream_rejected", Message: msg}).Body())
+}
+
+// scrub replaces a JSON answer or a stream event that arrived with a 2xx status when it reports an error and quotes the credential.
+// Without the first condition a short dummy token would destroy normal answers.
+func scrub(auth string, raw []byte) []byte {
+	if !reportsError(raw) || !quotes(raw, auth) {
+		return raw
+	}
+	return oai.Encode((&oai.Error{Type: "upstream_error", Code: "upstream_failed", Message: "the backend reported an error"}).Body())
+}
+
+// reportsError also finds the error of a single choice, and distrusts what is not JSON.
+func reportsError(raw []byte) bool {
+	var e struct {
+		Error   json.RawMessage `json:"error"`
+		Choices []struct {
+			Error json.RawMessage `json:"error"`
+		} `json:"choices"`
+	}
+	if _, bad := errors.AsType[*json.SyntaxError](json.Unmarshal(raw, &e)); bad || present(e.Error) {
+		return true
+	}
+	for _, c := range e.Choices {
+		if present(c.Error) {
+			return true
+		}
+	}
+	return false
+}
+
+func present(v json.RawMessage) bool { return len(v) > 0 && string(v) != "null" }
+
+// maxNesting bounds how many times JSON may have been packed into a JSON string, as proxies do with the error they got.
+const maxNesting = 4
+
+var escape = regexp.MustCompile(`\\(?:u[0-9A-Fa-f]{4}|.)`)
+
+// quotes reports whether raw contains the credential of an Authorization value, also in the escaped forms of JSON.
+func quotes(raw []byte, auth string) bool {
+	cred := []byte(auth)
+	if _, v, ok := strings.Cut(auth, " "); ok && v != "" {
+		cred = []byte(v)
+	}
+	if len(cred) == 0 {
+		return false
+	}
+	for range maxNesting {
+		if bytes.Contains(raw, cred) {
+			return true
+		}
+		if bytes.IndexByte(raw, '\\') < 0 {
+			return false
+		}
+		raw = escape.ReplaceAllFunc(raw, func(e []byte) []byte {
+			if len(e) < 6 {
+				return e[1:]
+			}
+			n, _ := strconv.ParseUint(string(e[2:]), 16, 32)
+			return utf8.AppendRune(nil, rune(n))
+		})
+	}
+	return bytes.Contains(raw, cred)
 }
 
 func readCapped(resp *http.Response, limit int64) (raw []byte, tooLarge bool, err error) {

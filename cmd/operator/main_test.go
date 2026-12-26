@@ -46,6 +46,7 @@ func TestManager(t *testing.T) {
 		m.Add(gvk, meta.RESTScopeNamespace)
 	}
 	o.MapperProvider = func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return m, nil }
+	o.Controller.SkipNameValidation = new(true) // the names are global, and -count=2 registers them twice
 	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, o)
 	if err != nil {
 		t.Fatal(err)

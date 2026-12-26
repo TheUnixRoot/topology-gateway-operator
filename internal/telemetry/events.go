@@ -207,6 +207,13 @@ func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request, heartbeat time.Du
 	if err != nil {
 		lastID = 0
 	}
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache, no-transform")
+	h.Set("X-Accel-Buffering", "no")
+	if r.Method == http.MethodHead {
+		return // writes to a HEAD response never fail, so the loop below would not notice that the client left
+	}
 	replay, ch, cancel, ok := b.subscribe(lastID)
 	defer cancel()
 	if !ok {
@@ -216,10 +223,6 @@ func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request, heartbeat time.Du
 		return
 	}
 
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache, no-transform")
-	h.Set("X-Accel-Buffering", "no")
 	rc := http.NewResponseController(w)
 	send := func(p []byte) bool {
 		// Also overrides the WriteTimeout of the server, which would cut the stream. Not every writer supports deadlines.

@@ -369,8 +369,9 @@ func DetectPII(s string) []Finding {
 		c := s[i]
 		if c == '@' {
 			if a, e := matchEmail(s, i, floor); e > 0 {
-				// "612345678@example.com" was first taken as a phone: the address wins.
+				// "612345678@example.com" was first taken as a phone: the address wins, and covers all of what it replaces.
 				for len(out) > 0 && out[len(out)-1].End > a {
+					a = min(a, out[len(out)-1].Start)
 					out = out[:len(out)-1]
 				}
 				out = append(out, Finding{TypeEmail, a, e})

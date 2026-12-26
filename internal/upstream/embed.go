@@ -29,7 +29,8 @@ func (e *Embedder) Local() bool { return e.b.Local }
 
 // Embed returns one vector per text, in the same order. All have the same size and only finite numbers.
 func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	if e.c.breakers[e.b.Name] == nil || !e.c.credentialReady(e.b) {
+	// A passthrough backend gets no credential here, so it does not matter whether it may have that of a client.
+	if e.c.breakers[e.b.Name] == nil || (e.b.Auth != config.AuthPassthrough && !e.c.credentialReady(e.b)) {
 		return nil, &oai.Error{Status: 503, Type: "service_unavailable", Code: "no_backend_available", Message: "the embedding backend is not usable"}
 	}
 	out := make([][]float32, 0, len(texts))
@@ -66,7 +67,7 @@ func (e *Embedder) batch(ctx context.Context, texts []string) ([][]float32, erro
 	case at.Outcome == OutcomeCanceled:
 		return nil, errCanceled(ctx)
 	case rep == nil:
-		return nil, e.c.exhausted([]*config.Backend{e.b}, []Attempt{at})
+		return nil, e.c.exhausted(config.CapEmbeddings, []*config.Backend{e.b}, []Attempt{at})
 	case rep.status == http.StatusBadRequest || rep.status == http.StatusRequestEntityTooLarge || rep.status == http.StatusUnprocessableEntity:
 		// Says that this text was refused, so the router does not stop calling the backend for everybody else.
 		return nil, &oai.Error{Status: rep.status, Type: "invalid_request_error", Code: "upstream_rejected", Message: "the embedding backend rejected the text"}

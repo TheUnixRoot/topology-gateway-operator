@@ -160,6 +160,12 @@ type Query struct {
 	TenantID, ConversationKey string
 	Text                      string // already redacted
 	LocalOnly                 bool   // the text may not leave the cluster
+	DryRun                    bool   // read the pin of the conversation, but do not change it
+
+	// OpeningKey is set when a conversation is only known by its messages: the key of its first turn. That turn has nothing to
+	// continue (both keys are equal) and ignores the pin, which may belong to somebody who opened with the same words. Later turns
+	// have a key of their own and start from the pin of the first one.
+	OpeningKey string
 }
 
 // Decision is the result of Route.
@@ -204,10 +210,17 @@ func (r *Router) Route(ctx context.Context, q Query) Decision {
 	pinning := r.pinTTL > 0 && q.ConversationKey != ""
 	if pinning {
 		pinKey = hashParts(q.TenantID, q.ConversationKey)
-		var ok bool
-		if prev, ok = r.st.pinned(pinKey, r.now(), r.pinTTL); ok {
+		ok := false
+		if q.OpeningKey != q.ConversationKey {
+			if prev, ok = r.st.pinned(pinKey, r.now(), r.pinTTL); !ok && q.OpeningKey != "" {
+				prev, ok = r.st.pinned(hashParts(q.TenantID, q.OpeningKey), r.now(), r.pinTTL)
+			}
+		}
+		if ok {
 			if i, exists := r.byName[prev.domain]; !exists {
-				r.st.unpin(pinKey)
+				if !q.DryRun {
+					r.st.unpin(pinKey)
+				}
 			} else if !matched || scores[best]-scores[i] <= r.hybridMargin {
 				chosen, d.Pinned = i, true
 			}
@@ -240,7 +253,7 @@ func (r *Router) Route(ctx context.Context, q Query) Decision {
 			}
 		}
 	}
-	if pinning {
+	if pinning && !q.DryRun {
 		r.st.putPin(pinKey, pin{d.Domain, d.Subdomain, r.now()}, r.pinTTL)
 	}
 	return d
@@ -454,6 +467,12 @@ func (g *gate) allow(now time.Time, probe time.Duration) bool {
 	return true
 }
 
+func (g *gate) open() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.closed
+}
+
 func (g *gate) ok() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -467,6 +486,11 @@ func (g *gate) fail(until time.Time) bool {
 	was := g.closed
 	g.closed, g.until = true, until
 	return !was
+}
+
+// Semantic reports whether requests are compared with the centroids right now, or only routed by keywords.
+func (r *Router) Semantic() bool {
+	return r.emb != nil && r.set.Load().ready && r.gate.open()
 }
 
 // CardScore returns the cosine between a vector of Route and the centroid of a card. It is false when either is missing or

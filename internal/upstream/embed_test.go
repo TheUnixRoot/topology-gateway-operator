@@ -111,3 +111,44 @@ func TestEmbedBreaker(t *testing.T) {
 	_, err = c.Embedder(&c.cfg.Backends[0]).Embed(context.Background(), []string{"x"})
 	wantErr(t, err, 400, "upstream_rejected")
 }
+
+func TestEmbeddingsHaveTheirOwnBreaker(t *testing.T) {
+	embedStatus, chatStatus := 500, 200
+	a := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/embeddings" {
+			answer(embedStatus, `{"data":[{"index":0,"embedding":[1]}]}`)(w, r)
+			return
+		}
+		answer(chatStatus, okBody)(w, r)
+	})
+	both := func(b *config.Backend) { b.Capabilities = append(b.Capabilities, config.CapEmbeddings) }
+	var trans []string
+	p := testPool(t, PoolOptions{OnBreaker: func(b, from, to string) { trans = append(trans, b+" "+from+">"+to) }})
+	c := p.Snapshot(loaded(nil, backend("a", a.URL, 0, both)))
+	embed := func() error {
+		_, err := c.Embedder(&c.cfg.Backends[0]).Embed(context.Background(), []string{"x"})
+		return err
+	}
+	for range 3 {
+		wantErr(t, embed(), 502, "upstream_failed")
+	}
+	if e := wantErr(t, embed(), 503, "backends_unavailable"); e.Extra["retry_after"].(int) < 2 {
+		t.Errorf("retry_after %v is not that of the open circuit", e.Extra)
+	}
+	must(t, c, chat())
+	if s := breakerOf(c, "a"); s.Breaker != StateClosed || s.ConsecutiveFailures != 0 || s.Requests != 4 || s.Failures != 3 || len(trans) != 0 {
+		t.Errorf("%+v %v", s, trans)
+	}
+	c = p.Snapshot(loaded(nil, backend("a", a.URL, 0, both)))
+	wantErr(t, embed(), 503, "backends_unavailable") // the circuit survives a reload
+
+	// And the other way round.
+	embedStatus, chatStatus = 200, 500
+	c = testPool(t, PoolOptions{}).Snapshot(loaded(nil, backend("a", a.URL, 0, both)))
+	for range 3 {
+		_, _ = c.Do(context.Background(), chat())
+	}
+	if err := embed(); err != nil || breakerOf(c, "a").Breaker != StateOpen {
+		t.Error(err, breakerOf(c, "a"))
+	}
+}

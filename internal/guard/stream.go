@@ -18,8 +18,13 @@ var toolFields = map[string]string{"function": "arguments", "custom": "input"}
 type channel struct {
 	choice int64
 	field  string // a text field, or the object of a tool call
-	tool   int64  // -1 for text fields
+	tool   int64  // index of the tool call, or one of the constants below
 }
+
+const (
+	noTool     = -1 // a text field
+	legacyCall = -2 // delta.function_call, from before tool_calls
+)
 
 // StreamRehydrator undoes the markers of a chat completion stream, also when they arrive split between events. It holds back
 // at most one partial marker per channel. Use one per stream; it is not safe for concurrent use.
@@ -77,24 +82,28 @@ func (s *StreamRehydrator) Event(chunk map[string]any) (changed bool) {
 				changed = true
 				continue
 			}
-			set(d, f, channel{idx, f, -1})
+			set(d, f, channel{idx, f, noTool})
+		}
+		call := func(v any, c channel) {
+			o, _ := v.(map[string]any)
+			if o == nil {
+				return
+			}
+			if name, _ := o["name"].(string); name != "" {
+				if n := s.r.Rehydrate(name); n != name {
+					o["name"], changed = n, true
+				}
+			}
+			set(o, toolFields[c.field], c)
 		}
 		calls, _ := d["tool_calls"].([]any)
 		for j, e := range calls {
 			tc, _ := e.(map[string]any)
-			for obj, field := range toolFields {
-				o, _ := tc[obj].(map[string]any)
-				if o == nil {
-					continue
-				}
-				if name, _ := o["name"].(string); name != "" {
-					if n := s.r.Rehydrate(name); n != name {
-						o["name"], changed = n, true
-					}
-				}
-				set(o, field, channel{idx, obj, index(tc, j)})
+			for obj := range toolFields {
+				call(tc[obj], channel{idx, obj, index(tc, j)})
 			}
 		}
+		call(d["function_call"], channel{idx, "function", legacyCall})
 		if fin := ch["finish_reason"]; fin != nil && fin != "" {
 			if d == nil {
 				d = map[string]any{}
@@ -123,14 +132,30 @@ func (s *StreamRehydrator) release(choice int64, d map[string]any) (released boo
 		t := s.held[c]
 		delete(s.held, c)
 		released = true
-		if c.tool < 0 {
-			prev, _ := d[c.field].(string)
-			d[c.field] = prev + t
-			continue
+		switch c.tool {
+		case noTool:
+			appendText(d, c.field, t)
+		case legacyCall:
+			appendCall(d, "function_call", toolFields[c.field], t)
+		default:
+			appendTool(d, c, t)
 		}
-		appendTool(d, c, t)
 	}
 	return released
+}
+
+func appendText(o map[string]any, field, t string) {
+	prev, _ := o[field].(string)
+	o[field] = prev + t
+}
+
+func appendCall(parent map[string]any, obj, field, t string) {
+	o, _ := parent[obj].(map[string]any)
+	if o == nil {
+		o = map[string]any{}
+		parent[obj] = o
+	}
+	appendText(o, field, t)
 }
 
 func appendTool(d map[string]any, c channel, t string) {
@@ -141,13 +166,7 @@ func appendTool(d map[string]any, c channel, t string) {
 		if tc == nil || index(tc, j) != c.tool {
 			continue
 		}
-		o, _ := tc[c.field].(map[string]any)
-		if o == nil {
-			o = map[string]any{}
-			tc[c.field] = o
-		}
-		prev, _ := o[field].(string)
-		o[field] = prev + t
+		appendCall(tc, c.field, field, t)
 		return
 	}
 	d["tool_calls"] = append(calls, map[string]any{"index": c.tool, c.field: map[string]any{field: t}})

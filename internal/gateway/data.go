@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -30,7 +31,7 @@ func (s *Server) DataHandler() http.Handler {
 				writeError(w, &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "endpoint_disabled", Message: "This endpoint is disabled on this gateway."})
 				return
 			}
-			h(w, r)
+			s.metered(w, r, h)
 		})
 	}
 	chat := func(e config.Endpoints) bool { return e.Chat }
@@ -55,11 +56,43 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "not_found", Message: "Unknown endpoint or method."})
 	})
-	return s.recovered(s.authenticated(mux))
+	return s.recovered(s.authenticated(oai.CleanPaths(mux)))
 }
 
+// boundedWriter gives the client a limited time to read an answer. Streams set a deadline of their own before every event.
+type boundedWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *boundedWriter) start() {
+	if !w.started {
+		w.started = true
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(answerWriteTimeout)) // net/http clears it
+	}
+}
+
+func (w *boundedWriter) WriteHeader(status int) {
+	w.start()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	w.start()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *boundedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// recovered wraps both ports: it turns a panic into a 500 and bounds how long a client may take to send and to read.
 func (s *Server) recovered(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w = &boundedWriter{ResponseWriter: w}
+		if r.ContentLength != 0 {
+			// net/http waits for a body that the handler did not read before it sends the answer. readBody clears the deadline. The
+			// ReadTimeout of the server would not do: it also ends the event stream.
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+		}
 		defer func() {
 			if v := recover(); v != nil {
 				if v == http.ErrAbortHandler {
@@ -90,13 +123,18 @@ func unauthorized(w http.ResponseWriter) {
 	writeError(w, &oai.Error{Status: http.StatusUnauthorized, Type: "authentication_error", Code: "unauthorized", Message: "Missing or invalid API key."})
 }
 
+func bearerToken(r *http.Request) (token string, ok bool) {
+	scheme, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	return strings.TrimSpace(tok), strings.EqualFold(scheme, "bearer")
+}
+
 // validBearer compares in constant time. No keys means that nobody gets in.
 func validBearer(r *http.Request, keys []string) bool {
-	scheme, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !strings.EqualFold(scheme, "bearer") {
+	tok, bearer := bearerToken(r)
+	if !bearer {
 		return false
 	}
-	got, ok := sha256.Sum256([]byte(strings.TrimSpace(tok))), 0
+	got, ok := sha256.Sum256([]byte(tok)), 0
 	for _, k := range keys {
 		want := sha256.Sum256([]byte(k))
 		ok |= subtle.ConstantTimeCompare(got[:], want[:])
@@ -147,6 +185,9 @@ func validateChat(body map[string]any) *oai.Error {
 	if l, ok := body["messages"].([]any); !ok || len(l) == 0 || len(oai.Messages(body)) != len(l) {
 		return &oai.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "invalid_messages", Message: "messages must be a non-empty array of message objects."}
 	}
+	if _, ok := body["stream"].(bool); !ok && body["stream"] != nil { // a lenient backend would stream where the gateway expects JSON
+		return &oai.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "invalid_stream", Message: "stream must be a boolean."}
+	}
 	return nil
 }
 
@@ -187,8 +228,9 @@ func (s *Server) simple(w http.ResponseWriter, r *http.Request, ep guard.Endpoin
 		t.fail(w, e)
 		return
 	}
+	delete(body, "stream") // these endpoints answer with JSON: a stream would be thrown away and paid again on the next backend
+	delete(body, "stream_options")
 	t.fromHTTP(r, body)
-	t.stream = false
 	if e := t.guardRequest(body, true); e != nil {
 		t.fail(w, e)
 		return
@@ -214,7 +256,9 @@ func (s *Server) answer(w http.ResponseWriter, r *http.Request, t *turn) {
 		return
 	}
 	out, usage := t.rehydrate(res.Status, res.Body)
-	t.account(res.Backend, usage)
+	if res.Status < 400 { // a rejected call is not charged
+		t.account(res.Backend, usage)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if ra := res.Header.Get("Retry-After"); ra != "" && res.Status >= 400 {
 		w.Header().Set("Retry-After", ra)
@@ -287,8 +331,12 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
 	send := func(data []byte) error {
+		if bytes.ContainsAny(data, "\r\n") { // every line of an event needs the field name
+			data = []byte(eventLines.Replace(string(data)))
+		}
 		buf := make([]byte, 0, len(data)+8)
 		buf = append(append(append(buf, "data: "...), data...), "\n\n"...)
+		_ = rc.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 		if _, err := w.Write(buf); err != nil {
 			return err
 		}
@@ -299,14 +347,30 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 		reh = guard.NewStreamRehydrator(t.insp.Redactor)
 	}
 	var loops map[string]*vsr.TextLoop
+	fields := []string{"reasoning_content", "reasoning", "content"}
+	if f, _ := t.insp.Original["response_format"].(map[string]any); f != nil {
+		if kind, _ := f["type"].(string); strings.HasPrefix(kind, "json") {
+			fields = fields[:2] // equal rows are normal in a JSON document, and cutting it makes it invalid
+		}
+	}
 	if t.sn.cfg.Policy.LoopGuard.DetectTextStreamLoops {
 		loops = map[string]*vsr.TextLoop{}
 	}
 	var usage map[string]any
 	last := map[string]any{} // id, model... of the stream, for the events the gateway adds
-	first, status, loopSeen := true, http.StatusOK, false
+	first, status, loopSeen, failed := true, http.StatusOK, false, false
+	open := map[int64]bool{} // choices seen; false once they have a finish_reason
 	own := func(finish string, extra map[string]any) []byte {
-		c := map[string]any{"object": "chat.completion.chunk", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}}
+		cs := []any{}
+		for _, i := range slices.Sorted(maps.Keys(open)) {
+			if open[i] {
+				cs = append(cs, map[string]any{"index": i, "delta": map[string]any{}, "finish_reason": finish})
+			}
+		}
+		if len(cs) == 0 {
+			cs = append(cs, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish})
+		}
+		c := map[string]any{"object": "chat.completion.chunk", "choices": cs}
 		maps.Copy(c, last)
 		maps.Copy(c, extra)
 		return oai.Encode(c)
@@ -329,7 +393,7 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 	}
 	for {
 		data, err := res.Stream.Next()
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) || err != nil && failed { // the client already has the error of the backend
 			if flush() == nil {
 				_ = send([]byte("[DONE]"))
 			}
@@ -339,6 +403,14 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 		if err != nil {
 			if r.Context().Err() != nil {
 				end(499)
+				return
+			}
+			if errors.Is(err, upstream.ErrBackend) { // the client already has the error event of the backend
+				t.ev.Detail = "stream_error"
+				if flush() == nil {
+					_ = send([]byte("[DONE]"))
+				}
+				end(http.StatusBadGateway)
 				return
 			}
 			code, msg := "stream_interrupted", "The upstream closed the stream before it finished."
@@ -375,11 +447,15 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 		if u, ok := chunk["usage"].(map[string]any); ok {
 			usage = u
 		}
+		if chunk["error"] != nil {
+			failed, status, t.ev.Detail = true, http.StatusBadGateway, "stream_error"
+		}
+		track(open, chunk)
 		reason := ""
 		if loops != nil && !loopSeen {
-			reason = textLoop(loops, chunk)
+			reason = textLoop(loops, chunk, fields)
 		}
-		if reh != nil && reh.Event(chunk) {
+		if (reh != nil && reh.Event(chunk)) || bytes.ContainsAny(data, "\r\n") { // simple clients only read events of one line
 			data = oai.Encode(chunk)
 		}
 		if send(data) != nil {
@@ -404,14 +480,31 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 	}
 }
 
+var eventLines = strings.NewReplacer("\r\n", "\ndata: ", "\r", "\ndata: ", "\n", "\ndata: ")
+
+// track notes which choices of a stream still wait for their finish_reason.
+func track(open map[int64]bool, chunk map[string]any) {
+	cs, _ := chunk["choices"].([]any)
+	for _, c := range cs {
+		ch, _ := c.(map[string]any)
+		i, _ := oai.Int(ch["index"])
+		if _, seen := open[i]; !seen && len(open) < 128 {
+			open[i] = true
+		}
+		if f, _ := ch["finish_reason"].(string); f != "" && open[i] {
+			open[i] = false
+		}
+	}
+}
+
 // textLoop feeds the detectors of every choice and returns the reason the first time one fires.
-func textLoop(loops map[string]*vsr.TextLoop, chunk map[string]any) string {
+func textLoop(loops map[string]*vsr.TextLoop, chunk map[string]any, fields []string) string {
 	cs, _ := chunk["choices"].([]any)
 	for _, c := range cs {
 		ch, _ := c.(map[string]any)
 		d, _ := ch["delta"].(map[string]any)
 		idx, _ := oai.Int(ch["index"])
-		for _, f := range []string{"content", "reasoning_content", "reasoning"} {
+		for _, f := range fields {
 			txt, _ := d[f].(string)
 			if txt == "" || idx < 0 || idx > 127 {
 				continue
@@ -432,11 +525,16 @@ func textLoop(loops map[string]*vsr.TextLoop, chunk map[string]any) string {
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	sn := s.snap.Load()
+	e := sn.cfg.Endpoints
+	off := map[string]bool{config.CapChat: !e.Chat, config.CapVision: !e.Chat, config.CapDecision: !e.SystemOne, config.CapDiffusion: !e.Images, config.CapBatch: !e.Batch.Enabled}
 	caps := map[string]bool{}
 	tiers := map[string]map[string]bool{}
 	for i := range sn.cfg.Backends {
 		b := &sn.cfg.Backends[i]
 		for _, c := range b.Capabilities {
+			if off[c] {
+				continue
+			}
 			caps[c] = true
 			if c == config.CapChat || c == config.CapVision {
 				if tiers[b.Tier] == nil {
@@ -481,12 +579,16 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 // preview runs the guard and the router without calling any chat backend. The messages it returns are the redacted ones.
 func (s *Server) preview(w http.ResponseWriter, r *http.Request, t *turn, body map[string]any) {
 	t.ev.Endpoint = "routing-preview"
-	t.stream = false
+	t.stream, t.dry = false, true
 	if e := t.guardRequest(body, false); e != nil {
 		t.fail(w, e)
 		return
 	}
 	t.routeRequest(r.Context())
+	if e := t.costGuard(); e != nil {
+		t.fail(w, e)
+		return
+	}
 	breakers := map[string]string{}
 	for _, b := range t.sn.client.Status() {
 		breakers[b.Name] = b.Breaker

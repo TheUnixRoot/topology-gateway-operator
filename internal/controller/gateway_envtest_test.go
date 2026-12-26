@@ -30,6 +30,7 @@ import (
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/validation"
 )
 
@@ -669,10 +670,15 @@ func TestConfigTooLargeKeepsTheLastGoodOne(t *testing.T) {
 		k.Spec.Content = strings.Repeat("x", 65536)
 		w.create(&k)
 	}
-	g := w.status("gw", v1alpha1.ConditionDegraded, true, "ConfigTooLarge")
-	last := w.config("gw", nil)
-	if len(last.Config.Cards) > 15 || g.Status.ResolvedCards != 17 {
-		t.Errorf("%d cards published, %d resolved", len(last.Config.Cards), g.Status.ResolvedCards)
+	w.status("gw", v1alpha1.ConditionDegraded, true, "ConfigTooLarge")
+	w.eventually("the status counts every card", func() error { // 16 of them are too many already
+		if n := w.gateway("gw").Status.ResolvedCards; n != 17 {
+			return fmt.Errorf("%d cards", n)
+		}
+		return nil
+	})
+	if n := len(w.config("gw", nil).Config.Cards); n > 15 {
+		t.Errorf("%d cards published", n)
 	}
 	w.delete(ptr(testCard("big-0")))
 	w.delete(ptr(testCard("big-1")))
@@ -681,6 +687,177 @@ func TestConfigTooLargeKeepsTheLastGoodOne(t *testing.T) {
 	if w.gateway("gw").Status.ConfigHash == hash {
 		t.Error("the hash did not change")
 	}
+}
+
+// Nobody may believe that a tighter policy is active while the pods keep the old one.
+func TestUnpublishedPolicyIsNotReportedAsApplied(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reason string
+		stop   func(*world)
+	}{
+		"too large": {"ConfigTooLarge", func(w *world) {
+			for i := range 17 {
+				k := testCard(fmt.Sprintf("big-%d", i))
+				k.Spec.Content = strings.Repeat("x", 65536)
+				w.create(&k)
+			}
+		}},
+		"invalid gateway": {"InvalidSpec", func(w *world) {
+			update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Spec.Service.AdminPort = g.Spec.Service.Port })
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.create(&v1alpha1.GuardPolicy{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: v1alpha1.GuardPolicySpec{Art9: v1alpha1.Art9Policy{Block: ptr(false)}}})
+			w.quickstart(func(g *v1alpha1.TopologyGateway) { g.Spec.PolicyRef = "p" })
+			w.config("gw", func(c *config.GatewayConfig) bool { return !c.Policy.Art9.Block })
+			tc.stop(w)
+			w.status("gw", v1alpha1.ConditionDegraded, true, tc.reason)
+			update(w, "p", &v1alpha1.GuardPolicy{}, func(p *v1alpha1.GuardPolicy) { p.Spec.Art9.Block = ptr(true) })
+			w.status("gw", v1alpha1.ConditionPolicySynced, false, "ConfigNotPublished")
+			w.status("gw", v1alpha1.ConditionBackendsSynced, false, "ConfigNotPublished")
+			if w.config("gw", nil).Config.Policy.Art9.Block {
+				t.Error("setup: the policy was published")
+			}
+		})
+	}
+}
+
+// Text that was refused stays refused when the policy breaks, when it goes away and when another one that does not exist takes
+// its place, over reconciliations and restarts of the operator.
+func TestBrokenPolicyKeepsBlocking(t *testing.T) {
+	w := newWorld(t)
+	w.create(&v1alpha1.GuardPolicy{ObjectMeta: metav1.ObjectMeta{Name: "strict"}, Spec: v1alpha1.GuardPolicySpec{Art9: v1alpha1.Art9Policy{
+		Threshold: ptr(0.3), ExtraRules: []v1alpha1.Art9Rule{{Category: "HEALTH", Term: "code zeta", Weight: 0.6}}}}})
+	w.quickstart(func(g *v1alpha1.TopologyGateway) { g.Spec.PolicyRef = "strict" })
+	blocked := func(when string) {
+		t.Helper()
+		for range 3 { // a reconciler that has just started knows nothing
+			w.eventually("reconciling", func() error {
+				_, err := w.reconciler().Reconcile(w.ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: w.ns, Name: "gw"}})
+				return err
+			})
+		}
+		p := w.config("gw", nil).Config.Policy
+		e, err := guard.NewEngine(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !e.Inspect(map[string]any{"messages": []any{map[string]any{"role": "user", "content": "The patient file says code zeta"}}}, guard.EndpointChat).Art9 {
+			t.Errorf("%s: Art. 9 text that was refused now leaves: %+v", when, p.Art9)
+		}
+	}
+	w.config("gw", func(c *config.GatewayConfig) bool { return c.Policy.Name == "strict" })
+	blocked("valid policy")
+	// The schema accepts a term of punctuation, the operator does not.
+	update(w, "strict", &v1alpha1.GuardPolicy{}, func(p *v1alpha1.GuardPolicy) {
+		p.Spec.Art9.ExtraRules = append(p.Spec.Art9.ExtraRules, v1alpha1.Art9Rule{Category: "HEALTH", Term: "--", Weight: 1})
+	})
+	g := w.status("gw", v1alpha1.ConditionPolicySynced, false, "PolicyInvalid")
+	if c := apimeta.FindStatusCondition(g.Status.Conditions, v1alpha1.ConditionPolicySynced); !strings.Contains(c.Message, "tightened by the last published policy") {
+		t.Errorf("message: %s", c.Message)
+	}
+	blocked("invalid policy")
+	w.delete(&v1alpha1.GuardPolicy{ObjectMeta: metav1.ObjectMeta{Name: "strict"}})
+	w.status("gw", v1alpha1.ConditionPolicySynced, false, "PolicyNotFound")
+	blocked("deleted policy")
+	update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Spec.PolicyRef = "renamed" })
+	w.status("gw", v1alpha1.ConditionPolicySynced, false, "PolicyNotFound")
+	blocked("renamed policy")
+	// A policy that can be used decides alone again.
+	w.create(&v1alpha1.GuardPolicy{ObjectMeta: metav1.ObjectMeta{Name: "renamed"}})
+	w.config("gw", func(c *config.GatewayConfig) bool { return policyHash(c.Policy) == policyHash(config.DefaultPolicy()) })
+	w.status("gw", v1alpha1.ConditionPolicySynced, true, "Synced")
+}
+
+// Quotes of Windows-1252 read as Latin-1 are control characters. One of them in one card must not stop every update.
+func TestOddCharacterDoesNotFreezeTheConfiguration(t *testing.T) {
+	w := newWorld(t)
+	k := testCard("pasted")
+	k.Spec.Content = "say \u0093hello\u0094"
+	w.create(&k)
+	w.quickstart()
+	w.config("gw", func(c *config.GatewayConfig) bool { return len(c.Cards) == 1 && c.Cards[0].Content == k.Spec.Content })
+	w.status("gw", v1alpha1.ConditionDegraded, false, "")
+}
+
+func TestReadyNeedsTheService(t *testing.T) {
+	w := newWorld(t)
+	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "somebody-else"},
+		Ports: []corev1.ServicePort{{Port: 8080}}}}
+	w.create(foreign)
+	w.quickstart()
+	w.available("gw")
+	w.status("gw", v1alpha1.ConditionDegraded, true, "NameConflict")
+	g := w.status("gw", v1alpha1.ConditionReady, false, "ServiceUnavailable")
+	if g.Status.Endpoint != "" || g.Status.AdminEndpoint != "" {
+		t.Errorf("the status names the Service of somebody else: %s %s", g.Status.Endpoint, g.Status.AdminEndpoint)
+	}
+	w.delete(foreign)
+	update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Labels = map[string]string{"wake": "up"} }) // objects of others are not watched
+	if g = w.status("gw", v1alpha1.ConditionReady, true, "Available"); g.Status.Endpoint == "" || g.Status.AdminEndpoint == "" {
+		t.Errorf("no endpoints: %+v", g.Status)
+	}
+}
+
+func TestStuckRolloutIsReported(t *testing.T) {
+	w := newWorld(t)
+	w.quickstart()
+	w.available("gw")
+	w.status("gw", v1alpha1.ConditionReady, true, "Available")
+	update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Spec.Image.Tag = "does-not-exist" })
+	w.eventually("what the Deployment controller reports for an image that cannot be pulled", func() error {
+		d := w.deployment("gw")
+		if !strings.HasSuffix(d.Spec.Template.Spec.Containers[0].Image, ":does-not-exist") {
+			return errors.New("old image")
+		}
+		d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 3, UpdatedReplicas: 1, ReadyReplicas: 2, AvailableReplicas: 2, UnavailableReplicas: 1,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded"}}}
+		return k8s.Status().Update(w.ctx, d)
+	})
+	w.status("gw", v1alpha1.ConditionDegraded, true, "RolloutStuck")
+	w.status("gw", v1alpha1.ConditionReady, true, "Available") // the old pods still serve
+	w.event("gw", "RolloutStuck")
+	w.available("gw")
+	w.status("gw", v1alpha1.ConditionDegraded, false, "")
+}
+
+// Tasks hold redacted prompts, and nobody else may get them either.
+func TestForeignStoreGetsNoTasks(t *testing.T) {
+	w := newWorld(t)
+	w.create(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "gw-batch-store"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8080}}}})
+	w.quickstart(func(g *v1alpha1.TopologyGateway) {
+		g.Spec.Endpoints.Batch = v1alpha1.BatchEndpoints{Enabled: true, Offpeak: v1alpha1.OffpeakBatch{Enabled: true}}
+	})
+	w.status("gw", v1alpha1.ConditionDegraded, true, "NameConflict")
+	w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "ChildError")
+	if b := w.config("gw", nil).Config.Endpoints.Batch; b.StoreURL != "" || !b.Enabled {
+		t.Errorf("batch: %+v", b)
+	}
+}
+
+// kubernetes.io/pvc-protection keeps a deleted claim while a pod uses it.
+func TestDeletedStoreVolumeRecovers(t *testing.T) {
+	w := newWorld(t)
+	w.quickstart(func(g *v1alpha1.TopologyGateway) {
+		g.Spec.Endpoints.Batch = v1alpha1.BatchEndpoints{Enabled: true, Offpeak: v1alpha1.OffpeakBatch{Enabled: true}}
+	})
+	w.available("gw-batch-store")
+	w.status("gw", v1alpha1.ConditionBatchStoreReady, true, "Available")
+	pvc := &corev1.PersistentVolumeClaim{}
+	w.mustGet("gw-batch-store", pvc)
+	old := pvc.UID
+	w.delete(pvc)
+	w.status("gw", v1alpha1.ConditionBatchStoreReady, false, "Terminating")
+	w.gone("gw-batch-store", &appsv1.Deployment{})
+	// No pod is left, so the control plane lets go of the claim.
+	update(w, "gw-batch-store", pvc, func(o *corev1.PersistentVolumeClaim) { o.Finalizers = nil })
+	w.eventually("a new store on a new volume", func() error {
+		if err := w.get("gw-batch-store", pvc); err != nil || pvc.UID == old {
+			return fmt.Errorf("claim: %v", err)
+		}
+		return w.get("gw-batch-store", &appsv1.Deployment{})
+	})
 }
 
 func TestInvalidSpecKeepsTheLastGoodState(t *testing.T) {
@@ -792,8 +969,11 @@ func TestStatusOfTheOtherKinds(t *testing.T) {
 func TestServiceMonitor(t *testing.T) {
 	w := newWorld(t)
 	w.quickstart(func(g *v1alpha1.TopologyGateway) { g.Spec.Metrics.ServiceMonitor = true })
-	w.event("gw", "ServiceMonitorUnavailable")
-	w.status("gw", v1alpha1.ConditionDegraded, false, "")
+	// The client remembers a kind for ever: with -count=2 the CRD is only missing the first time.
+	if _, err := mgr.GetRESTMapper().RESTMapping(serviceMonitorGVK.GroupKind()); err != nil {
+		w.event("gw", "ServiceMonitorUnavailable")
+		w.status("gw", v1alpha1.ConditionDegraded, false, "")
+	}
 	crd := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "servicemonitors.monitoring.coreos.com"},
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{Group: serviceMonitorGVK.Group, Scope: apiextensionsv1.NamespaceScoped,
 			Names: apiextensionsv1.CustomResourceDefinitionNames{Plural: "servicemonitors", Singular: "servicemonitor", Kind: serviceMonitorGVK.Kind, ListKind: "ServiceMonitorList"},
@@ -809,6 +989,18 @@ func TestServiceMonitor(t *testing.T) {
 	if err := k8s.Create(w.ctx, u); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		w.ctx = context.Background() // the one of the test is over
+		if err := k8s.Delete(w.ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		w.eventually("the CRD is gone", func() error {
+			if err := k8s.Get(w.ctx, client.ObjectKeyFromObject(u), u); !apierrors.IsNotFound(err) {
+				return fmt.Errorf("still there: %v", err)
+			}
+			return nil
+		})
+	})
 	sm := newServiceMonitor("gw")
 	w.eventually("the ServiceMonitor exists", func() error {
 		if _, err := w.reconciler().Reconcile(w.ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: w.ns, Name: "gw"}}); err != nil {

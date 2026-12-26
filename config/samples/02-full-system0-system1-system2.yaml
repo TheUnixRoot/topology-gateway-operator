@@ -3,7 +3,8 @@
 #   System 1  fast calibrated decisions (/v1/systemone)
 #   System 2  chat and vision models in two tiers with failover, image generation and off-peak batch work
 #
-# Omitted selectors select every object of the namespace, so give each gateway a namespace of its own or use labels.
+# Without domainSelector and factualCardSelector a gateway uses every domain and card of the namespace, so give each gateway a
+# namespace of its own or use labels. Adapters come with the domains that name them; loraSelector adds others.
 apiVersion: v1
 kind: Secret
 metadata:

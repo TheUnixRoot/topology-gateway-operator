@@ -64,9 +64,9 @@ func (c *Client) Get(ctx context.Context, tenant, id string) (Task, error) {
 }
 
 // List returns tasks newest first, without results. after is the id of the last task of the previous page.
-func (c *Client) List(ctx context.Context, tenant string, limit int, after string) ([]Task, error) {
+func (c *Client) List(ctx context.Context, tenant string, limit int, after string) (tasks []Task, more bool, err error) {
 	if err := checkTenant(tenant); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	q := url.Values{}
 	if limit > 0 {
@@ -77,9 +77,9 @@ func (c *Client) List(ctx context.Context, tenant string, limit int, after strin
 	}
 	var out taskList
 	if err := c.do(ctx, http.MethodGet, "/internal/tasks?"+q.Encode(), tenant, nil, &out); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out.Data, nil
+	return out.Data, out.HasMore, nil
 }
 
 // Delete removes a task, and cancels it when it is running.

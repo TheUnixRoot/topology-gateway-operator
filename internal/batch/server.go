@@ -61,7 +61,7 @@ type Server struct {
 	taskSet
 }
 
-// NewServer starts the hourly purge; Close ends it.
+// NewServer starts the hourly purge and goes on with a drain that the end of the previous process interrupted; Close ends both.
 func NewServer(o ServerOptions) *Server {
 	s := &Server{store: o.Store, exec: o.Executor, keys: o.Keys, log: o.Logger, now: o.Now, backoff: o.RetryBackoff,
 		poll: drainPoll, grace: closeGrace, hard: closeHard, mem: semaphore.NewWeighted(bodyBudget), taskSet: taskSet{tasks: map[string]context.CancelFunc{}}}
@@ -91,6 +91,7 @@ func NewServer(o ServerOptions) *Server {
 			}
 		}
 	})
+	s.resume()
 	return s
 }
 
@@ -145,15 +146,24 @@ func (s *Server) Handler() http.Handler {
 		}
 		oai.WriteJSON(w, http.StatusOK, map[string]any{"status": "ready"})
 	})
-	root.HandleFunc("/internal/", func(w http.ResponseWriter, r *http.Request) {
+	internal := func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r.Header.Get("Authorization"), s.keys()) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			oai.WriteError(w, errUnauthorized())
 			return
 		}
 		api.ServeHTTP(w, r)
+	}
+	root.HandleFunc("/internal/", internal)
+	root.HandleFunc("/internal", internal) // or the mux redirects it, with an HTML body
+	h := oai.CleanPaths(root)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			// net/http waits for an announced body before it answers, also when the handler refused the request without reading it.
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(transferTime))
+		}
+		h.ServeHTTP(w, r)
 	})
-	return root
 }
 
 // authorized compares hashes, against every key, so that the time tells neither the length nor which key came close.
@@ -223,7 +233,9 @@ func (s *Server) postTask(w http.ResponseWriter, r *http.Request, tenant string)
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(transferTime))
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
-	_ = rc.SetReadDeadline(time.Time{})
+	if err == nil { // else the deadline stays, for the rest of the body that net/http waits for
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	var big *http.MaxBytesError
 	if errors.As(err, &big) {
 		return errTooLarge()

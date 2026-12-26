@@ -737,3 +737,112 @@ func TestPassthroughQuotaIsNotABackendFailure(t *testing.T) {
 		}
 	}
 }
+
+// A provider key belongs to one provider: neither a failover nor the fan-out of the caller may show it to another one.
+func TestPassthroughCredentialStaysWithOneOrigin(t *testing.T) {
+	const key = "Bearer client-key"
+	a, b, own := serve(t, answer(503, `{}`)), serve(t, answer(200, okBody)), serve(t, answer(200, okBody))
+	pass := func(b *config.Backend) { b.Auth = config.AuthPassthrough }
+	c := client(t, PoolOptions{}, backend("a", a.URL, 0, pass), backend("a2", a.URL+"/other", 1, pass), backend("b", b.URL, 2, pass, func(b *config.Backend) {
+		b.Tier, b.Capabilities = config.TierXL, append(b.Capabilities, config.CapEmbeddings)
+	}), backend("own", own.URL, 3))
+	call := chat()
+	call.ClientAuth, call.Requirement.Tier = key, config.TierXL
+	if got := names(c.Candidates(call.Requirement)); got != "a a2 own" {
+		t.Errorf("candidates: %s", got)
+	}
+	if r := must(t, c, call); outcomes(r) != "a:http_5xx a2:http_5xx own:ok" || a.hits.Load() != 2 {
+		t.Errorf("%s", outcomes(r))
+	}
+	if h, _, _ := b.last(); h != nil {
+		t.Errorf("another provider was called with %q", h.Get("Authorization"))
+	}
+	for name, want := range map[string]bool{"a": true, "a2": true, "b": false, "own": true} {
+		if breakerOf(c, name).CredentialReady != want {
+			t.Errorf("%s: credentialReady is not %v", name, want)
+		}
+	}
+	// Embeddings never carry the credential of a client, so they do not need the right to it.
+	_, _ = c.Embedder(c.cfg.Backend("b")).Embed(context.Background(), []string{"x"})
+	if h, _, _ := b.last(); h == nil || h.Get("Authorization") != "" {
+		t.Errorf("embeddings: %v", h)
+	}
+}
+
+// Encoders escape the characters of ordinary base64 tokens, and proxies pack the JSON they got into a string.
+func TestEchoedCredentialIsReplaced(t *testing.T) {
+	const token = "tok/en+with/slashes+AbC="
+	slashes := strings.ReplaceAll(token, "/", `\/`)
+	unicode := strings.NewReplacer("/", `\/`, "+", `\u002B`, "=", `\u003d`).Replace(token)
+	nested := strings.Trim(string(oai.Encode(string(oai.Encode(map[string]any{"message": token})))), `"`)
+	nested = strings.ReplaceAll(nested, "/", `\\/`)
+	const normal = `{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`
+	for form, cred := range map[string]string{"as is": token, "slashes": slashes, "unicode": unicode, "nested": nested} {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			sse    bool
+		}{
+			{"400", 400, `{"error":{"message":"headers: Bearer ` + cred + `"}}`, false},
+			{"400 as text", 400, "headers: Bearer " + cred, false},
+			{"400 in a key", 400, `{"detail":{"` + cred + `":1}}`, false},
+			{"200", 200, `{"error":{"message":"` + cred + `"}}`, false},
+			{"200 with choices", 200, `{"choices":[{"index":0,"error":{"message":"` + cred + `"}}]}`, false},
+			{"first event", 400, `data: {"error":{"code":400,"message":"` + cred + `"}}`, true},
+			{"later event", 200, "data: " + normal + "\n\n" + `data: {"error":{"code":502,"message":"` + cred + `"}}`, true},
+			{"later event with choices", 200, "data: " + normal + "\n\n" + `data: {"error":{"message":"` + cred + `"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, true},
+			{"event of a failed choice", 200, `data: {"choices":[{"index":0,"delta":{"content":""},"error":{"message":"` + cred + `"}}]}`, true},
+			{"event that is not JSON", 200, "data: " + normal + "\n\ndata: upstream said " + cred, true},
+		} {
+			a := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.sse {
+					sse(tc.body+"\n\n", done)(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			l := loaded(nil, backend("a", a.URL, 0))
+			l.Tokens["a"] = token
+			call := chat()
+			call.Stream = tc.sse
+			r := must(t, testPool(t, PoolOptions{}).Snapshot(l), call)
+			var out []string
+			if r.Stream == nil {
+				out = append(out, string(r.Body))
+			} else {
+				for data, err := r.Stream.Next(); err == nil; data, err = r.Stream.Next() {
+					out = append(out, string(data))
+				}
+			}
+			last := out[len(out)-1]
+			if got := strings.Join(out, "\n"); r.Status != tc.status || strings.Contains(got, cred) || strings.Contains(got, token) || !strings.Contains(last, `{"error":{`) || !json.Valid([]byte(last)) {
+				t.Errorf("%s, %s: %d %s", tc.name, form, r.Status, got)
+			}
+		}
+	}
+}
+
+func TestOrdinaryAnswersMayHoldADummyToken(t *testing.T) {
+	const body = `{"choices":[{"index":0,"message":{"content":"a \"token\""},"finish_reason":"stop"}],"error":null}`
+	for _, stream := range []bool{false, true} {
+		h := answer(200, body)
+		if stream {
+			h = sse("data: "+body+"\n\n", done)
+		}
+		l := loaded(nil, backend("a", serve(t, h).URL, 0))
+		l.Tokens["a"] = "token"
+		call := chat()
+		call.Stream = stream
+		r := must(t, testPool(t, PoolOptions{}).Snapshot(l), call)
+		got := r.Body
+		if stream {
+			got, _ = r.Stream.Next()
+		}
+		if string(got) != body {
+			t.Errorf("changed to %s", got)
+		}
+	}
+}

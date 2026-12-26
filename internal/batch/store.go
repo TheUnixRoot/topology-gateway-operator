@@ -395,10 +395,30 @@ func (s *Store) prepareDrain(ctx context.Context) (int64, error) {
 	if err := s.recover(ctx); err != nil {
 		return 0, err
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE tasks SET not_before = 0 WHERE status = 'pending' AND not_before > 0`); err != nil {
-		return 0, storeError(err)
+	if err := s.lift(ctx); err != nil {
+		return 0, err
 	}
 	return s.pending(ctx)
+}
+
+// lift makes every pending task due now.
+func (s *Store) lift(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET not_before = 0 WHERE status = 'pending' AND not_before > 0`)
+	return storeError(err)
+}
+
+// setDrainMark records the drain that is active, so that the next process can go on with it. drainNone clears the mark.
+func (s *Store) setDrainMark(ctx context.Context, mode int) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO meta (key, value) VALUES ('draining', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, mode)
+	return storeError(err)
+}
+
+func (s *Store) drainMark(ctx context.Context) (mode int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'draining'`).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return drainNone, nil
+	}
+	return mode, storeError(err)
 }
 
 func (s *Store) pending(ctx context.Context) (n int64, err error) {

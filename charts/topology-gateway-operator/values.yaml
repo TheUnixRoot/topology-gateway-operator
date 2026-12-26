@@ -59,8 +59,9 @@ metrics:
     labels: {}
 
 webhook:
-  # -- Admission webhooks: they report invalid references at apply time instead of in the status. Off by default because they
-  # need a certificate.
+  # -- Admission webhooks: they refuse invalid specs at apply time instead of reporting them in the status. References to missing
+  # objects are always reported in the status, because objects may be created in any order. Off by default because they need a
+  # certificate.
   enabled: false
   # -- Fail rejects writes while the operator is down, Ignore lets them through.
   failurePolicy: Fail

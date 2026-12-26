@@ -183,14 +183,13 @@ func newPolicyReconciler(c client.Client) *statusReconciler[*v1alpha1.GuardPolic
 		new:    func() *v1alpha1.GuardPolicy { return &v1alpha1.GuardPolicy{} },
 		status: func(o *v1alpha1.GuardPolicy) any { return &o.Status },
 		evaluate: func(_ context.Context, o *v1alpha1.GuardPolicy) error {
-			p, st := o.DeepCopy(), &o.Status
-			validation.DefaultGuardPolicy(p)
-			errs := validation.GuardPolicy(p)
+			st := &o.Status
+			p, errs := usablePolicy(o)
 			validFrom(&st.Conditions, o.Generation, errs)
 			readyFrom(&st.Conditions, o.Generation, true, errs, "")
 			st.PolicyHash = ""
 			if len(errs) == 0 {
-				st.PolicyHash = policyHash(policyConfig(p))
+				st.PolicyHash = policyHash(p)
 			}
 			st.ObservedGeneration = o.Generation
 			return nil

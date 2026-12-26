@@ -46,6 +46,15 @@ func TestTextLoopDetects(t *testing.T) {
 		{"with a counter", repeat(30, func(i int) string {
 			return fmt.Sprintf("Attempt %d: I am going to read the recipes again.\nNothing new, checking once more.\n", i)
 		}), LoopSentenceCycle, 1200},
+		{"with a counter out of ten", repeat(30, func(i int) string {
+			return fmt.Sprintf("**Attempt #%d** (%d/10): reading the recipes at 10:%02d:07 again.\n", i, i, i)
+		}), LoopSentenceCycle, 1200},
+		{"with a counter and no blanks", repeat(30, func(i int) string {
+			return fmt.Sprintf("第%d次尝试：我再读一遍配置文件，看看有没有错误。\n", i)
+		}), LoopSentenceCycle, 1200},
+		{"the same item", strings.Repeat("- I am going to read node-1 again\n", 30), LoopSentenceCycle, 600},
+		{"the same item under every ordinal", repeat(30, func(i int) string { return fmt.Sprintf("%d) I am going to read the file again\n", i+1) }), LoopSentenceCycle, 600},
+		{"the same marker", strings.Repeat("Sending it to [PII:EMAIL_1] once more.\n", 30), LoopSentenceCycle, 600},
 		{"Spanish, with ellipsis", strings.Repeat("Vuelvo a mirar el fichero de configuración… Nada nuevo por aquí… ", 40), LoopSentenceCycle, 1200},
 		{"the same row of numbers", strings.Repeat("| 2026 | 17 | 22 | 11 | 19 | 88 |\n", 60), LoopSentenceCycle, 600},
 		{"block without line breaks", "[" + strings.Repeat(block, 60), LoopPeriodicBlock, 1400},
@@ -82,6 +91,16 @@ func TestTextLoopLetsLegitimateTextThrough(t *testing.T) {
 		"minified JSON": "[" + repeat(400, func(i int) string {
 			return fmt.Sprintf(`{"id":%d,"name":"item-%d","enabled":true,"weight":%d},`, i, i, i*i)
 		}),
+		"bullets": repeat(30, func(i int) string { return fmt.Sprintf("- Node %d is ready with %d pods\n", i, 7*i%31) }),
+		"ordinals": repeat(30, func(i int) string {
+			return fmt.Sprintf("%d. Server %d is ready. It runs %d pods right now.\n", i+1, i, 7*i%31)
+		}),
+		"nested bullets":            repeat(30, func(i int) string { return fmt.Sprintf("  • **Invoice %d** is due on day %d\n", i, i%28) }),
+		"numbered names":            repeat(30, func(i int) string { return fmt.Sprintf("kubectl drain worker-node-%02d\n", i) }),
+		"addresses":                 repeat(30, func(i int) string { return fmt.Sprintf("Host 10.0.0.%d answers to the ping\n", i) }),
+		"days":                      repeat(30, func(i int) string { return fmt.Sprintf("2026-01-%02d was a day without incidents\n", i+1) }),
+		"redacted values":           repeat(30, func(i int) string { return fmt.Sprintf("Email: [PII:EMAIL_%d]\n", i+1) }),
+		"redacted bullets":          repeat(30, func(i int) string { return fmt.Sprintf("- Email: [PII:EMAIL_%d]\n", i+1) }),
 		"repeated lines in a fence": "Here it is:\n\n```yaml\n" + strings.Repeat("- name: placeholder-value\n  enabled: true\n", 80) + "```\nAnything else?\n",
 		"a row of zeros":            "[" + strings.Repeat("0, ", 800) + "0]",
 		"a long rule":               strings.Repeat("=", 1500) + "\n",

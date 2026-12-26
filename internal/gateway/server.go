@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/batch"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/cards"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
@@ -27,14 +29,16 @@ import (
 )
 
 const (
-	maxRequestBytes   = 32 << 20
-	bodyReadTimeout   = 60 * time.Second
 	stickyEntries     = 10_000
 	stickyTTL         = 30 * time.Minute
 	eventBuffer       = 1024
 	heartbeatInterval = 15 * time.Second
 	warmRetryInterval = 15 * time.Second
 	warmTimeout       = 60 * time.Second
+
+	// A client that stops reading must not hold its handler and the upstream connection for ever.
+	answerWriteTimeout = 2 * time.Minute
+	eventWriteTimeout  = 30 * time.Second // of a stream
 )
 
 // Options of a Server.
@@ -63,6 +67,7 @@ type Server struct {
 	routing *router.State
 	loops   *guard.LoopState
 	sticky  *vsr.Sticky
+	bodies  *semaphore.Weighted // memory of the request bodies in flight
 	started time.Time
 
 	snap     atomic.Pointer[snapshot]
@@ -97,7 +102,7 @@ func New(o Options) (*Server, error) {
 		o.Logger = slog.Default()
 	}
 	s := &Server{opts: o, log: o.Logger, metrics: telemetry.NewMetrics(), bus: telemetry.NewBus(eventBuffer), routing: router.NewState(),
-		loops: guard.NewLoopState(), sticky: vsr.NewSticky(stickyEntries, stickyTTL), started: time.Now(), warm: make(chan struct{}, 1)}
+		loops: guard.NewLoopState(), sticky: vsr.NewSticky(stickyEntries, stickyTTL), bodies: semaphore.NewWeighted(bodyBudget), started: time.Now(), warm: make(chan struct{}, 1)}
 	s.pool = upstream.NewPool(upstream.PoolOptions{Transport: o.Transport, OnBreaker: func(name, from, to string) {
 		s.metrics.BreakerState(name, to)
 		s.bus.Publish(telemetry.Event{Type: "breaker", Backend: name, From: from, To: to})
@@ -182,7 +187,7 @@ func (s *Server) build(l *config.Loaded) (*snapshot, error) {
 		if len(l.GatewayKeys) > 0 {
 			key = l.GatewayKeys[0]
 		}
-		sn.store = batch.NewClient(cfg.Endpoints.Batch.StoreURL, key, &http.Client{Timeout: 30 * time.Second})
+		sn.store = batch.NewClient(cfg.Endpoints.Batch.StoreURL, key, nil) // its own transport never uses a proxy
 	}
 	return sn, nil
 }

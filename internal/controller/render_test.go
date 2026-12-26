@@ -12,6 +12,7 @@ import (
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/validation"
 )
 
@@ -185,6 +186,14 @@ func TestRender(t *testing.T) {
 				t.Error("a missing Secret must not open the gateway")
 			}
 		}},
+		{name: "passthrough to two origins", setup: func(in *Inputs) {
+			in.Gateway.Spec.Backends = append(in.Gateway.Spec.Backends, v1alpha1.GatewayBackendRef{Name: "a", Priority: ptr(int32(9))})
+			in.Backends["a"] = testBackend("a")
+			for _, b := range in.Backends {
+				b.Spec.Auth = v1alpha1.BackendAuth{Mode: v1alpha1.AuthModePassthrough}
+			}
+			in.Backends["a"].Spec.BaseURL = "https://other.example.com/v1"
+		}, backends: "b,a", issues: "PassthroughOrigin"},
 		{name: "embeddings", setup: func(in *Inputs) {
 			in.Backends["b"].Spec.Capabilities = append(in.Backends["b"].Spec.Capabilities, v1alpha1.CapabilityEmbeddings)
 			in.Gateway.Spec.Routing.EmbeddingBackendRef = "other"
@@ -285,6 +294,79 @@ func TestRenderPolicy(t *testing.T) {
 	in.Policy.Spec.Art9.ExtraRules[0].Category = "NOPE"
 	if out := Render(in); policyHash(out.Config.Policy) != def || reasons(out.PolicyIssues) != "PolicyInvalid" {
 		t.Errorf("an invalid policy must fall back to the closed defaults: %+v %v", out.Config.Policy, out.PolicyIssues)
+	}
+}
+
+// A policy that breaks or goes away must not loosen what the pods already enforce.
+func TestBrokenPolicyNeverLoosens(t *testing.T) {
+	rule := func(term string) config.Art9Rule { return config.Art9Rule{Category: "HEALTH", Term: term, Weight: 0.6} }
+	strict := config.DefaultPolicy()
+	strict.Name, strict.PII.Rehydrate, strict.Art9.Threshold, strict.FinOps.MaxReqCostUSD = "strict", false, 0.3, 0.1
+	strict.LoopGuard = config.LoopGuard{MaxToolRepeats: 2, MaxIdenticalRequests: 3, WindowSeconds: 600, DetectTextStreamLoops: true}
+	strict.Art9.ExtraRules = []config.Art9Rule{rule("code zeta")}
+	loose := config.Policy{Name: "loose", FailMode: "audit", PII: config.PIIPolicy{Rehydrate: true, SkipForLocalBackends: true},
+		Art9: config.Art9Policy{Threshold: 1, AllowOnLocalBackends: true, DisabledCategories: []string{"HEALTH"}}, LoopGuard: config.LoopGuard{WindowSeconds: 1}}
+	old := strict // written by a release that accepted more
+	old.Art9.Threshold, old.Art9.ExtraRules = -1, []config.Art9Rule{rule("ªº"), rule("code zeta"), rule("--"), {Category: "NOPE", Term: "x", Weight: 1}}
+	oldWant := strict
+	oldWant.Art9.Threshold = 0
+	added := strict
+	added.Art9.ExtraRules = []config.Art9Rule{rule("code zeta"), rule("code eta")}
+	fresh := config.DefaultPolicy()
+	fresh.Art9.ExtraRules = []config.Art9Rule{rule("code eta")}
+
+	broken := &v1alpha1.GuardPolicy{Spec: v1alpha1.GuardPolicySpec{FailMode: v1alpha1.FailModeAudit, Art9: v1alpha1.Art9Policy{Block: ptr(false), Threshold: ptr(1.0),
+		ExtraRules: []v1alpha1.Art9Rule{{Category: "HEALTH", Term: "code eta", Weight: 0.6}, {Category: "HEALTH", Term: "--", Weight: 1}}}}}
+	const plain, tightened = "the fail-closed defaults apply", "the fail-closed defaults apply, tightened by the last published policy"
+	for _, tc := range []struct {
+		name    string
+		policy  *v1alpha1.GuardPolicy
+		last    *config.Policy
+		want    config.Policy
+		message string
+	}{
+		{"nothing was published", nil, nil, config.DefaultPolicy(), plain},
+		{"missing", nil, &strict, strict, tightened},
+		{"missing after a loose one", nil, &loose, config.DefaultPolicy(), plain},
+		{"missing after an old release", nil, &old, oldWant, tightened},
+		{"invalid", broken, &strict, added, tightened},
+		{"invalid from the start", broken, nil, fresh, tightened},
+	} {
+		in := inputs(testGateway("b"), testBackend("b"))
+		in.Gateway.Spec.PolicyRef, in.Policy, in.LastPolicy = "p", tc.policy, tc.last
+		for range 2 { // the second time on top of its own result, like the next reconciliation
+			out := Render(in)
+			if policyHash(out.Config.Policy) != policyHash(tc.want) {
+				t.Errorf("%s: published %+v, want %+v", tc.name, out.Config.Policy, tc.want)
+			}
+			if m := joinIssues(out.PolicyIssues); !strings.Contains(m, tc.message) || (tc.message == plain && strings.Contains(m, "tightened")) {
+				t.Errorf("%s: message %q", tc.name, m)
+			}
+			if _, err := guard.NewEngine(out.Config.Policy); err != nil {
+				t.Errorf("%s: the data plane refuses the policy: %v", tc.name, err)
+			}
+			in.LastPolicy = &out.Config.Policy
+		}
+	}
+}
+
+// The three judges of a term agree: the operator, the configuration and the detector.
+func TestEveryAcceptedTermLoadsInTheDataPlane(t *testing.T) {
+	check := func(term string) {
+		p := &v1alpha1.GuardPolicy{Spec: v1alpha1.GuardPolicySpec{Art9: v1alpha1.Art9Policy{ExtraRules: []v1alpha1.Art9Rule{{Category: "HEALTH", Term: term, Weight: 1}}}}}
+		validation.DefaultGuardPolicy(p)
+		x := policyConfig(p)
+		x.Art9.DisabledCategories = config.Art9Categories // keeps the lexicon small
+		_, err := guard.NewEngine(x)
+		if accepted := len(validation.GuardPolicy(p)) == 0; accepted != x.Art9.ExtraRules[0].Valid() || (accepted && err != nil) {
+			t.Errorf("%q: accepted by the operator %v, by the configuration %v, by the detector: %v", term, accepted, x.Art9.ExtraRules[0].Valid(), err)
+		}
+	}
+	for r := rune(0x21); r < 0x250; r++ {
+		check(string([]rune{r, r}))
+	}
+	for _, s := range []string{"ªº", "1.ª", "Ａ", "日本", "\u0301\u0301", "\u200b\u200b", strings.Repeat("a", 129), "a b c d e f g h i"} {
+		check(s)
 	}
 }
 
