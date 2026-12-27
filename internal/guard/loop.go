@@ -117,22 +117,42 @@ func safeName(s string) string {
 	return s
 }
 
-// maxRepeats returns the tool call that appears most often with the same arguments in the history of a request.
+// maxRepeats returns the tool call that the conversation repeats most often with the same arguments, since the last call that was new.
+// An agent that runs its tests again after every edit is at work: each edit is a call that was not there before. One that only makes
+// calls it has made already, alone or in turns, is in a loop. Results do not count, because timings make equal ones differ.
 func maxRepeats(body map[string]any) (n int, name string) {
-	seen := map[[sha256.Size]byte]int{}
-	call := func(tool string, args any) {
-		k := digest(tool, canonical(args))
-		if seen[k]++; seen[k] > n {
-			n, name = seen[k], tool
-		}
-	}
 	history := body["messages"]
 	if history == nil {
 		history = body["input"]
 	}
-	toolCalls(history, 0, call)
+	type repeats struct {
+		tool  string
+		n     int
+		since int // the number of different calls when n was last set to zero
+	}
+	calls := map[[sha256.Size]byte]*repeats{}
+	toolCalls(history, 0, func(tool string, args any) {
+		k := digest(tool, canonical(args))
+		c := calls[k]
+		if c == nil {
+			c = &repeats{tool: tool}
+			calls[k] = c
+		}
+		if c.since != len(calls) {
+			c.n, c.since = 0, len(calls)
+		}
+		c.n++
+	})
+	for _, c := range calls {
+		if c.since == len(calls) && (c.n > n || c.n == n && c.tool < name) { // the name must not depend on the order of a map
+			n, name = c.n, c.tool
+		}
+	}
 	return n, name
 }
+
+// hostedCalls are calls of tools that the provider defines and the client runs, with the field of their arguments.
+var hostedCalls = map[string]string{"local_shell_call": "action", "shell_call": "action", "apply_patch_call": "operation"}
 
 // toolCalls visits the tool calls of a conversation in the usual shapes: tool_calls, content parts and response items.
 func toolCalls(v any, depth int, call func(tool string, args any)) {
@@ -145,6 +165,15 @@ func toolCalls(v any, depth int, call func(tool string, args any)) {
 			toolCalls(e, depth+1, call)
 		}
 	case map[string]any:
+		str := func(keys ...string) string {
+			for _, k := range keys {
+				if s, _ := x[k].(string); s != "" {
+					return s
+				}
+			}
+			return ""
+		}
+		kind := str("type")
 		for obj, field := range toolFields {
 			if f, _ := x[obj].(map[string]any); f != nil {
 				if name, _ := f["name"].(string); name != "" {
@@ -153,12 +182,21 @@ func toolCalls(v any, depth int, call func(tool string, args any)) {
 				}
 			}
 		}
-		switch x["type"] {
-		case "tool_call", "tool_use", "function_call", "custom_tool_call":
-			if name, _ := x["name"].(string); name != "" {
+		name := str("name")
+		if server := str("namespace", "server_name", "server_label"); server != "" && name != "" {
+			name = server + "." + name // servers have tools of the same name
+		}
+		if hostedCalls[kind] != "" {
+			name = kind
+		}
+		switch kind {
+		case "tool_call", "tool_use", "function_call", "custom_tool_call", "server_tool_use", "mcp_tool_use", "mcp_call", "local_shell_call", "shell_call", "apply_patch_call":
+			if name != "" {
 				args := x["arguments"]
-				if args == nil {
-					args = x["input"]
+				for _, k := range []string{"input", hostedCalls[kind]} {
+					if args == nil {
+						args = x[k]
+					}
 				}
 				call(name, args)
 				return

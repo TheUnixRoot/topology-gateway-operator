@@ -37,6 +37,10 @@ topology login --gateway https://gateway.example.com --device-flow
 - The claim with the groups, for `TeamPolicy`.
 - Refresh tokens, or people sign in again every time a token ends.
 
+### URLs
+
+The hosts of the gateway, the issuer and the endpoints of the provider may only have letters, digits, `.`, `-` and `_` (and a port, or an IPv6 address without a zone). Write an internationalised name in its `xn--` form. In the path of the gateway, `$`, `&`, `,` and `;` are percent-encoded, because the URL is part of commands for a shell.
+
 ## Tokens
 
 `topology token` prints a token that is valid for 60 seconds or more, and nothing else. It refreshes when needed; calls in parallel share one refresh, so rotating refresh tokens are safe. If the provider is away, it prints the old token while that is valid. If the provider only issues tokens shorter than 60 seconds, every call refreshes.
@@ -48,7 +52,7 @@ topology login --gateway https://gateway.example.com --device-flow
 | 2 | wrong usage |
 | 3 | only a new `topology login` helps |
 
-The gateway is the one of `--gateway`, of `TOPOLOGY_GATEWAY`, or of the last login. Sessions of several gateways can exist at the same time; `topology logout` forgets one. They are in `sessions.json` below `topology` in the configuration directory of the user (`~/.config`, `~/Library/Application Support`, `%AppData%`), or in `TOPOLOGY_CONFIG_DIR`. The file has mode 0600 and holds the refresh token in clear text, like the files of most command-line tools: protect the home directory.
+The gateway is the one of `--gateway`, of `TOPOLOGY_GATEWAY`, or of the last login. Sessions of several gateways can exist at the same time; `topology logout` forgets one, and fails with exit code 1 when `--gateway` or `TOPOLOGY_GATEWAY` names one that has no session. They are in `sessions.json` below `topology` in the configuration directory of the user (`~/.config`, `~/Library/Application Support`, `%AppData%`), or in `TOPOLOGY_CONFIG_DIR`. The file has mode 0600 and holds the refresh token in clear text, like the files of most command-line tools: protect the home directory.
 
 `topology whoami` decodes the token on this computer. It does not verify the signature; only the gateway does.
 
@@ -59,7 +63,7 @@ topology configure claude-code            # prints the settings and the path of 
 topology configure claude-code --write    # merges them into the file
 ```
 
-`--write` only touches the keys it needs. Comments, order and other settings stay, and the old file is kept as `<file>.<time>.bak`. It changes nothing when the file is already right, is a symbolic link, cannot be parsed, or holds a key of another service that the agent would send to the gateway. No token is ever written to the file of an agent.
+`--write` only touches the keys it needs. Comments, order and other settings stay, and the old file is kept as `<file>.<time>.bak`. It changes nothing when the file is already right, is a symbolic link, cannot be parsed, has a key twice that matters here, or holds a key of another service that the agent would send to the gateway. Headers and query parameters of your own (`ANTHROPIC_CUSTOM_HEADERS`, `http_headers`, `env_http_headers` and `query_params` of Codex, `options.headers` of OpenCode) count as such when the base URL next to them is not that of the gateway. No token is ever written to the file of an agent.
 
 | Agent | File | Endpoint | Token | Checked with |
 |---|---|---|---|---|
@@ -85,7 +89,7 @@ Checked on 2026-12-27 on Linux: each agent, with the settings that `--write` mak
 }
 ```
 
-`ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` win over the helper: unset them. `/status` shows what is in use.
+`ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` win over the helper: unset them. `ANTHROPIC_CUSTOM_HEADERS` goes to the gateway too, so it must not hold a key of another service. `/status` shows what is in use.
 
 ### Codex
 
@@ -136,6 +140,8 @@ As with OpenCode, start it again when the token ends. Do not use `cline auth` or
 | `the gateway needs a token for the audience ...` | The provider does not put the audience in the tokens of this client. |
 | `the identity provider calls itself ...` | The issuer of the gateway differs from the one in the discovery document. |
 | `the endpoint "messages" ... is off at this gateway` | Set `spec.endpoints.messages: true` (or `responses`). |
+| `has a host with characters other than ...` | Write the internationalised name in its `xn--` form. |
+| `there is no session for ...` | `logout` got the URL of another gateway. The message lists those with a session. |
 | `wrong state` | The browser answered an older login. Start again. |
 
-Error messages never contain tokens. Long words in the messages of a provider are replaced by `[withheld]`, because they could be one.
+Error messages never contain tokens. Long words in the messages of a server and of the network are replaced by `[withheld]`, because they could be one.

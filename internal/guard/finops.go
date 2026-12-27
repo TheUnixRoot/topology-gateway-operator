@@ -87,8 +87,12 @@ func (c *counter) walk(v any, key string) {
 			c.walk(e, key)
 		}
 	case map[string]any:
+		mime := mediaType(x)
 		for k, e := range x {
 			c.runes += int64(utf8.RuneCountInString(k))
+			if k == "data" && (x["type"] == "text" || mime != "" && textual(mime)) { // a document, not media
+				k = ""
+			}
 			c.walk(e, k)
 		}
 	}

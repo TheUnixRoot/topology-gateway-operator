@@ -94,15 +94,35 @@ func (a *app) run(ctx context.Context, args []string) int {
 	case errors.Is(err, errFlags):
 		return exitUsage
 	}
-	fmt.Fprintln(a.stderr, "error:", err)
+	a.say("error: %s", err)
 	if errors.Is(err, errLogin) {
 		return exitLogin
 	}
 	return exitError
 }
 
-// say writes for people. stdout is only for results that programs read.
-func (a *app) say(format string, args ...any) { fmt.Fprintf(a.stderr, format+"\n", args...) }
+// say writes for people. stdout is only for results that programs read. Texts and errors may repeat what a server or a file says, so
+// they become one line without control characters; the line ends of a message are in its format.
+func (a *app) say(format string, args ...any) {
+	for i, x := range args {
+		switch x := x.(type) {
+		case string:
+			args[i] = oneLine(x)
+		case error:
+			args[i] = clean(x.Error(), 4000)
+		}
+	}
+	fmt.Fprintf(a.stderr, format+"\n", args...)
+}
+
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if printable(r) {
+			return r
+		}
+		return ' '
+	}, s)
+}
 
 func (a *app) flags(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet("topology "+name, flag.ContinueOnError)
@@ -174,16 +194,12 @@ func self() string {
 // clean makes text of a server fit for a terminal: one line, no control or formatting characters, bounded.
 func clean(s string, limit int) string {
 	var b strings.Builder
-	for _, r := range s {
+	for _, r := range oneLine(s) {
 		if b.Len() >= limit {
 			b.WriteString("...")
 			break
 		}
-		if printable(r) {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte(' ')
-		}
+		b.WriteRune(r)
 	}
 	return strings.TrimSpace(b.String())
 }

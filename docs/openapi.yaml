@@ -484,7 +484,9 @@ paths:
       summary: Create a batch at the provider
       description: |
         Passes the batch to the Batch API of a backend with provider batches enabled. Inline requests are inspected and redacted like
-        live ones; the contents of a file that was uploaded to the provider beforehand are out of reach of the gateway.
+        live ones; the contents of a file that was uploaded to the provider beforehand are out of reach of the gateway. Members of a team
+        get the model of the chosen backend in every inline request; an uploaded file is refused (`tier_not_allowed`, or `budget_exceeded`
+        while the budget lowers the tier) when their tier is limited, and any batch (`domain_not_allowed`) when their domains are.
       parameters:
         - $ref: '#/components/parameters/TenantId'
         - $ref: '#/components/parameters/UpstreamAuthorization'
@@ -1147,7 +1149,8 @@ components:
     Forbidden:
       description: |
         The TeamPolicy of the caller does not allow it: no policy applies (`team_required`), or the endpoint (`endpoint_not_allowed`), the
-        domain (`domain_not_allowed`) or every tier that could serve it (`tier_not_allowed`) is outside of what the team may use.
+        domain (`domain_not_allowed`) or every tier that could serve it (`tier_not_allowed`) is outside of what the team may use. It is
+        `team_required` too when the token does not hold the groups of its owner and a policy depends on them.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -1198,10 +1201,10 @@ components:
           example: {error: {message: Compressed bodies cannot be inspected; send the request uncompressed., type: invalid_request_error, param: null, code: unsupported_encoding}}
     GuardLimit:
       description: |
-        A limit of the guard policy: the conversation repeats a tool call (`tool_loop_detected`), the same request came too often
+        A limit of the guard policy: the conversation repeats a tool call without any new one in between (`tool_loop_detected`), the same request came too often
         (`identical_request_loop`), the worst-case cost is over the cap (`request_cost_exceeded`), or the budget of the team is used up
-        (`budget_exceeded`, with `X-Should-Retry: false`). A 429 of the backend is only
-        relayed when no other backend could answer.
+        (`budget_exceeded`). All but `identical_request_loop` carry `X-Should-Retry: false`, because the same request would be refused
+        again. A 429 of the backend is only relayed when no other backend could answer.
       headers:
         Retry-After: {$ref: '#/components/headers/Retry-After'}
         X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
@@ -1214,7 +1217,7 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
           examples:
             toolLoop:
-              value: {error: {message: The conversation repeats the same tool call 5 times; the limit is 5., type: topology_policy_violation, param: null, code: tool_loop_detected, rule: max_tool_repeats, limit: 5, observed: 5, retry_after: 60}}
+              value: {error: {message: The conversation repeats the same tool call 6 times; the limit is 5., type: topology_policy_violation, param: null, code: tool_loop_detected, rule: max_tool_repeats, limit: 5, observed: 6, retry_after: 60}}
             identicalRequests:
               value: {error: {message: The same request was sent 6 times within the window; the limit is 5., type: topology_policy_violation, param: null, code: identical_request_loop, rule: max_identical_requests, limit: 5, observed: 6, retry_after: 42}}
             cost:

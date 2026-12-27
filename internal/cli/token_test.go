@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -336,5 +337,42 @@ func TestWhoamiWithoutTheGateway(t *testing.T) {
 	must(t, os.WriteFile(sessionFile(), raw, 0o600))
 	if r := p.run("whoami"); r.code != exitLogin {
 		t.Errorf("%+v", r)
+	}
+}
+
+// A typo must not leave a refresh token on a computer that the user believes to be clean.
+func TestLogoutOfAnUnknownGateway(t *testing.T) {
+	home(t)
+	p := newIDP(t)
+	p.login()
+	r := p.run("logout", "--gateway", "https://typo.example.com")
+	if has(t, r.errOut, "there is no session for https://typo.example.com", p.gateway.URL); r.code != exitError || strings.Contains(r.errOut, "Forgot") {
+		t.Errorf("%+v", r)
+	}
+	if len(readSessions(t).Gateways) != 1 {
+		t.Error("the other session is gone")
+	}
+	if r := p.run("logout"); r.code != 0 || len(readSessions(t).Gateways) != 0 {
+		t.Errorf("%+v", r)
+	}
+	r = p.run("logout", "--gateway", p.gateway.URL)
+	if has(t, r.errOut, "there is no session for "+p.gateway.URL); r.code != exitError {
+		t.Errorf("%+v", r)
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("no space left") }
+
+func TestResultsThatCannotBeWritten(t *testing.T) {
+	home(t)
+	p := newIDP(t)
+	p.login()
+	for _, args := range [][]string{{"token"}, {"whoami"}, {"configure", "codex"}} {
+		r := p.command(t.Context(), func(a *app) { a.stdout = brokenWriter{} }, args...)
+		if r.code != exitError || !strings.Contains(r.errOut, "no space left") {
+			t.Errorf("%v: %+v", args, r)
+		}
 	}
 }

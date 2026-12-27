@@ -82,7 +82,8 @@ type FinOpsPolicy struct {
 
 // LoopGuardPolicy stops runaway agents.
 type LoopGuardPolicy struct {
-	// MaxToolRepeats is how often the same tool call may appear in a conversation. 0 disables the check.
+	// MaxToolRepeats is how often a conversation may repeat a tool call with the same arguments without making any call that is new.
+	// 0 disables the check.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=1000
 	// +kubebuilder:default=5

@@ -54,8 +54,11 @@ func (a *app) configure(ctx context.Context, args []string) error {
 		return err
 	}
 	all, err := loadForUse(st)
-	if err != nil && *gateway == "" {
-		return err
+	if err != nil {
+		if *gateway == "" {
+			return err
+		}
+		a.say("warning: %v", err)
 	}
 	if all == nil {
 		all = &sessions{}
@@ -138,7 +141,10 @@ func (a *app) plan(p *profile) (old []byte, d *document, mode fs.FileMode, err e
 	case err != nil:
 		return
 	case info.Mode()&fs.ModeSymlink != 0:
-		target, _ := filepath.EvalSymlinks(p.path)
+		target, err := filepath.EvalSymlinks(p.path)
+		if err != nil { // it leads nowhere
+			target, _ = os.Readlink(p.path)
+		}
 		return nil, nil, 0, fmt.Errorf("%s is a symbolic link to %s: add the settings there yourself", p.path, target)
 	case !info.Mode().IsRegular():
 		return nil, nil, 0, fmt.Errorf("%s is not a regular file", p.path)
@@ -213,6 +219,17 @@ func (a *app) backup(path string, data []byte, mode fs.FileMode) (string, error)
 	}
 }
 
+// foreign tells whether an agent now sends its requests to another service than the gateway.
+func (s setting) foreign(baseURL string) bool {
+	if baseURL == "" {
+		return false
+	}
+	old, err := gatewayURL(baseURL, true)
+	return err != nil || old != s.gateway
+}
+
+const foreignHeaders = "%s is set, and the base URL is that of another service: the agent would send it to the gateway. Remove it first"
+
 func (a *app) profile(agent string, s setting) (*profile, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -230,12 +247,18 @@ func (a *app) profile(agent string, s setting) (*profile, error) {
 				a.say("warning: %s is set in this environment. Claude Code prefers it to the helper and sends it to the gateway: unset it.", k)
 			}
 		}
+		if os.Getenv("ANTHROPIC_CUSTOM_HEADERS") != "" {
+			a.say("warning: ANTHROPIC_CUSTOM_HEADERS is set in this environment. Claude Code sends it to the gateway: unset it if it holds a key of another service.")
+		}
 		return &profile{path: filepath.Join(dir("CLAUDE_CONFIG_DIR", ".claude"), "settings.json"), needs: "messages",
 			edit: func(d *document) {
 				for _, k := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} {
-					if d.text("env", k) != "" {
+					if d.has("env", k) {
 						d.fail("it sets env.%s, which Claude Code would send to the gateway in place of your token. Remove it first", k)
 					}
+				}
+				if d.has("env", "ANTHROPIC_CUSTOM_HEADERS") && s.foreign(d.text("env", "ANTHROPIC_BASE_URL")) {
+					d.fail(foreignHeaders, "env.ANTHROPIC_CUSTOM_HEADERS")
 				}
 				if s.model != "" {
 					d.set(s.model, "model")
@@ -251,6 +274,11 @@ func (a *app) profile(agent string, s setting) (*profile, error) {
 			for _, k := range []string{"env_key", "experimental_bearer_token", "requires_openai_auth", "aws", "gateway_oauth"} {
 				if d.hasTOML(append(slices.Clone(table), k)...) {
 					d.fail("[model_providers.topology] has %s, which Codex does not accept together with a token command. Remove it first", k)
+				}
+			}
+			for _, k := range []string{"http_headers", "env_http_headers", "query_params"} {
+				if d.hasTOML(append(slices.Clone(table), k)...) && s.foreign(d.textTOML(append(slices.Clone(table), "base_url")...)) {
+					d.fail(foreignHeaders, "model_providers.topology."+k)
 				}
 			}
 			d.setTOML(nil, "model_provider", "topology")
@@ -273,6 +301,9 @@ func (a *app) profile(agent string, s setting) (*profile, error) {
 		}
 		return &profile{path: path, needs: "chat", edit: func(d *document) {
 			in := func(k ...string) []string { return append([]string{"provider", "topology"}, k...) }
+			if d.has(in("options", "headers")...) && s.foreign(d.text(in("options", "baseURL")...)) {
+				d.fail(foreignHeaders, "provider.topology.options.headers")
+			}
 			d.init("https://opencode.ai/config.json", "$schema")
 			d.set("@ai-sdk/openai-compatible", in("npm")...)
 			d.init("Topology Gateway", in("name")...)
@@ -280,7 +311,7 @@ func (a *app) profile(agent string, s setting) (*profile, error) {
 			d.set("{env:TOPOLOGY_TOKEN}", in("options", "apiKey")...)
 			d.init(model, in("models", model, "name")...)
 		}, notes: []string{"OpenCode cannot run a token command, so it gets the token when it starts. When that one expires, start it again:",
-			a.withToken("TOPOLOGY_TOKEN", s.gateway, "opencode -m "+a.shell("topology/"+model))}}, nil
+			a.withToken("TOPOLOGY_TOKEN", s.gateway, "opencode -m "+a.paste("topology/"+model))}}, nil
 	case "copilot-byok":
 		vars := [][2]string{{"COPILOT_PROVIDER_TYPE", "openai"}, {"COPILOT_PROVIDER_BASE_URL", s.gateway + "/v1"}, {"COPILOT_PROVIDER_WIRE_API", "completions"},
 			{"COPILOT_PROVIDER_API_KEY_COMMAND", helper}, {"COPILOT_MODEL", model}}
@@ -307,7 +338,7 @@ func (a *app) cline(d *document, baseURL, model string) {
 	if old := d.text(in("settings", "baseUrl")...); old != "" && old != baseURL {
 		d.fail("Cline already uses its OpenAI Compatible provider for another service. Remove that first")
 	}
-	if d.text(in("settings", "apiKey")...) != "" || d.text(in("settings", "auth", "apiKey")...) != "" {
+	if d.has(in("settings", "apiKey")...) || d.has(in("settings", "auth", "apiKey")...) {
 		d.fail("Cline has a saved key for its OpenAI Compatible provider, which it would send to the gateway in place of your token. Remove it first")
 	}
 	before := bytes.Clone(d.src)
@@ -341,23 +372,26 @@ func (a *app) copilotScript(vars [][2]string) string {
 			fmt.Fprintf(&b, "export %s=%s\n", v[0], a.quote(v[1]))
 		}
 	}
+	if s := b.String(); a.goos == "windows" && strings.ContainsFunc(s, func(r rune) bool { return r >= 0x80 }) {
+		return string(bom) + s // or Windows PowerShell 5 reads the bytes in the code page of the system, where some are quotes
+	}
 	return b.String()
 }
 
 // withToken is a command line that starts a program with a token in a variable.
 func (a *app) withToken(variable, gateway, command string) string {
-	token := a.shell(a.self()) + " token --gateway " + a.shell(gateway)
+	token := a.paste(a.self()) + " token --gateway " + a.paste(gateway)
 	if a.goos == "windows" {
 		return fmt.Sprintf("  $env:%s = & %s; %s", variable, token, command)
 	}
 	return fmt.Sprintf("  %s=\"$(%s)\" %s", variable, token, command)
 }
 
-// shell quotes a word where the shell needs it: sh, or cmd.exe and PowerShell on Windows.
+// shell quotes a word of a helper command where the shell needs it: sh, or cmd.exe on Windows.
 func (a *app) shell(s string) string {
 	safe := "@%+=:,./-_"
 	if a.goos == "windows" {
-		safe = `:,./-_\`
+		safe = `:./-_\`
 	}
 	if !strings.ContainsFunc(s, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(safe, r))
@@ -365,15 +399,24 @@ func (a *app) shell(s string) string {
 		return s
 	}
 	if a.goos == "windows" {
-		return `"` + s + `"` // a path cannot contain the quote, and a URL escapes it
+		return `"` + s + `"` // a path cannot contain the quote, and gatewayURL lets none through
 	}
 	return a.quote(s)
 }
 
-// quote makes a literal string of sh or PowerShell.
+// paste is shell for a command that people paste, which on Windows is PowerShell: it replaces variables inside double quotes.
+func (a *app) paste(s string) string {
+	word := a.shell(s)
+	if a.goos == "windows" && word != s {
+		return `"` + strings.NewReplacer("`", "``", "$", "`$", `"`, "`\"", "\u201c", "`\u201c", "\u201d", "`\u201d", "\u201e", "`\u201e").Replace(s) + `"`
+	}
+	return word
+}
+
+// quote makes a literal string of sh or PowerShell, for which the curly quotes are quotes too.
 func (a *app) quote(s string) string {
 	if a.goos == "windows" {
-		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+		return "'" + strings.NewReplacer("'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019", "\u201a", "\u201a\u201a", "\u201b", "\u201b\u201b").Replace(s) + "'"
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

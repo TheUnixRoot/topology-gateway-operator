@@ -11,7 +11,7 @@
 | V2-H2 `POST /v1/responses` and `POST /v1/messages` | done |
 | V2-H3 `TeamPolicy` CRD, budgets from Prometheus | done |
 | V2-H4 `topology` CLI | done |
-| V2-H5 `bench/` against LiteLLM | pending |
+| V2-H5 `bench/` against LiteLLM | done; LiteLLM itself not measured |
 | V2-H6 kind e2e, CI, two adversarial rounds | pending |
 | V2-H7 Verification, documents, `DONE_V2.flag` | pending |
 
@@ -38,6 +38,14 @@ V2 decisions:
 - `topology_gateway_cost_usd_total` gets the labels `gateway, namespace, team, tier`, as V2 asks for. The two V1 assertions on its exact
   text were adapted, and the two that count CRDs (7) and webhooks (14); every other V1 test is unchanged.
 - A data-plane image must not be older than the operator: `gateway.yaml` is parsed strictly.
+- An empty answer of Prometheus means that the data is missing, never 0 USD: every gateway exports a series for every team.
+- The batch store serves the metrics of its own costs on `:9090`, and nothing else there.
+- Costs of a team without a usage report are estimated, abandoned calls included. Without a team, V1 accounting stays.
+- The tool loop guard counts since the last call that was new. It compares no results: timings make equal ones differ.
+- In the agent APIs, everything that the guard does not know is read as data.
+
+Adversarial round 1 (identity, privacy, budgets, CLI and API): 37 findings, 35 real, each fixed with a regression test. The other two were
+an intended behaviour and a documented limit.
 
 ## V1 (`v0.1.0`)
 

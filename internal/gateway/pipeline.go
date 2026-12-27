@@ -554,6 +554,7 @@ func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
 	res, err := t.sn.client.Do(t.mem.untilSent(ctx), upstream.Call{Requirement: t.requirement(), Build: t.build, Stream: t.stream,
 		ClientAuth: t.clientAuth, ClientKey: t.clientKey, Version: t.version, Beta: t.beta})
 	t.failovers(res)
+	t.accountUnreported(res.Attempts)
 	if err != nil {
 		var e *oai.Error
 		if !errors.As(err, &e) {
@@ -647,13 +648,12 @@ func (t *turn) fail(w http.ResponseWriter, e *oai.Error) {
 
 // writeError answers in the format of the API that the client called.
 func writeError(w http.ResponseWriter, e *oai.Error) {
-	if v, ok := e.Extra["retry_after"]; ok {
-		if n, ok := oai.Int(v); ok && n > 0 {
-			w.Header().Set("Retry-After", strconv.FormatInt(n, 10))
-		}
-	}
-	if e.Code == "budget_exceeded" {
+	switch e.Code {
+	case "budget_exceeded", "request_cost_exceeded", "tool_loop_detected": // the same request never passes, however long the client waits
 		w.Header().Set("X-Should-Retry", "false") // the SDKs of both APIs would try a 429 again and again
+	}
+	if n, ok := oai.Int(e.Extra["retry_after"]); ok && n > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(n, 10))
 	}
 	if b, ok := w.(*boundedWriter); ok && b.dialect != nil {
 		oai.WriteJSON(w, e.Status, b.dialect.ErrorBody(e))

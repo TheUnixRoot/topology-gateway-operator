@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -275,7 +276,7 @@ func (d *document) putTOML(table []string, key string, value any) error {
 	if err != nil {
 		return err
 	}
-	want, err := marshal(value, "", "") // strings, numbers and lists of strings look the same in TOML
+	want, err := marshal(value, "", "") // strings, numbers and lists of strings look the same in TOML, but for U+007F
 	if err != nil {
 		return err
 	}
@@ -290,6 +291,7 @@ func (d *document) putTOML(table []string, key string, value any) error {
 		}
 		want = slices.Concat([]byte("["), want[2:], []byte("]"))
 	}
+	want = bytes.ReplaceAll(want, []byte("\x7f"), []byte(`\u007f`))
 	name := strings.Join(append(slices.Clone(table), key), ".")
 	header, last := -1, -1 // items
 	var found *tomlItem
@@ -370,6 +372,23 @@ func (d *document) putTOML(table []string, key string, value any) error {
 
 // hasTOML tells whether a key of a table is set, in any form.
 func (d *document) hasTOML(path ...string) bool {
-	items, _ := parseTOML(d.src)
+	items, err := parseTOML(d.src)
+	d.err = cmp.Or(d.err, err)
 	return slices.ContainsFunc(items, func(it tomlItem) bool { return hasPrefix(it.path, path) })
+}
+
+// textTOML returns the string of a key, "" when there is none and the source of a value that is not a string on one line.
+func (d *document) textTOML(path ...string) string {
+	items, err := parseTOML(d.src)
+	d.err = cmp.Or(d.err, err)
+	for _, it := range items {
+		if it.kind == 'k' && slices.Equal(it.path, path) {
+			raw := d.src[it.value[0]:it.value[1]]
+			if s, ok := tomlString(raw); ok {
+				return s
+			}
+			return string(raw)
+		}
+	}
+	return ""
 }

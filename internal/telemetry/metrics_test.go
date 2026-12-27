@@ -360,7 +360,10 @@ func TestCostByUser(t *testing.T) {
 		m.CostUSD(c, usd)
 	}
 	const l = `cost_usd_total{backend="cloud",gateway="gw",namespace="ns",team="core",tier="xl"`
-	want(t, gather(t, m), map[string]float64{l + `,user="ana@example.com"}`: 1, l + `,user=""}`: 2, l + `,user="other"}`: 7})
+	want(t, gather(t, m), map[string]float64{l + `,user="ana@example.com"}`: 0, l + `,user=""}`: 2, l + `,user="other"}`: 0}) // increase() needs the 0
+	c.User = "ana@example.com"
+	m.CostUSD(c, 0.5)
+	want(t, gather(t, m), map[string]float64{l + `,user="ana@example.com"}`: 1.5, l + `,user=""}`: 2, l + `,user="other"}`: 7})
 	m.UserLabel(true)
 	m.UserLabel(false)
 	m.CostUSD(c, 0)

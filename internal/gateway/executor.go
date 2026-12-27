@@ -223,7 +223,7 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 	if team == nil {
 		team, ok = auth.TeamFor(t.sn.cfg.Teams, nil) // the policy went away
 		if task.Team != "" && team == nil && len(t.sn.cfg.Teams) > 0 {
-			e := errNoTeam() // what the user gets for a new request
+			e := errNoTeam(nil) // what the user gets for a new request
 			return batch.Outcome{Status: e.Status, Body: json.RawMessage(oai.Encode(e.Body())), Error: e.Code}, nil
 		}
 	}

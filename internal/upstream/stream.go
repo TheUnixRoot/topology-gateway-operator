@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -286,12 +287,15 @@ func eventError(data []byte, wire string) int {
 	return status
 }
 
-// ErrorOf reads the error in an event that Failed reports, for clients that get it in another format.
+// errorName is a code or a type that programs compare. Anything else may be text.
+var errorName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// ErrorOf reads the error in an event that Failed reports, or in the body of a refused call, for clients that get it in another format.
+// They act on its code and its status: a coding agent shortens a conversation that is too long, and waits when there are too many requests.
 func ErrorOf(data []byte) *oai.Error {
 	e := &oai.Error{Status: 502, Type: "upstream_error", Code: "upstream_failed", Message: "The backend reported an error."}
 	type body struct {
-		Message string
-		Error   json.RawMessage
+		Message, Code, Detail, Error any // the texts may also be numbers, lists or missing
 	}
 	var b struct {
 		body
@@ -300,19 +304,26 @@ func ErrorOf(data []byte) *oai.Error {
 	if json.Unmarshal(data, &b) != nil {
 		return e
 	}
-	msg := b.Message
-	for _, raw := range []json.RawMessage{b.Response.Error, b.Error} {
-		var in body
-		var text string
-		if json.Unmarshal(raw, &in) == nil && in.Message != "" {
-			msg = in.Message
-		} else if json.Unmarshal(raw, &text) == nil && text != "" {
-			msg = text
+	if status := eventError(data, config.DialectResponses); status != 0 { // it knows the forms of every format
+		e.Status = status
+	}
+	set := func(field *string, v any, valid func(string) bool) {
+		if s, ok := v.(string); ok && valid(s) {
+			*field = s
 		}
 	}
-	if msg = strings.TrimSpace(msg); msg != "" && len(msg) <= 1024 {
-		e.Message = msg
+	text := func(s string) bool { s = strings.TrimSpace(s); return s != "" && len(s) <= 1024 }
+	set(&e.Message, b.Detail, text) // of FastAPI. A list there quotes the request
+	set(&e.Message, b.Message, text)
+	set(&e.Code, b.Code, errorName.MatchString)
+	for _, v := range []any{b.Response.Error, b.Error} {
+		set(&e.Message, v, text)
+		in, _ := v.(map[string]any)
+		set(&e.Message, in["message"], text)
+		set(&e.Type, in["type"], errorName.MatchString)
+		set(&e.Code, in["code"], errorName.MatchString)
 	}
+	e.Message = strings.TrimSpace(e.Message)
 	return e
 }
 

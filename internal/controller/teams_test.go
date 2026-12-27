@@ -3,10 +3,13 @@ package controller
 import (
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/budget"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 )
 
@@ -229,4 +232,34 @@ func TestSecretFilesOfTheIdentityProvider(t *testing.T) {
 	if got := names(secretFiles(g, in.Backends)); got != "b" {
 		t.Errorf("files = %s", got)
 	}
+}
+
+// 10 of 100 USD in a day and 300 of 3000 in a month are both 10 %. Between the two there is no evaluation of the new budget.
+func TestStatusHasTheNumbersOfTheNewBudget(t *testing.T) {
+	gw := testGateway("b")
+	gw.Namespace, gw.UID, gw.Spec.Budgets = "ns", "u", &v1alpha1.GatewayBudgets{Enabled: true}
+	o, store := testTeam("a"), &budgetStore{}
+	o.Namespace = "ns"
+	evaluated := func(usd float64) {
+		b := checkTeam(o).budget()
+		d := budget.Decide(b, usd)
+		store.put(client.ObjectKeyFromObject(gw), &gatewayBudgets{gateway: gw.UID, teams: map[string]evaluation{"a": {spec: *b, now: d, published: d, at: time.Now()}}})
+	}
+	report := func(want float64) {
+		t.Helper()
+		budgetStatus(o, checkTeam(o), []*v1alpha1.TopologyGateway{gw}, store)
+		o.Status.ObservedGeneration = o.Generation
+		if o.Status.CurrentSpendUSD != want || o.Status.UtilizationPct != 10 {
+			t.Errorf("generation %d: %+v, want %v USD", o.Generation, o.Status, want)
+		}
+	}
+	o.Generation = 1
+	evaluated(10)
+	report(10)
+	o.Generation, o.Spec.Budget.Window, o.Spec.Budget.LimitUSD = 2, "30d", 3000
+	report(10) // not evaluated yet
+	evaluated(300)
+	report(300)
+	evaluated(300.5) // no news
+	report(300)
 }

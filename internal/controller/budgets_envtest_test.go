@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -413,6 +414,129 @@ func TestPrometheusGoesAway(t *testing.T) {
 	}
 }
 
+// A gateway that is scraped always has a series of every team. An answer without any must not release a team that is blocked.
+func TestPrometheusLosesTheSeries(t *testing.T) {
+	for _, tc := range []struct {
+		policy        v1alpha1.MetricsUnavailablePolicy
+		state, action string
+	}{
+		{"keep-last", config.BudgetHard, config.ActionBlock},
+		{"degrade-to-local", config.BudgetUnavailable, config.ActionLocalOnly},
+	} {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			w, p := newWorld(t), newPrometheus(t)
+			p.spends("backend", 105)
+			w.create(testTeam("backend"))
+			w.quickstart(p.enforced(func(b *v1alpha1.GatewayBudgets) { b.OnMetricsUnavailable, b.UseRecordingRule = tc.policy, true }))
+			w.decision("gw", "backend", config.BudgetHard, config.ActionBlock)
+
+			p.set(func() { clear(p.spend) })
+			g := w.status("gw", v1alpha1.ConditionDegraded, true, "BudgetMetricsUnavailable")
+			if c := apimeta.FindStatusCondition(g.Status.Conditions, v1alpha1.ConditionDegraded); !strings.Contains(c.Message, "no cost series") || !strings.Contains(c.Message, "recording rule") {
+				t.Errorf("message: %s", c.Message)
+			}
+			w.decision("gw", "backend", tc.state, tc.action)
+			w.evaluated("backend", false, "NoData", v1alpha1.BudgetState(tc.state), func(s *v1alpha1.TeamPolicyStatus) bool { return s.CurrentSpendUSD == 105 })
+
+			// Neither does an operator that starts now, also when its first question fails.
+			_, budgets := w.restarted()
+			for _, mode := range []string{"down", "", ""} {
+				p.is(mode)
+				if _, err := budgets.Reconcile(w.ctx, w.request("gw")); err != nil {
+					t.Fatal(err)
+				}
+				all, problem := budgets.store.published(w.request("gw").NamespacedName, w.gateway("gw").UID)
+				if b := all["backend"]; b.State != tc.state || b.Action != tc.action || b.SpendUSD != 105 || problem == "" {
+					t.Errorf("after a restart: %+v, %q", all, problem)
+				}
+			}
+		})
+	}
+}
+
+// Prometheus needs some time to find a new gateway. That is no reason for an alarm, but later it is one.
+func TestNewGatewayIsQuietUntilItIsScraped(t *testing.T) {
+	w, p := newWorld(t), newPrometheus(t)
+	w.create(testTeam("backend"))
+	w.quickstart(p.enforced(func(b *v1alpha1.GatewayBudgets) {
+		b.OnMetricsUnavailable, b.EvaluationIntervalSeconds = v1alpha1.MetricsDegradeToLocal, 3600
+	}))
+	w.evaluated("backend", false, "NoData", v1alpha1.BudgetMetricsUnavailable, nil)
+	w.decision("gw", "backend", config.BudgetUnavailable, config.ActionNone)
+	w.status("gw", v1alpha1.ConditionDegraded, false, "")
+
+	g := w.gateway("gw")
+	evaluate := func(age time.Duration) (config.TeamBudget, string, time.Duration) {
+		t.Helper()
+		_, budgets := w.restarted()
+		budgets.Client = agedClient{budgets.Client, age}
+		res, err := budgets.Reconcile(w.ctx, w.request("gw"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, problem := budgets.store.published(w.request("gw").NamespacedName, g.UID)
+		return all["backend"], problem, res.RequeueAfter
+	}
+	if b, problem, next := evaluate(9 * time.Minute); b.State != config.BudgetUnavailable || b.Action != config.ActionNone || problem != "" || next > time.Minute {
+		t.Errorf("a new gateway: %+v, %q, again after %s", b, problem, next)
+	}
+	if b, problem, next := evaluate(11 * time.Minute); b.Action != config.ActionLocalOnly || !strings.Contains(problem, "no cost series") || next != time.Hour {
+		t.Errorf("an old gateway: %+v, %q, again after %s", b, problem, next)
+	}
+}
+
+// agedClient makes gateways look older.
+type agedClient struct {
+	client.Client
+	age time.Duration
+}
+
+func (c agedClient) Get(ctx context.Context, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+	err := c.Client.Get(ctx, key, o, opts...)
+	if g, ok := o.(*v1alpha1.TopologyGateway); ok {
+		g.CreationTimestamp = metav1.NewTime(time.Now().Add(-c.age))
+	}
+	return err
+}
+
+// The last budget goes away while Prometheus does not answer. The gateway may have been reconciled before that evaluation ended, and
+// still shows its problem.
+func TestGatewayRecoversWithoutBudgets(t *testing.T) {
+	w, p := newWorld(t), newPrometheus(t)
+	p.is("down")
+	w.create(testTeam("backend"))
+	w.quickstart(p.enforced())
+	w.status("gw", v1alpha1.ConditionDegraded, true, "BudgetMetricsUnavailable")
+	_, budgets := w.restarted()
+	evaluate := func() (problem string, woken bool) {
+		t.Helper()
+		if _, err := budgets.Reconcile(w.ctx, w.request("gw")); err != nil {
+			t.Fatal(err)
+		}
+		_, problem = budgets.store.published(w.request("gw").NamespacedName, w.gateway("gw").UID)
+		select {
+		case <-budgets.gateways:
+			return problem, true
+		default:
+			return problem, false
+		}
+	}
+	if problem, woken := evaluate(); problem == "" || !woken {
+		t.Fatalf("%q, woken: %v", problem, woken)
+	}
+	update(w, "backend", &v1alpha1.TeamPolicy{}, func(o *v1alpha1.TeamPolicy) { o.Spec.Budget = nil })
+	w.eventually("the gateway is told", func() error {
+		if problem, woken := evaluate(); problem != "" || !woken {
+			return fmt.Errorf("%q, woken: %v", problem, woken)
+		}
+		return nil
+	})
+	if _, woken := evaluate(); woken {
+		t.Error("the gateway is told again and again")
+	}
+	w.status("gw", v1alpha1.ConditionDegraded, false, "")
+}
+
 // An operator that restarts while Prometheus is down must not release a team.
 func TestRestartKeepsTheBlock(t *testing.T) {
 	w, p := newWorld(t), newPrometheus(t)
@@ -580,7 +704,7 @@ func TestTeamStatusSaysWhyNothingIsEnforced(t *testing.T) {
 	}
 	edit := func(change func(*v1alpha1.TopologyGateway)) { update(w, "gw", &v1alpha1.TopologyGateway{}, change) }
 	edit(p.enforced())
-	w.evaluated("backend", true, "NoData", v1alpha1.BudgetNormal, nil) // nobody spent anything, or nobody scrapes the pods
+	w.evaluated("backend", false, "NoData", v1alpha1.BudgetMetricsUnavailable, nil) // nobody scrapes the pods yet
 	p.spends("backend", 100)
 	w.evaluated("backend", true, "Evaluated", v1alpha1.BudgetHardBlocked, nil)
 	w.decision("gw", "backend", config.BudgetHard, config.ActionBlock)

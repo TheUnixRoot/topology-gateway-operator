@@ -32,7 +32,7 @@ func NewClient() *Client {
 // Spend returns the answer of a query in USD by team. The token is optional. The context limits the time.
 //
 // Every doubt is an error, because a wrong number releases or blocks a team: warnings, partial answers, other types and values that
-// no spending can have. An empty answer is valid. The texts of the errors come from a short list and never hold the token, the
+// no spending can have. An empty answer is returned as it is: only the caller knows whether the gateway can be that new. The texts of the errors come from a short list and never hold the token, the
 // address or a part of the answer: they end up in the status of objects, which must not change with every failure.
 func (c *Client) Spend(ctx context.Context, baseURL, token string, q Query) (map[string]float64, error) {
 	u, err := url.Parse(baseURL)

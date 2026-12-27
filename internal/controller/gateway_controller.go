@@ -310,7 +310,7 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 	store, storeBad := &corev1.Service{ObjectMeta: meta(n.BatchStore)}, false
 	if batchStoreEnabled(gw) { // before the configuration that sends the tasks to it
 		_, err = apply(ctx, r, gw, store, mutateService(corev1.ServiceTypeClusterIP,
-			childLabels(gw.Name, componentBatchStore), selectorLabels(gw.Name, componentBatchStore), servicePort{"http", dataPort}))
+			childLabels(gw.Name, componentBatchStore), selectorLabels(gw.Name, componentBatchStore), servicePort{"http", dataPort}, servicePort{"metrics", adminPort}))
 		storeBad = g.failed(err)
 		if !owned(gw, store) { // no task and no key for whoever has or gets the name
 			cfg.Endpoints.Batch.StoreURL = ""
@@ -500,15 +500,19 @@ func (g *gatewayRun) batchStore(ctx context.Context, pod gatewayPod, drain, bad 
 		_, err = apply(ctx, r, gw, &batchv1.CronJob{ObjectMeta: meta(n.BatchDrain)}, mutateBatchDrain(gw, n, pod))
 		bad = g.failed(err) || bad
 	}
-	np := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchStore)}
+	// The policies of a pod add up: only its clients reach the store, and Prometheus, which can run anywhere, reaches the metrics.
+	np, scrape := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchStore)}, &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchMetrics)}
 	if gw.Spec.NetworkPolicy.Enabled {
 		var clients []networkingv1.NetworkPolicyPeer
 		for _, c := range []string{componentGateway, componentBatchDrain} {
 			clients = append(clients, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: selectorLabels(gw.Name, c)}})
 		}
 		_, err = apply(ctx, r, gw, np, mutateNetworkPolicy(gw, componentBatchStore, clients, dataPort))
+		g.failed(err)
+		_, err = apply(ctx, r, gw, scrape, mutateNetworkPolicy(gw, componentBatchStore, nil, adminPort))
 	} else {
-		err = remove(ctx, r, gw, np)
+		g.failed(remove(ctx, r, gw, np))
+		err = remove(ctx, r, gw, scrape)
 	}
 	g.failed(err)
 
@@ -539,6 +543,7 @@ func (g *gatewayRun) removeBatchStore(ctx context.Context) {
 		&appsv1.Deployment{ObjectMeta: meta(g.n.BatchStore)},
 		&corev1.Service{ObjectMeta: meta(g.n.BatchStore)},
 		&networkingv1.NetworkPolicy{ObjectMeta: meta(g.n.BatchStore)},
+		&networkingv1.NetworkPolicy{ObjectMeta: meta(g.n.BatchMetrics)},
 		&corev1.PersistentVolumeClaim{ObjectMeta: meta(g.n.BatchStore)},
 	} {
 		if g.failed(remove(ctx, g.r, g.gw, o)) {

@@ -323,3 +323,23 @@ func TestThinkingSurvivesTheClient(t *testing.T) {
 	b := e.Inspect(body, Dialect.Endpoint()).Redacted["messages"].([]any)[1].(map[string]any)["content"].([]any)[0]
 	same(t, b, `{"type":"thinking","thinking":"`+thinking+`","signature":"c2ln"}`)
 }
+
+// The prompt comes first for the model and for the markers: what a later turn adds must not renumber those that the provider has
+// signed and cached.
+func TestMarkersKeepTheirNumbers(t *testing.T) {
+	e := engine(t)
+	body := object(t, `{"max_tokens":9,"system":"Reports go to boss@corp.example. Incidents go to oncall@corp.example.","tools":[{"name":"mail","description":"From bot@corp.example","input_schema":{}}],
+		"metadata":{"user_id":"first@corp.example"},"messages":[{"role":"user","content":"hi"}]}`)
+	one := e.Inspect(body, Dialect.Endpoint()).Redacted
+	body["metadata"] = object(t, `{"user_id":"second@corp.example"}`)
+	body["messages"] = append(body["messages"].([]any), object(t, `{"role":"assistant","content":[{"type":"thinking","thinking":"I tell oncall@corp.example","signature":"c2ln"}]}`), object(t, `{"role":"user","content":"and new@corp.example"}`))
+	two := e.Inspect(body, Dialect.Endpoint()).Redacted
+	for _, k := range []string{"system", "tools"} {
+		if a, b := string(oai.Encode(one[k])), string(oai.Encode(two[k])); a != b {
+			t.Errorf("%s changed from %s to %s", k, a, b)
+		}
+	}
+	same(t, two["system"], `"Reports go to [PII:EMAIL_2]. Incidents go to [PII:EMAIL_3]."`)
+	same(t, two["messages"].([]any)[1], `{"role":"assistant","content":[{"type":"thinking","thinking":"I tell [PII:EMAIL_3]","signature":"c2ln"}]}`)
+	same(t, two["messages"].([]any)[2], `{"role":"user","content":"and [PII:EMAIL_4]"}`)
+}

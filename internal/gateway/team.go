@@ -66,7 +66,7 @@ func (s *Server) authenticate(sn *snapshot, r *http.Request) (*auth.Identity, *o
 	if err == nil {
 		s.metrics.OIDC(auth.ResultOK)
 		if _, ok := auth.TeamFor(sn.cfg.Teams, id); !ok {
-			return nil, errNoTeam()
+			return nil, errNoTeam(id)
 		}
 		return id, nil
 	}
@@ -83,8 +83,12 @@ func (s *Server) authenticate(sn *snapshot, r *http.Request) (*auth.Identity, *o
 	return nil, refused
 }
 
-func errNoTeam() *oai.Error {
-	return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "team_required", Message: "No team policy of this gateway applies to you."}
+func errNoTeam(id *auth.Identity) *oai.Error {
+	msg := "No team policy of this gateway applies to you."
+	if id != nil && id.GroupsUnknown {
+		msg = "Your token does not hold your groups, probably because there are too many. The identity provider must be told to write only the groups that matter to this gateway."
+	}
+	return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "team_required", Message: msg}
 }
 
 // begin starts the turn of a request and applies what its team may do at all. spends is false for calls that only look after
@@ -103,7 +107,7 @@ func (s *Server) begin(r *http.Request, ep guard.Endpoint, capability string, sp
 func (t *turn) admit(ep guard.Endpoint, spends bool) *oai.Error {
 	team, ok := auth.TeamFor(t.sn.cfg.Teams, t.id)
 	if !ok {
-		return errNoTeam() // the policies changed since the token was checked
+		return errNoTeam(t.id) // the policies changed since the token was checked
 	}
 	t.join(team)
 	if e := t.mayUse(ep); e != nil {

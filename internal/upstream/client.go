@@ -9,11 +9,13 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -86,6 +88,9 @@ type Attempt struct {
 	Outcome  string        `json:"outcome"`
 	Status   int           `json:"status,omitempty"`
 	Duration time.Duration `json:"duration"` // until the whole JSON response, or the first event of a stream
+	// Unreported means that the backend got the whole request and neither refused it nor answered in a usable way. It may have done the
+	// work and charge for it, but nobody knows how much that is.
+	Unreported bool `json:"unreported,omitempty"`
 }
 
 // Result of a call.
@@ -501,7 +506,16 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 	if x.body != nil {
 		body = bytes.NewReader(x.body)
 	}
-	req, err := http.NewRequestWithContext(d.ctx, x.method, x.url, body)
+	var sent atomic.Bool // the transport writes in a goroutine of its own
+	defer func() {
+		at.Unreported = at.Outcome != OutcomeOK && sent.Load() && (at.Status == 0 || at.Status/100 == 2)
+	}()
+	ctx := httptrace.WithClientTrace(d.ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			sent.Store(true)
+		}
+	}})
+	req, err := http.NewRequestWithContext(ctx, x.method, x.url, body)
 	if err != nil {
 		at.Outcome = OutcomeInvalidResponse
 		return nil, neutral

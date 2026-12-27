@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,6 +37,9 @@ const (
 	// The status of a TeamPolicy gets new numbers when the utilization moves by statusStep points, and in any case after statusRefresh.
 	statusStep    = 1
 	statusRefresh = 10 * time.Minute
+
+	// firstScrape is how long a new gateway may take to get into Prometheus before its missing metrics are a problem.
+	firstScrape = 10 * time.Minute
 )
 
 // evaluation is what is known about the budget of a team on one gateway.
@@ -44,7 +49,7 @@ type evaluation struct {
 	published config.TeamBudget   // the decision for gateway.yaml, whose numbers move in steps
 	at        time.Time           // of the last success; zero when there was none since the operator started
 	problem   string              // why the last attempt failed, or ""
-	noData    bool                // Prometheus knows no cost of the gateway at all
+	noData    bool                // Prometheus knows no cost of the gateway at all, which is no problem yet when there is none
 }
 
 // gatewayBudgets is never modified once it is in the store.
@@ -149,7 +154,11 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 	if len(budgets) == 0 { // a policy that gets one wakes this controller
+		b := r.store.get(req.NamespacedName, gw.UID)
 		r.store.put(req.NamespacedName, nil)
+		if b != nil && b.problem != "" { // the status of the gateway may still show it
+			wake(ctx, r.gateways, gw)
+		}
 		return ctrl.Result{}, nil
 	}
 	before, last := r.store.get(req.NamespacedName, gw.UID), &published{}
@@ -166,6 +175,15 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	// The gateways export a series of every team from the start, so an answer without any means that the metrics are missing.
+	missing := "Prometheus has no cost series of this gateway: check that it scrapes the pods"
+	if gw.Spec.Budgets.UseRecordingRule {
+		missing += " and has the recording rule"
+	}
+	again, patience := time.Duration(gw.Spec.Budgets.EvaluationIntervalSeconds)*time.Second, time.Duration(0)
+	if !decidedBefore(before, last) {
+		patience = time.Until(gw.CreationTimestamp.Add(firstScrape))
+	}
 	after := &gatewayBudgets{gateway: gw.UID, teams: make(map[string]evaluation, len(budgets))}
 	for name, b := range budgets {
 		old, seen := before.teams[name]
@@ -175,11 +193,16 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			shown = decided
 		}
 		a, e := answers[b.Window], evaluation{spec: *b, at: old.at}
-		if e.problem = a.problem; e.problem == "" {
-			e.now, e.at, e.noData = budget.Decide(b, a.spend[name]), time.Now(), len(a.spend) == 0
-		} else {
+		e.problem, e.noData = a.problem, a.problem == "" && len(a.spend) == 0
+		switch {
+		case e.noData && patience > 0: // as before the first evaluation
+			e.now, again = budget.WithoutMetrics(b, nil, v1alpha1.MetricsKeepLast), min(again, patience)
+		case e.noData || e.problem != "":
+			e.problem = cmp.Or(e.problem, missing)
 			e.now = budget.WithoutMetrics(b, decided, gw.Spec.Budgets.OnMetricsUnavailable)
 			after.problem = max(after.problem, e.problem) // always the same one of several: a new text wakes the gateway
+		default:
+			e.now, e.at = budget.Decide(b, a.spend[name]), time.Now()
 		}
 		e.published = budget.Publish(shown, e.now)
 		after.teams[name] = e
@@ -192,7 +215,20 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	for name := range budgets {
 		wake(ctx, r.teams, &v1alpha1.TeamPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: name}})
 	}
-	return ctrl.Result{RequeueAfter: time.Duration(gw.Spec.Budgets.EvaluationIntervalSeconds) * time.Second}, nil
+	return ctrl.Result{RequeueAfter: again}, nil
+}
+
+// decidedBefore reports whether the spending of any team of a gateway was ever known. After a restart, last has the published decisions.
+func decidedBefore(before *gatewayBudgets, last *published) bool {
+	known := func(d *config.TeamBudget) bool { return d.State != config.BudgetUnavailable || d.SpendUSD > 0 }
+	for _, e := range before.teams {
+		if !e.at.IsZero() || known(&e.now) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(last.teams, func(t config.Team) bool {
+		return t.Budget != nil && !isBlockedTeam(&t) && known(t.Budget)
+	})
 }
 
 func wake(ctx context.Context, c chan<- event.GenericEvent, o client.Object) {
@@ -331,7 +367,7 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 
 	var most evaluation
 	var problems []string
-	where := ""
+	where, reason := "", "NoData"
 	for _, g := range enforcing {
 		all := store.get(client.ObjectKeyFromObject(g), g.UID)
 		if all == nil || all.teams[o.Name].spec != *b { // of the policy before the last change: a new one comes at once
@@ -342,6 +378,9 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 			most, where = e, g.Name
 		}
 		if e.problem != "" {
+			if !e.noData {
+				reason = "MetricsUnavailable"
+			}
 			problems = append(problems, fmt.Sprintf("%s: %s; onMetricsUnavailable is %s, the state is %s", g.Name, e.problem, unavailablePolicy(g), e.now.State))
 		}
 	}
@@ -352,7 +391,9 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 		return // otherwise the last status is still the best answer
 	}
 	d := most.now
-	same := string(st.EnforcementState) == d.State && math.Abs(st.UtilizationPct-d.UtilizationPct) < statusStep && st.ObservedGeneration == o.Generation
+	// The numbers in the status are as old as the condition. status.observedGeneration can be newer: it does not wait for an evaluation.
+	c := apimeta.FindStatusCondition(st.Conditions, v1alpha1.ConditionBudgetEvaluated)
+	same := string(st.EnforcementState) == d.State && math.Abs(st.UtilizationPct-d.UtilizationPct) < statusStep && c != nil && c.ObservedGeneration == o.Generation
 	recent := most.at.IsZero() || (st.LastEvaluatedAt != nil && most.at.Sub(st.LastEvaluatedAt.Time) < statusRefresh)
 	if !same || !recent {
 		st.CurrentSpendUSD, st.UtilizationPct, st.EnforcementState = d.SpendUSD, d.UtilizationPct, v1alpha1.BudgetState(d.State)
@@ -362,9 +403,9 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 	}
 	switch {
 	case len(problems) > 0:
-		condition(false, "MetricsUnavailable", strings.Join(problems, "; "))
+		condition(false, reason, strings.Join(problems, "; "))
 	case most.noData:
-		condition(true, "NoData", "Prometheus has no cost of gateway "+where+" in the window, which counts as 0: if there were requests, check that it scrapes the pods")
+		condition(false, "NoData", "Prometheus has no cost series of the new gateway "+where+" yet: nothing is limited until it scrapes the pods")
 	case len(enforcing) > 1:
 		condition(true, "Evaluated", "the numbers are those of gateway "+where+", which uses most of the budget")
 	default:

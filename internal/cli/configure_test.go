@@ -546,3 +546,98 @@ func FuzzDocuments(f *testing.F) {
 		}
 	})
 }
+
+// An agent sends these to the URL that configure sets, which would now be the gateway. Of a key that is there twice it takes the last.
+func TestConfigureAndForeignCredentials(t *testing.T) {
+	const claude, codex, opencode, cline = ".claude/settings.json", ".codex/config.toml", ".config/opencode/opencode.json", ".cline/data/settings/providers.json"
+	claudeEnv := func(url string) string {
+		return `{"env": {` + url + `"ANTHROPIC_CUSTOM_HEADERS": "x-other-api-key: Bearer theirs"}}`
+	}
+	codexTable := func(rest string) string { return "[model_providers.topology]\n" + rest + "\n" }
+	openTable := func(url string) string {
+		return `{"provider": {"topology": {"options": {"baseURL": "` + url + `", "headers": {"x-api-key": "theirs"}}}}}`
+	}
+	for name, tc := range map[string]struct{ agent, file, old, want string }{ // want: the reason of a refusal
+		"headers of another gateway": {"claude-code", claude, claudeEnv(`"ANTHROPIC_BASE_URL": "https://other.example.com", `), "env.ANTHROPIC_CUSTOM_HEADERS"},
+		"headers of this gateway":    {"claude-code", claude, claudeEnv(`"ANTHROPIC_BASE_URL": "` + gw + `/", `), ""},
+		"headers alone":              {"claude-code", claude, claudeEnv(""), ""},
+		"key twice":                  {"claude-code", claude, `{"env": {"ANTHROPIC_API_KEY": "", "ANTHROPIC_API_KEY": "theirs"}}`, `the key "ANTHROPIC_API_KEY" twice`},
+		"key that is no string":      {"claude-code", claude, `{"env": {"ANTHROPIC_API_KEY": 12345}}`, "env.ANTHROPIC_API_KEY"},
+		"empty key":                  {"claude-code", claude, `{"env": {"ANTHROPIC_API_KEY": ""}}`, ""},
+		"codex headers":              {"codex", codex, codexTable("base_url = 'https://other.example.com/v1'\nhttp_headers = {x-api-key = 'theirs'}"), "http_headers"},
+		"codex headers in a table":   {"codex", codex, codexTable("base_url = 'https://other.example.com/v1'\n[model_providers.topology.http_headers]\nx-api-key = 'theirs'"), "http_headers"},
+		"codex query":                {"codex", codex, codexTable("base_url = 'https://other.example.com/v1'\nquery_params = {key = 'theirs'}"), "query_params"},
+		"codex, URL in long quotes":  {"codex", codex, codexTable("base_url = '''https://other.example.com/v1'''\nhttp_headers = {x-api-key = 'theirs'}"), "http_headers"},
+		"codex headers of ours":      {"codex", codex, codexTable("base_url = '" + gw + "/v1'\nenv_http_headers = {X-Tenant = 'TENANT'}"), ""},
+		"opencode headers":           {"opencode", opencode, openTable("https://other.example.com/v1"), "provider.topology.options.headers"},
+		"opencode headers of ours":   {"opencode", opencode, openTable(gw + "/v1"), ""},
+		"cline key twice":            {"cline", cline, `{"providers": {"openai-compatible": {"settings": {"apiKey": "", "apiKey": "theirs"}}}}`, `the key "apiKey" twice`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(home(t), filepath.FromSlash(tc.file))
+			must(t, os.MkdirAll(filepath.Dir(file), 0o700))
+			must(t, os.WriteFile(file, []byte(tc.old), 0o600))
+			r := newIDP(t).run("configure", tc.agent, "--gateway", gw, "--write")
+			if has(t, r.errOut, tc.want); strings.Contains(r.errOut, "theirs") || (tc.want != "") != (r.code == exitError) {
+				t.Errorf("%+v", r)
+			}
+			if now, _ := os.ReadFile(file); (string(now) == tc.old) != (tc.want != "") {
+				t.Errorf("now %s", now)
+			}
+		})
+	}
+	home(t)
+	t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "x-other-api-key: theirs")
+	if r := newIDP(t).run("configure", "claude-code", "--gateway", gw); !strings.Contains(r.errOut, "ANTHROPIC_CUSTOM_HEADERS is set") || strings.Contains(r.errOut, "theirs") {
+		t.Errorf("%+v", r)
+	}
+}
+
+// PowerShell takes the quotes of a word processor for quotes, replaces variables inside double ones and splits words at a comma.
+func TestPowerShellForms(t *testing.T) {
+	home(t)
+	p := newIDP(t)
+	run := func(self string, args ...string) result {
+		return p.command(t.Context(), func(a *app) { a.goos, a.self = "windows", func() string { return self } }, append(args, "--gateway", gw)...)
+	}
+	const odd = "C:\\O\u2019Brien `$x \u201ca\u201d\\topology.exe"
+	r := run(odd, "configure", "opencode", "--model", `m"$y`)
+	has(t, r.errOut, "= & \"C:\\O\u2019Brien ```$x `\u201ca`\u201d\\topology.exe\" token --gateway "+gw+"; opencode -m \"topology/m`\"`$y\"")
+	has(t, run(`C:\a,b\topology.exe`, "configure", "cline").errOut, `& "C:\a,b\topology.exe" token`)
+	r = run(odd, "configure", "copilot-byok")
+	has(t, r.out, "$env:COPILOT_PROVIDER_API_KEY_COMMAND = '\"C:\\O\u2019\u2019Brien `$x \u201ca\u201d\\topology.exe\" token --gateway "+gw+"'\n")
+	// Windows PowerShell 5 reads a file without the mark as ANSI, where bytes of UTF-8 become such quotes.
+	if !strings.HasPrefix(r.out, string(bom)) {
+		t.Error("no byte order mark")
+	}
+	if r := run("topology", "configure", "copilot-byok"); strings.HasPrefix(r.out, string(bom)) {
+		t.Error("a byte order mark that nobody needs")
+	}
+}
+
+// JSON leaves U+007F as it is, and TOML does not allow it.
+func TestTOMLStringsHoldNoControlCharacter(t *testing.T) {
+	d := &document{}
+	d.setTOML(nil, "model", "a\x7fb\x1b\n")
+	if d.setTOML(nil, "args", []string{"\x7f"}); d.err != nil || string(d.src) != "model = \"a\\u007fb\\u001b\\n\"\nargs = [\"\\u007f\"]\n" {
+		t.Errorf("%v %q", d.err, d.src)
+	}
+}
+
+// What went wrong on the way is said, even when configure can go on or stops for another reason.
+func TestConfigureSaysWhatItMet(t *testing.T) {
+	dir := home(t)
+	p := newIDP(t)
+	p.login()
+	must(t, os.WriteFile(sessionFile(), []byte("{"), 0o600))
+	if r := p.run("configure", "codex", "--gateway", gw); r.code != 0 || !strings.Contains(r.errOut, "warning: a login is needed (the session file is damaged)") {
+		t.Errorf("%+v", r)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	file := filepath.Join(dir, ".claude", "settings.json")
+	must(t, os.Mkdir(filepath.Dir(file), 0o700))
+	must(t, os.Symlink("gone.json", file))
+	has(t, p.run("configure", "claude-code", "--gateway", gw, "--write").errOut, "symbolic link to gone.json:")
+}

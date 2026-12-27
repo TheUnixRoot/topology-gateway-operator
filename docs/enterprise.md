@@ -34,6 +34,9 @@ spec:
 - When the provider is away, tokens signed with a known key keep working. A pod that never got the keys answers `503`.
 - A user who leaves keeps access until the token expires: verification is stateless. Use short lifetimes.
 - Keycloak writes groups with their path: `/eng-platform`. Match that text, or turn "Full group path" off in the mapper.
+- Entra ID leaves the groups out of the token of a user who has too many. Such a token cannot show that its owner is *not* in a
+  restricted team, so it gets `403 team_required` wherever a policy with `oidcGroups` could apply. In the token configuration of the
+  application, choose "Groups assigned to the application".
 - With `networkPolicy.allowExternalEgress: false` the pods cannot reach a provider outside the cluster. The status says so.
 
 `GET /.well-known/topology-auth` publishes the issuer, the audience and the endpoints, and nothing else. The
@@ -79,9 +82,14 @@ spec:
 ```
 
 - A user has exactly one policy: of those that match, the one with the lowest `priority`, then the first name.
-- `match.default: true` takes everybody else, callers with an API key included. Without a default policy they get `403 team_required`.
-  A gateway without policies limits nobody.
+- `match.default: true` takes everybody else, callers with an API key included. Without a default policy, people whom no policy matches
+  get `403 team_required`, and callers with an API key have no limits. A gateway without policies limits nobody.
 - `teamPolicySelector` of the gateway selects policies by label. Omitted, it selects all of the namespace.
+- The gateway chooses the model of every request of a team: fields such as `models` and `fallbacks`, with which some providers try
+  other models, are removed. Inline requests of `/v1/batches` get the model of the chosen backend. A batch of an uploaded file is refused
+  when the team has a tier limit, and every provider batch when it has `allowedDomains`; `/v1/batch/tasks` works with both.
+- Stored tasks follow the policy of the moment in which they run. When it was removed or renamed, the default policy takes them, and
+  without one they fail with `team_required`.
 - An invalid policy never moves its members to another one: its last valid version stays. If there was none, they are refused.
 - Answers say `X-Topology-Team`, `X-Topology-Effective-Max-Tier` and `X-Topology-Budget-State`.
 
@@ -120,14 +128,20 @@ What to know before you rely on it:
 
 - **A budget is a brake, not a wall.** It can be overrun by what a team spends during one scrape, one evaluation and the update of the
   ConfigMap. For a hard limit per request use `maxReqCostUSD`.
-- **Prometheus must scrape the pods.** A gateway that is not scraped spends 0, and the condition `BudgetEvaluated` says `NoData`.
+- **Prometheus must scrape the pods**, those of the batch store included (port 9090 of both; the `ServiceMonitor` of the gateway covers
+  them). When it has no data of a gateway, `onMetricsUnavailable` applies and the condition `BudgetEvaluated` says `NoData`. Only a new
+  gateway gets ten minutes for its first scrape.
+- **Prometheus needs persistent storage.** One that starts empty reports 0 as soon as it scrapes again, and every team is free.
+- Calls without a usage report are charged by an estimate, those that the client abandoned or that timed out included.
 - Use one Prometheus, or an endpoint that removes the duplicates of a highly available pair: otherwise everything counts twice.
 - The window slides. A blocked team is free again when older spending leaves it, or when you raise `limitUSD`.
 - For `7d` and `30d`, install the chart with `metrics.prometheusRule.enabled=true` and set `useRecordingRule: true` once the rule has run
   for the whole window: before that it counts too little. The same option brings seven alerts for budgets and sign-in.
 - `metrics.includeUserLabel: true` adds the user to the cost metric. It is off by default because names are personal data and every one
-  is a new series; the first request of a new user is then not counted, because `increase()` needs a sample before it.
-- Backends without `pricing` cost nothing. Jobs of `/v1/batches` run at the provider, and their cost is not known here.
+  is a new series. A new series shows 0 the first time that it is read, because `increase()` needs a sample to start from. Whoever reads
+  `/metrics` first gets that 0: with two Prometheus servers, or after a look with `curl`, the other one misses what the user had spent.
+- Backends without `pricing` cost nothing. Jobs of `/v1/batches` run at the provider, which does not report
+  their cost to the gateway: an estimate for one request is counted. Leave `batch` out of `allowedEndpoints` where that matters.
 
 ## Upgrade from v0.1
 
@@ -138,4 +152,5 @@ kubectl apply --server-side -f charts/topology-gateway-operator/crds
 ```
 
 Objects of v0.1 work without a change. `topology_gateway_cost_usd_total` has new labels: `gateway`, `namespace`, `team` and `tier`.
-Do not run gateway images that are older than the operator.
+Do not run gateway images that are older than the operator. The pods of an existing gateway roll once, to the new image, and so does its
+batch store, which now serves its metrics on port 9090; a second `NetworkPolicy` opens that port only.

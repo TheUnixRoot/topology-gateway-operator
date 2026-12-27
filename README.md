@@ -14,6 +14,9 @@ operator runs a stateless, highly available gateway in front of it that:
 - **routes without asking a model**: domain, tier, facts and adapter are decided in process, by keywords and vectors;
 - **injects self-describing facts** (`FactualCard`) and **LoRA adapters** where they apply;
 - **exposes System 1 decisions, vision, image generation and batch work** behind the same guard;
+- **serves coding agents**: Claude Code (`/v1/messages`) and Codex (`/v1/responses`) work with any chat backend, behind the same guard;
+- **signs people in** with your identity provider, and gives each team its models and a **budget that degrades before it blocks**:
+  no database, no Redis, no key per person;
 - **fails over** between backends with a circuit breaker each, and caps loops and worst-case cost;
 - **has no UI**: a headless admin API with OpenAPI 3.1, Prometheus metrics and a live event stream, ready for yours.
 
@@ -28,20 +31,21 @@ operator runs a stateless, highly available gateway in front of it that:
 ```
   CONTROL PLANE                                                     you: kubectl / GitOps
  ┌───────────────────────────────────────────────────────────────────────────────────────┐
- │ InferenceBackend   LoRAAdapter   Domain   FactualCard   GuardPolicy   TopologyGateway │  6 CRDs
+ │ InferenceBackend  LoRAAdapter  Domain  FactualCard  GuardPolicy  TeamPolicy           │  7 CRDs
+ │ TopologyGateway                                                                       │
  └───────────────────────────────────────────┬───────────────────────────────────────────┘
                                              │ watch
                               ┌──────────────▼──────────────┐      Secrets are mounted by the kubelet.
-                              │  topology-gateway-operator  │      The operator only checks and hashes them.
-                              └──────────────┬──────────────┘
+   Prometheus ───────────────►│  topology-gateway-operator  │      The operator only checks and hashes them.
+   what each team has spent   └──────────────┬──────────────┘
           ConfigMap gateway.yaml, no tokens  │  Deployment, Service, PDB, HPA, NetworkPolicy
   DATA PLANE                                 │
  ┌───────────────────────────────────────────▼───────────────────────────────────────────┐
  │  gateway pods: stateless, hot reload                                                  │
  │                                                                                       │
- │  :8080  auth ─ parse ─ Art. 9 ─ PII ─ loops, cost ─ System 0 router ─ breaker ─ SSE   │──► chat, vision, images,
- │                451              ↑ redact             domain tier     failover    │    │    System 1, embeddings,
- │                                 └───────────────────── cards LoRA ───── rehydrate ┘   │    provider batches
+ │  :8080  JWT/key ─ team ─ Art. 9 ─ PII ─ loops, cost ─ System 0 router ─ breaker ─ SSE │──► chat, vision, images,
+ │          401     429    451      ↑ redact             domain tier    failover     │   │    System 1, embeddings,
+ │                                  └──────────────────── cards LoRA ──── rehydrate ─┘   │    provider batches
  │                                                                                       │
  │  :9090  headless admin API · OpenAPI 3.1 · SSE events · Prometheus · probes           │◄── your UI, Prometheus
  └───────────────────────────────────────────┬───────────────────────────────────────────┘
@@ -63,7 +67,7 @@ git clone https://github.com/TheUnixRoot/topology-gateway-operator && cd topolog
 
 # 1. The operator, from the release.
 helm install topology --namespace topology-system --create-namespace \
-  https://github.com/TheUnixRoot/topology-gateway-operator/releases/download/v0.1.0/topology-gateway-operator-0.1.0.tgz
+  https://github.com/TheUnixRoot/topology-gateway-operator/releases/download/v0.2.0/topology-gateway-operator-0.2.0.tgz
 ```
 
 To run your own build instead: `make docker-build`, load both images into the cluster (`kind load docker-image`) or push them to
@@ -172,13 +176,50 @@ curl -s localhost:8080/v1/batch/tasks -H "Authorization: Bearer $KEY" -H 'Conten
 curl -s localhost:8080/v1/batch/tasks/$ID -H "Authorization: Bearer $KEY"
 ```
 
+## Coding agents, single sign-on and budgets
+
+[`config/samples/03-enterprise-sso-teams-budgets.yaml`](config/samples/03-enterprise-sso-teams-budgets.yaml) lets people use the
+gateway with the tokens of your identity provider (Keycloak, Entra ID, Okta, any OIDC issuer). The pods verify signatures in memory.
+
+```yaml
+kind: TopologyGateway
+spec:
+  gatewayAuth:
+    oidc: {enabled: true, issuerURL: https://idp.example.com/realms/corp, audience: topology-gateway}
+  budgets: {enabled: true, prometheusURL: http://prometheus-operated.monitoring.svc:9090}
+---
+kind: TeamPolicy
+metadata: {name: backend-team}
+spec:
+  match: {oidcGroups: [eng-backend]}
+  access: {maxTier: xl, allowedEndpoints: [chat, responses, messages]}
+  budget: {enabled: true, window: 24h, limitUSD: 50, softThresholdPct: 80, softAction: downgrade-to-tier, softMaxTier: base}
+```
+
+At 80 % of its budget the team goes on with smaller models, and at 100 % it gets `429 budget_exceeded`. The operator reads the spending
+in Prometheus; the pods take the decision over without a restart.
+
+Developers need one [command-line tool](docs/cli.md) and no API key:
+
+```sh
+topology login --gateway https://gateway.example.com     # browser with PKCE, or --device-flow over SSH
+topology configure claude-code --write                   # or codex, opencode, copilot-byok, cline
+```
+
+`configure` prints the settings; `--write` merges them into the file of the agent and keeps a backup. Claude Code, Codex and Copilot CLI
+then ask `topology token` for a fresh token by themselves. The [guide](docs/enterprise.md) has the details, the limits of budgets and
+the upgrade from v0.1.
+
+Already running LiteLLM? [Put one in front of the other](docs/litellm-coexistence.md).
+
 ## The privacy pipeline
 
 Every endpoint runs the same steps in the same order. A step that refuses ends the request; nothing has left the pod by then.
 
 | Step | | Refusal |
 |---|---|---|
-| Auth | bearer key when `gatewayAuth.enabled` | `401` |
+| Auth | bearer key when `gatewayAuth.enabled`, token of the identity provider with `gatewayAuth.oidc` | `401` |
+| Team | endpoints, domains, tier and budget of the `TeamPolicy` | `403` `429` |
 | Parse | JSON up to 32 MiB and 1,000,000 values. Compressed and multipart bodies cannot be inspected and are refused | `400` `413` `415` |
 | 1 | **GDPR Art. 9** detector: an embedded English and Spanish lexicon, configurable | `451 gdpr_art9_blocked` |
 | 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes or URL encoding is read too, and so are text files sent as base64 (UTF-8, Latin-1 and UTF-16) | |
@@ -211,6 +252,9 @@ live in each replica. Treat the gateway as a strong layer, not as the whole of y
 | Data plane, `:8080` | |
 |---|---|
 | `POST /v1/chat/completions` | JSON and SSE, text and images. `X-Dry-Run: true` previews, `X-Execution-Mode: offpeak` queues |
+| `POST /v1/responses` | OpenAI Responses API, for Codex. JSON and SSE |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages API, for Claude Code. JSON and SSE |
+| `GET /.well-known/topology-auth` | issuer, audience and endpoints, for the `topology` command. Public, no secrets |
 | `POST /v1/chat/routing-preview` | the full decision, without calling a model |
 | `POST /v1/systemone`, `POST /v1/decisions` | System 1 |
 | `POST /v1/images/generations` | image generation |
@@ -237,6 +281,7 @@ automatic. Clients that hardcode a model name keep working.
 | `X-Topology-Routing-Mode` | `semantic` or `lexical` |
 | `X-Topology-PII-Redacted` | `true` or `false` |
 | `X-Topology-Guard-Action` | `ALLOW`, `REDACT`, `BLOCK_ART9`, `BLOCK_LOOP`, `BLOCK_COST`, `ART9_LOCAL_ONLY`, `ALLOW_UNINSPECTED`, `AUDIT_*` |
+| `X-Topology-Team`, `-Budget-State`, `-Effective-Max-Tier` | the policy of the caller, the state of its budget and the tier limit it leaves |
 | `X-Topology-Config-Hash` | equals `status.configHash` once the pod has reloaded |
 
 ## Headless admin API
@@ -250,6 +295,7 @@ by every pod at `/api/v1/openapi.json`:
 | `GET /api/v1/backends` | live circuit breakers and counters |
 | `GET /api/v1/domains`, `/cards`, `/loras` | the catalogue, centroids, activations and fallbacks |
 | `GET /api/v1/guard` | the effective policy and its counters |
+| `GET /api/v1/teams` | the teams, their limits and the state of their budgets |
 | `GET /api/v1/batch/stats` | the off-peak queue |
 | `GET /api/v1/events/stream` | live events (SSE) with `Last-Event-ID` and heartbeats |
 | `POST /api/v1/reload` | reload now |
@@ -272,12 +318,13 @@ All are namespaced and refer to objects of their own namespace. `kubectl explain
 
 | Kind | Main fields | Defaults worth knowing |
 |---|---|---|
-| **InferenceBackend** | `baseURL`, `auth.{mode, tokenSecretRef}`, `local`, `tier`, `capabilities`, `models`, `decision`, `diffusion`, `batch`, `pricing`, `timeoutSeconds`, `circuitBreaker` | `mode: secret`, `tier: base`, 60 s, circuit opens after 3 failures for 30 s |
+| **InferenceBackend** | `baseURL`, `protocol` (`openai`, `anthropic`), `auth.{mode, tokenSecretRef}`, `local`, `tier`, `capabilities`, `models`, `decision`, `diffusion`, `batch`, `pricing`, `timeoutSeconds`, `circuitBreaker` | `mode: secret`, `tier: base`, 60 s, circuit opens after 3 failures for 30 s |
 | **LoRAAdapter** | `backendRef`, `adapterName`, `injectionMode` (`header`, `model-name`), `headerName`, `version`, `fallbackPolicy` (`base-model`, `fail`) | `X-LoRA-Adapter`, `base-model` |
 | **Domain** | `description`, `keywords`, `examples`, `preferredTier`, `loraAdapterRef`, `systemPrompt`, `subdomains` | |
 | **FactualCard** | `scope.{domains, subdomains, tiers, executionModes}`, `trigger.{mode, keywords, examples, minScore}`, `placement.{slot, priority, maxTokenBudget}`, `content` | `always`, `system-suffix`, 350 tokens, `minScore: 0.72` |
-| **GuardPolicy** | `failMode`, `pii`, `art9.{block, threshold, allowOnLocalBackends, disabledCategories, extraRules}`, `finops.maxReqCostUSD`, `loopGuard` | fail closed, redact, block from 0.7, 1 USD, 5 repeats in 60 s |
-| **TopologyGateway** | `replicas`, `image`, `backends[].{name, priority}`, `policyRef`, selectors, `routing`, `endpoints`, `gatewayAuth`, `adminAPI`, `service`, `autoscaling`, `pdb`, `networkPolicy`, `metrics` | 2 replicas, `routing.mode: auto`, everything on but batch; without `policyRef` the fail-closed defaults apply |
+| **GuardPolicy** | `failMode`, `pii`, `art9.{block, threshold, allowOnLocalBackends, disabledCategories, extraRules}`, `finops.maxReqCostUSD`, `loopGuard` | fail closed, redact, block from 0.7, 1 USD, 5 repeats of a tool call, 5 equal requests in 60 s |
+| **TeamPolicy** | `priority`, `match.{oidcGroups, oidcSubjects, default}`, `access.{maxTier, allowedDomains, allowedEndpoints, maxReqCostUSD}`, `budget.{window, limitUSD, softThresholdPct, softAction, softMaxTier, hardThresholdPct, hardAction}` | priority 100; 24 h, soft at 80 % to tier `base`, hard at 100 % with `429` |
+| **TopologyGateway** | `replicas`, `image`, `backends[].{name, priority}`, `policyRef`, selectors, `routing`, `endpoints`, `gatewayAuth`, `teamPolicySelector`, `budgets`, `adminAPI`, `service`, `autoscaling`, `pdb`, `networkPolicy`, `metrics` | 2 replicas, `routing.mode: auto`, everything on but batch; without `policyRef` the fail-closed defaults apply |
 
 Semantics that matter:
 
@@ -324,6 +371,8 @@ quickstart    quickstart    True    2          2         1                      
   References to missing objects always show in the status, because objects may arrive in any order.
 - **Rotate** a token by changing its `Secret`: the pods roll. `gatewayAuth` accepts several keys, one per line.
   Provider batches belong to a client by the names of the gateway, its namespace and the backend, so renaming one hides them.
+- **Budgets** need a Prometheus that scrapes the pods. `metrics.prometheusRule.enabled` of the chart adds a recording rule and alerts
+  for budgets and sign-in.
 - **Metrics** of the data plane start with `topology_gateway_`, those of the operator with `topology_operator_`.
 - **Pods** run as non-root with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. They pass
   the `restricted` Pod Security level.
@@ -349,25 +398,30 @@ The operator writes a new one and starts the pods within a minute. The message i
 ## Development
 
 ```sh
-make build         # bin/gateway and bin/operator
+make build         # bin/gateway, bin/operator and bin/topology
 make test          # unit tests and the envtest suite, with the race detector
 make verify        # format, vet, drift of generated files, leak scan, chart, tests
 make docker-build  # both images
 make e2e           # everything in an ephemeral kind cluster
+make cli-dist      # the topology command for Linux, macOS and Windows
+make bench         # the benchmark on this machine, see bench/README.md
 ```
 
 [`scripts/smoke-real-upstream.sh`](scripts/smoke-real-upstream.sh) streams a synthetic identity number through a local gateway to a
 real provider. It reads `UPSTREAM_URL`, `UPSTREAM_MODEL` and `UPSTREAM_API_KEY` from the environment and never stores or prints them.
-A tag `v*` publishes the images for amd64 and arm64 and the chart. See the [changelog](CHANGELOG.md).
+A tag `v*` publishes the images for amd64 and arm64, the chart and the `topology` command. See the [changelog](CHANGELOG.md).
 
 | Path | |
 |---|---|
-| `api/v1alpha1` | the six types |
+| `api/v1alpha1` | the seven types |
 | `cmd/gateway`, `cmd/operator` | the two binaries. `gateway` also has `batch-store`, `batch-drain` and `healthcheck` |
 | `internal/guard`, `router`, `vsr`, `cards` | System 0 |
 | `internal/upstream`, `batch`, `telemetry`, `gateway` | the data plane |
-| `internal/controller`, `webhook`, `validation` | the control plane |
+| `cmd/topology`, `internal/cli` | the command for developers |
+| `internal/auth`, `protocol` | single sign-on; the APIs of coding agents |
+| `internal/controller`, `budget`, `webhook`, `validation` | the control plane |
 | `internal/config` | the contract between both |
+| `bench` | open-loop load generator, mock upstream and the comparison with LiteLLM |
 
 ### Verified results
 

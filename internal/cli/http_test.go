@@ -1,7 +1,18 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"errors"
+	"io"
+	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGatewayURL(t *testing.T) {
@@ -110,5 +122,144 @@ func TestSelf(t *testing.T) {
 	must(t, os.Symlink(exe, filepath.Join(dir, "topology")))
 	if s := self(); s != "topology" {
 		t.Errorf("%q, but it is on the PATH", s)
+	}
+}
+
+// The host of a URL becomes part of command lines and of messages, and net/url lets quotes, shell characters and any script through.
+func TestHostsAreASCII(t *testing.T) {
+	for _, h := range []string{`gw"x`, "a$(id)b", "a&b", "a;b", "a'b", "a`b", "a,b", "a%b", "g\u00e4teway.example.com", "\u009b2J\u202emoc", "[fe80::1%25eth0]"} {
+		if got, err := gatewayURL("https://"+h, false); err == nil {
+			t.Errorf("%q is taken as %q", h, got)
+		}
+	}
+	for _, h := range []string{"xn--gteway-bua.example.com", "a_b-c.d:8443", "[2001:db8::1]:8443"} {
+		if got, err := gatewayURL(h, false); err != nil || got != "https://"+h {
+			t.Errorf("%q is taken as %q: %v", h, got, err)
+		}
+	}
+	const idn = "https://\u009b2J\u202eelpmaxe.b\u00fccher"
+	for name, change := range map[string]func(*idp){
+		"the issuer":                 func(p *idp) { p.info["issuer"] = idn },
+		"the token endpoint":         func(p *idp) { p.discovery["token_endpoint"] = idn + "/token" },
+		"the authorization endpoint": func(p *idp) { p.discovery["authorization_endpoint"] = idn },
+		"the device endpoint":        func(p *idp) { p.discovery["device_authorization_endpoint"] = idn },
+	} {
+		home(t)
+		p := newIDP(t)
+		change(p)
+		r := p.run("login", "--gateway", p.gateway.URL, "--timeout", "1s")
+		if has(t, r.errOut, "error: "+name, "xn--"); r.code != exitError {
+			t.Errorf("%s: %+v", name, r)
+		}
+		plain(t, r.errOut)
+	}
+}
+
+// The gateway is part of the commands that are printed for pasting, without quotes.
+func TestGatewayPathNeedsNoQuotes(t *testing.T) {
+	const canonical = "https://gw.example.com/%3Bid%26%24IFS%2Cb%27%28c%29%22%60"
+	for _, s := range []string{"https://gw.example.com/;id&$IFS,b'(c)\"`", canonical} {
+		if got, err := gatewayURL(s, false); err != nil || got != canonical {
+			t.Errorf("%q is taken as %q: %v", s, got, err)
+		}
+	}
+}
+
+// White space around a URL is no part of it, and an endpoint that cannot be parsed is no reason to crash.
+func TestEndpointsWithWhiteSpace(t *testing.T) {
+	for _, k := range []string{"token_endpoint", "authorization_endpoint", "device_authorization_endpoint"} {
+		home(t)
+		p := newIDP(t)
+		p.discovery[k] = " " + p.issuer() + "/x\n"
+		if r := p.run("login", "--gateway", p.gateway.URL, "--timeout", "1s"); r.code != exitError || !strings.Contains(r.errOut, "is not a URL") {
+			t.Errorf("%s: %+v", k, r)
+		}
+	}
+}
+
+func plain(t *testing.T, s string) {
+	t.Helper()
+	if strings.ContainsFunc(s, func(r rune) bool { return r != '\n' && !printable(r) }) {
+		t.Errorf("control characters in %q", s)
+	}
+}
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Nothing a server says may control the terminal, not even through the text of a network error.
+func TestNetworkErrorsAreCleaned(t *testing.T) {
+	fail := func(path string) func(*app) {
+		now := time.Now()
+		return func(a *app) {
+			a.now, a.sleep = func() time.Time { return now }, func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+			a.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, path) {
+					return nil, errors.New("bad\x1b[2J\u009b1m\u202ename")
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})
+		}
+	}
+	for name, tc := range map[string]struct {
+		left time.Duration
+		path string
+		args []string
+		code int
+	}{
+		"login":                {time.Hour, "/openid-configuration", []string{"login"}, exitError},
+		"warning of token":     {30 * time.Second, "/token", []string{"token"}, 0},
+		"token":                {-time.Hour, "/token", []string{"token"}, exitError},
+		"warning of configure": {time.Hour, "/topology-auth", []string{"configure", "codex"}, 0},
+		"whoami":               {time.Hour, "/topology-auth", []string{"whoami"}, 0},
+		"device flow":          {time.Hour, "/token", []string{"login", "--device-flow"}, exitError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home(t)
+			p := newIDP(t)
+			p.login()
+			p.expire(tc.left)
+			r := p.command(t.Context(), fail(tc.path), append(tc.args, "--gateway", p.gateway.URL)...)
+			if has(t, r.out+r.errOut, "cannot reach", "bad [2J 1m name"); r.code != tc.code {
+				t.Errorf("%+v", r)
+			}
+			plain(t, r.out+r.errOut)
+		})
+	}
+
+	// The host names of a certificate are compared, and quoted in the error, before anybody asks who signed it.
+	home(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, err)
+	c := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"XXXXevil.example"}}
+	der, err := x509.CreateCertificate(rand.Reader, c, c, &key.PublicKey, key)
+	must(t, err)
+	der = bytes.Replace(der, []byte("XXXX"), []byte("\x1b[2J"), 1)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	srv.StartTLS()
+	defer srv.Close()
+	r := newIDP(t).run("login", "--gateway", strings.Replace(srv.URL, "127.0.0.1", "localhost", 1))
+	if r.code != exitError || !strings.Contains(r.errOut, "evil.example") {
+		t.Errorf("the certificate was not looked at: %+v", r)
+	}
+	plain(t, r.errOut)
+}
+
+// net/http quotes an answer that it cannot read, and a provider may repeat there what it was sent.
+func TestNetworkErrorsHoldNoSecret(t *testing.T) {
+	home(t)
+	p := newIDP(t)
+	p.login()
+	p.expire(-time.Second)
+	p.tokenHandler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://[x/?a b="+r.PostFormValue("refresh_token"))
+		w.WriteHeader(http.StatusFound)
+	}
+	r := p.run("token") // looks for the secrets itself
+	if has(t, r.errOut, "cannot reach", "Location"); r.code != exitError {
+		t.Errorf("%+v", r)
 	}
 }

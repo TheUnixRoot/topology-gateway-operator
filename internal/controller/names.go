@@ -35,6 +35,7 @@ type names struct {
 	ServiceAccount string // never equal to the gateway name: "default" is taken in every namespace
 	Config         string
 	BatchStore     string // Deployment, Service, PersistentVolumeClaim, NetworkPolicy
+	BatchMetrics   string // NetworkPolicy
 	BatchDrain     string // CronJob
 }
 
@@ -44,6 +45,7 @@ func namesFor(gateway string) names {
 		ServiceAccount: childName(gateway, "-gateway", maxLabel),
 		Config:         childName(gateway, "-config", maxLabel),
 		BatchStore:     childName(gateway, "-batch-store", maxLabel),
+		BatchMetrics:   childName(gateway, "-batch-store-metrics", maxLabel),
 		BatchDrain:     childName(gateway, "-batch-drain", maxCronJob),
 	}
 }
@@ -58,6 +60,7 @@ const (
 	componentBatchStore = "batch-store"
 	componentBatchDrain = "batch-drain"
 
+	labelComponent = "app.kubernetes.io/component"
 	labelManagedBy = "app.kubernetes.io/managed-by"
 	managedBy      = "topology-gateway-operator"
 )
@@ -65,9 +68,9 @@ const (
 // selectorLabels never change during the life of a gateway: selectors are immutable.
 func selectorLabels(gateway, component string) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":      "topology-gateway",
-		"app.kubernetes.io/instance":  childName(gateway, "", maxLabel),
-		"app.kubernetes.io/component": component,
+		"app.kubernetes.io/name":     "topology-gateway",
+		"app.kubernetes.io/instance": childName(gateway, "", maxLabel),
+		labelComponent:               component,
 	}
 }
 

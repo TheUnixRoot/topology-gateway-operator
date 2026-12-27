@@ -3,6 +3,7 @@
 package responses
 
 import (
+	"encoding/json"
 	"maps"
 	"net/http"
 	"slices"
@@ -62,7 +63,13 @@ func (dialect) Validate(body map[string]any) *oai.Error {
 			return refuse("invalid_"+k, k, k+" must be a boolean.")
 		}
 	}
-	for _, k := range []string{"max_output_tokens", "temperature", "top_p"} { // the cost guard would not see a limit in a string
+	// The cost guard would not see a limit in a string. For one below 1, which some servers read as "no limit", it would count the default.
+	if n, ok := body["max_output_tokens"].(json.Number); body["max_output_tokens"] != nil {
+		if i, err := n.Int64(); !ok || err != nil || i < 1 {
+			return refuse("invalid_max_output_tokens", "max_output_tokens", "max_output_tokens must be an integer greater than 0.")
+		}
+	}
+	for _, k := range []string{"temperature", "top_p"} {
 		if _, ok := oai.Int(body[k]); !ok && body[k] != nil {
 			return refuse("invalid_"+k, k, k+" must be a number.")
 		}
@@ -168,8 +175,12 @@ func validateParts(v any) *oai.Error {
 		if u, ok := p["audio_url"].(string); p["audio_url"] != nil && (!ok || len(u) < 5 || !strings.EqualFold(u[:5], "data:")) {
 			return refuse(codeFile, "input", "audio_url must be a data: URL.")
 		}
-		if _, ok := p["file_data"].(string); !ok && p["type"] == "input_file" {
+		data, ok := p["file_data"].(string)
+		if !ok && p["type"] == "input_file" {
 			return refuse(codeFile, "input", "input_file needs its content in file_data.")
+		}
+		if guard.UnreadableText("", data) {
+			return refuse("invalid_input", "input", "The text in file_data is not valid base64, so this gateway cannot inspect it.")
 		}
 	}
 	return nil

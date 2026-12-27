@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
 )
 
@@ -19,6 +20,11 @@ func (dialect) Validate(body map[string]any) *oai.Error {
 	} else if i, err := n.Int64(); !ok || err != nil || i < 1 {
 		return invalid("invalid_max_tokens", "max_tokens: Input should be an integer greater than 0")
 	}
+	return ValidateCount(body)
+}
+
+// ValidateCount is Validate for /v1/messages/count_tokens, whose requests have no max_tokens.
+func ValidateCount(body map[string]any) *oai.Error {
 	if _, ok := body["stream"].(bool); !ok && body["stream"] != nil {
 		return invalid("invalid_stream", "stream: Input should be a valid boolean")
 	}
@@ -158,6 +164,8 @@ func validSource(at string, b map[string]any) *oai.Error {
 		return nil
 	}
 	switch kind := str(src, "type"); {
+	case kind == "base64" && guard.UnreadableText(str(src, "media_type"), str(src, "data")):
+		return invalid("invalid_messages", at+".source.data: this text is not valid base64, so the gateway cannot inspect it")
 	case kind == "base64", kind == "text" && !image:
 		return text("data")
 	case kind == "url" && image:

@@ -237,21 +237,45 @@ func (d *document) fail(format string, args ...any) {
 	d.err = cmp.Or(d.err, fmt.Errorf(format, args...))
 }
 
-// text returns the string at a path, "" when there is none.
-func (d *document) text(path ...string) string {
+// get returns the source of the value at a path, nil when there is none. A document that leaves this open, as with a key that is there
+// twice, is not edited: an agent may read it in another way.
+func (d *document) get(path ...string) []byte {
+	if d.empty() {
+		return nil
+	}
 	n, err := parseJSONC(d.src)
 	for _, k := range path {
 		if err != nil || n == nil {
-			return ""
+			break
 		}
 		n, err = n.find(k)
 	}
+	if err != nil {
+		d.err = cmp.Or(d.err, err)
+		return nil
+	}
+	if n == nil {
+		return nil
+	}
+	return d.src[n.start:n.end]
+}
+
+// text returns the string at a path, "" when there is none.
+func (d *document) text(path ...string) string {
 	var s string
-	if err != nil || n == nil || n.object || json.Unmarshal(d.src[n.start:n.end], &s) != nil {
+	if json.Unmarshal(d.get(path...), &s) != nil {
 		return ""
 	}
 	return s
 }
+
+// has tells whether there is a value at a path, of any type but not empty.
+func (d *document) has(path ...string) bool {
+	raw := string(d.get(path...))
+	return raw != "" && raw != `""` && raw != "null"
+}
+
+func (d *document) empty() bool { return len(bytes.TrimSpace(bytes.TrimPrefix(d.src, bom))) == 0 }
 
 // set puts a scalar at a path and creates the objects on the way.
 func (d *document) set(value any, path ...string) {
@@ -268,7 +292,7 @@ func (d *document) init(value any, path ...string) {
 }
 
 func (d *document) put(value any, keep bool, path []string) error {
-	if len(bytes.TrimSpace(bytes.TrimPrefix(d.src, bom))) == 0 {
+	if d.empty() {
 		d.src = []byte("{}\n")
 	}
 	root, err := parseJSONC(d.src)

@@ -169,8 +169,9 @@ spec:
                     type: integer
                   maxToolRepeats:
                     default: 5
-                    description: MaxToolRepeats is how often the same tool call may
-                      appear in a conversation. 0 disables the check.
+                    description: |-
+                      MaxToolRepeats is how often a conversation may repeat a tool call with the same arguments without making any call that is new.
+                      0 disables the check.
                     format: int32
                     maximum: 1000
                     minimum: 0

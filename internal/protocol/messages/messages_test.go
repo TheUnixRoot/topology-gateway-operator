@@ -47,6 +47,7 @@ func TestValidate(t *testing.T) {
 		{"image by URL", in(`[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]`), "", ""},
 		{"inline image", in(`[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]`), "", ""},
 		{"inline documents", in(`[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"x"}},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"x"}]}},{"type":"document","source":{"type":"content","content":"x"}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"aGk="}}]`), "", ""},
+		{"text as base64", in(`[{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"YW Jj===="}}]`), "", ""},
 		{"unknown block", in(`[{"type":"something_new","x":1}]`), "", ""},
 		{"tools and results", `{"max_tokens":10,"stream":true,"system":[{"type":"text","text":"s"}],"tools":[{"name":"f","input_schema":{}},{"type":"web_search_20260318","name":"web_search"}],"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"a"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"f","input":{"source":{"type":"file"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t"}]}]}`, "", ""},
 		{"system in the middle", `{"max_tokens":10,"messages":[{"role":"user","content":"a"},{"role":"system","content":"b"},{"role":"system","content":[],"output_config":{"effort":"low"}},{"role":"system","output_config":{"effort":"low"}}]}`, "", ""},
@@ -89,6 +90,8 @@ func TestValidate(t *testing.T) {
 		{"mcp_servers", `{"max_tokens":1,"mcp_servers":[{"url":"u"}],` + hi + `}`, "unsupported_field", "mcp_servers"},
 		{"thread", `{"max_tokens":1,"thread":{"type":"create"},` + hi + `}`, "unsupported_field", "thread"},
 		{"image file", in(`[{"type":"image","source":{"type":"file","file_id":"f"}}]`), "unsupported_file", ""},
+		{"text that no one can decode", in(`[{"type":"document","source":{"type":"base64","media_type":"Text/Plain","data":"YW!Jj"}}]`), "invalid_messages", ".source.data"},
+		{"the same in a result", in(`[{"type":"tool_result","tool_use_id":"x","content":[{"type":"document","source":{"type":"base64","media_type":"text/csv","data":"a,b"}}]}]`), "invalid_messages", ".source.data"},
 		{"document file", in(`[{"type":"document","source":{"type":"file","file_id":"f"}}]`), "unsupported_file", ""},
 		{"document by URL", in(`[{"type":"document","source":{"type":"url","url":"https://x"}}]`), "unsupported_file", ""},
 		{"upload", in(`[{"type":"container_upload","file_id":"f"}]`), "unsupported_file", ""},
@@ -112,6 +115,19 @@ func TestValidate(t *testing.T) {
 				t.Errorf("%+v", e)
 			}
 		})
+	}
+}
+
+// A request to count tokens has no max_tokens, and is refused for everything else.
+func TestValidateCount(t *testing.T) {
+	for in, code := range map[string]string{
+		`{"messages":[{"role":"user","content":"hi"}]}`: "", `{}`: "invalid_messages", `{"messages":"x"}`: "invalid_messages", `{"messages":[]}`: "invalid_messages",
+		`{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"f"}}]}]}`: "unsupported_file",
+	} {
+		e := ValidateCount(object(t, in))
+		if e == nil && code != "" || e != nil && e.Code != code {
+			t.Errorf("%s: %v, want %q", in, e, code)
+		}
 	}
 }
 
@@ -190,6 +206,13 @@ func TestCountTokens(t *testing.T) {
 	}
 	if a, b := image(1000), image(100000); a != b {
 		t.Errorf("the bytes of an image count as text: %d, %d", a, b)
+	}
+	// The text of a document counts like any other, also when its letters could be base64 or are.
+	for name, source := range map[string]string{"text": `"type":"text","media_type":"text/plain"`, "base64": `"type":"base64","media_type":"text/plain"`} {
+		n := CountTokens(object(t, `{"messages":[{"role":"user","content":[{"type":"document","source":{`+source+`,"data":"`+strings.Repeat("abcd", 100_000)+`"}}]}]}`))
+		if n < 100_000 {
+			t.Errorf("a document of type %s: %d tokens", name, n)
+		}
 	}
 	if CountTokens(map[string]any{}) != 1 || CountTokens(map[string]any{"messages": "x"}) < 1 {
 		t.Error("odd bodies")

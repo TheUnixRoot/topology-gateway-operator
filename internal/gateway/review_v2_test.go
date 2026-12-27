@@ -27,9 +27,24 @@ func TestBatchesStayWithinTheTeam(t *testing.T) {
 		t.Errorf("the model of the client went upstream: %s", c)
 	}
 	m.forget()
-	if res := r.post("/v1/batches", obj{"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"}, h...); res.status != 403 || res.code() != "tier_not_allowed" {
-		t.Errorf("a file: %d %s", res.status, res.raw)
+	for name, body := range map[string]obj{
+		"a file":                  {"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+		"files in another field":  {"input_files": []any{"file-1"}, "endpoint": "/v1/chat/completions"},
+		"a file besides requests": {"requests": batchOf("x", "hi")["requests"], "input_file": "file-1"},
+		"no requests":             {"requests": []any{}},
+	} {
+		if res := r.post("/v1/batches", body, h...); res.status != 403 || res.code() != "tier_not_allowed" {
+			t.Errorf("%s: %d %s", name, res.status, res.raw)
+		}
 	}
+	noModel := batchOf("emb", "hi")
+	noModel["requests"].([]any)[0].(map[string]any)["url"] = "/v1/images/generations"
+	r.cfg.Backends[0].Models.Diffusion = ""
+	r.reload()
+	if res := r.post("/v1/batches", noModel, h...); res.status != 200 || strings.Contains(m.seen("/v1/batches")[0].body, `"model":""`) {
+		t.Errorf("no model for the path: %d %s", res.status, res.raw)
+	}
+	m.forget()
 	r.cfg.Teams[1].AllowedDomains = []string{"billing"}
 	r.reload()
 	if res := r.post("/v1/batches", batchOf("x", "the kubernetes cluster is down"), h...); res.status != 403 || res.code() != "domain_not_allowed" {
@@ -57,10 +72,11 @@ func TestTasksOfARemovedTeamAreRefused(t *testing.T) {
 	if o := execute(t, x, task); o.Status != 403 || o.Error != "endpoint_not_allowed" || o.Retry {
 		t.Errorf("the endpoint is no longer allowed: %+v", o)
 	}
-	for _, method := range []string{"GET", "DELETE"} {
-		if res := do(t, method, r.data.URL+"/v1/batch/tasks/x", nil, bearer(p, "bo", "contractors")...); res.status != 403 {
-			t.Errorf("%s: %d %s", method, res.status, res.raw)
-		}
+	if res := do(t, "GET", r.data.URL+"/v1/batch/tasks/x", nil, bearer(p, "bo", "contractors")...); res.status != 403 {
+		t.Errorf("get: %d %s", res.status, res.raw)
+	}
+	if res := do(t, "DELETE", r.data.URL+"/v1/batch/tasks/x", nil, bearer(p, "bo", "contractors")...); res.status == 403 {
+		t.Errorf("people cannot remove what they stored: %d %s", res.status, res.raw)
 	}
 	if res := do(t, "GET", r.data.URL+"/v1/batch/tasks", nil, bearer(p, "bo", "contractors")...); res.status != 403 {
 		t.Errorf("list: %d %s", res.status, res.raw)
@@ -146,13 +162,35 @@ func TestATierAboveTheTeamIsNotReported(t *testing.T) {
 }
 
 func TestGroupsThatAreElsewhere(t *testing.T) {
-	r, p := sso(t, []config.Team{{Name: "everybody", Default: true}}, nil, backend(newMock(t, "cloud")))
+	guests := config.Team{Name: "guests", Priority: 1, Subjects: []string{"user-9"}}
+	contractors := config.Team{Name: "contractors", Priority: 2, Groups: []string{"contractors"}, Subjects: []string{"user-8"}}
+	everybody := config.Team{Name: "everybody", Priority: 9, Default: true}
 	for name, claims := range map[string]obj{
 		"distributed claim": {"groups": nil, "_claim_names": obj{"groups": "src1"}, "_claim_sources": obj{"src1": obj{"endpoint": "https://graph.example.com"}}},
 		"implicit flow":     {"groups": nil, "hasgroups": true},
 	} {
-		if res := r.post("/v1/chat/completions", chat("hi"), "Authorization", "Bearer "+p.Issue(claims)); res.status != 401 || !strings.Contains(res.raw, "groups") {
-			t.Errorf("%s: %d %s", name, res.status, res.raw)
+		for _, c := range []struct {
+			teams []config.Team
+			sub   string
+			team  string // "-": refused
+		}{
+			{nil, "user-1", ""},
+			{[]config.Team{everybody}, "user-1", "everybody"},
+			{[]config.Team{guests, contractors, everybody}, "user-1", "-"},
+			{[]config.Team{guests, contractors, everybody}, "user-9", "guests"},
+			{[]config.Team{guests, contractors, everybody}, "user-8", "contractors"},
+		} {
+			r, p := sso(t, c.teams, nil, backend(newMock(t, "cloud")))
+			claims["sub"] = c.sub
+			res := r.post("/v1/chat/completions", chat("hi"), "Authorization", "Bearer "+p.Issue(claims))
+			switch {
+			case c.team == "-":
+				if res.status != 403 || res.code() != "team_required" || !strings.Contains(res.raw, "identity provider") {
+					t.Errorf("%s, %s: %d %s", name, c.sub, res.status, res.raw)
+				}
+			case res.status != 200 || res.header.Get("X-Topology-Team") != c.team:
+				t.Errorf("%s, %s: %d %q %s", name, c.sub, res.status, res.header.Get("X-Topology-Team"), res.raw)
+			}
 		}
 	}
 }

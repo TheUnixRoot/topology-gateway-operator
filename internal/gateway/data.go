@@ -344,6 +344,9 @@ func (t *turn) rehydrate(status int, raw []byte) ([]byte, map[string]any) {
 		return raw, nil
 	}
 	usage, _ := m["usage"].(map[string]any)
+	if status < 400 {
+		usage = t.estimate(usage, answerTokens(m), true)
+	}
 	if status >= 400 || !t.rehydrates() {
 		return raw, usage
 	}
@@ -354,21 +357,27 @@ func (t *turn) rehydrates() bool {
 	return t.sn.cfg.Policy.PII.Rehydrate && t.insp != nil && len(t.insp.Redactor.Map) > 0
 }
 
+// firstCount returns the first number of tokens that is there. Servers do not agree on the names.
+func firstCount(m map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		if n, ok := oai.Int(m[k]); ok {
+			return max(n, 0)
+		}
+	}
+	return 0
+}
+
+func reported(usage map[string]any) (in, out int64) {
+	return firstCount(usage, "prompt_tokens", "input_tokens"), firstCount(usage, "completion_tokens", "output_tokens")
+}
+
 // account records tokens and cost when the upstream reported them.
 func (t *turn) account(b *config.Backend, u map[string]any) {
-	num := func(m map[string]any, keys ...string) int64 {
-		for _, k := range keys {
-			if n, ok := oai.Int(m[k]); ok {
-				return max(n, 0)
-			}
-		}
-		return 0
-	}
-	in, out := num(u, "prompt_tokens", "input_tokens"), num(u, "completion_tokens", "output_tokens")
-	cached := num(u, "cache_read_input_tokens", "prompt_cache_hit_tokens")
+	in, out := reported(u)
+	cached := firstCount(u, "cache_read_input_tokens", "prompt_cache_hit_tokens")
 	for _, k := range []string{"prompt_tokens_details", "input_tokens_details"} {
 		if d, ok := u[k].(map[string]any); ok {
-			cached = max(cached, num(d, "cached_tokens"))
+			cached = max(cached, firstCount(d, "cached_tokens"))
 		}
 	}
 	cached = min(cached, in)
@@ -456,7 +465,7 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 	}
 	var sent streamed
 	end := func(status int) {
-		t.accountStream(res.Backend, usage, sent, status)
+		t.accountStream(res, usage, sent, false)
 		t.finish(status)
 	}
 	for {
@@ -465,7 +474,8 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 			if flush() == nil {
 				_ = send([]byte("[DONE]"))
 			}
-			end(http.StatusOK)
+			t.accountStream(res, usage, sent, true)
+			t.finish(http.StatusOK)
 			return
 		}
 		if err != nil {

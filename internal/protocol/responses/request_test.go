@@ -46,6 +46,9 @@ func TestValidate(t *testing.T) {
 		{`{"input":"x","instructions":["a"]}`, "invalid_instructions"},
 		{`{"input":"x","stream":"true"}`, "invalid_stream"},
 		{`{"input":"x","max_output_tokens":"100000"}`, "invalid_max_output_tokens"},
+		{`{"input":"x","max_output_tokens":-1}`, "invalid_max_output_tokens"},
+		{`{"input":"x","max_output_tokens":0}`, "invalid_max_output_tokens"},
+		{`{"input":"x","max_output_tokens":1.5}`, "invalid_max_output_tokens"},
 		{`{"input":"x","text":"json"}`, "invalid_text"},
 		{`{"input":"x","tool_choice":[]}`, "invalid_tool_choice"},
 		{`{"input":"x","tools":{}}`, "invalid_tools"},
@@ -61,6 +64,11 @@ func TestValidate(t *testing.T) {
 		{`{"input":"x","background":"true"}`, "unsupported_background"},
 		{`{"input":[{"type":"item_reference","id":"i"}]}`, "unsupported_item_reference"},
 		{`{"input":[{"id":"i"}]}`, "unsupported_item_reference"},
+		{msg(`{"type":"input_file","file_data":"data:text/plain;base64,YW Jj===="}`), ""},
+		{msg(`{"type":"input_file","file_data":"data:application/pdf;base64,!"}`), ""},
+		{msg(`{"type":"input_file","file_data":"data:text/plain;base64,YW!Jj"}`), "invalid_input"},
+		{`{"input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_file","file_data":"data:text/csv;base64,YW!Jj"}]}]}`, "invalid_input"},
+
 		{msg(`{"type":"input_file","file_id":"f"}`), "unsupported_file_reference"},
 		{msg(`{"type":"input_file","file_url":"https://example.org/a.pdf"}`), "unsupported_file_reference"},
 		{msg(`{"type":"input_file","filename":"f"}`), "unsupported_file_reference"},
@@ -94,7 +102,7 @@ func TestChatRequest(t *testing.T) {
 			{"type":"message","role":"assistant","id":"m","content":[{"type":"output_text","text":"b"},{"type":"output_text","text":"c"},{"type":"refusal","refusal":"d"}]},
 			{"role":"developer","content":"later"},{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/mpeg;base64,YQ=="},{"type":"input_audio","input_audio":{"data":"YQ==","format":"wav"}}]},
 			{"role":"user","content":[{"type":"input_image"},{"type":"hologram"}]},{"role":"assistant","content":""},{"content":"x"}]}`,
-			`{"messages":[{"content":"sys\n\ndev","role":"system"},{"content":[{"text":"a","type":"text"},{"image_url":{"detail":"high","url":"https://e.org/i.png"},"type":"image_url"},{"file":{"file_data":"YQ==","filename":"f"},"type":"file"}],"role":"user"},{"content":"bcd","role":"assistant"},{"content":"later","role":"system"},{"content":[{"input_audio":{"data":"YQ==","format":"mp3"},"type":"input_audio"},{"input_audio":{"data":"YQ==","format":"wav"},"type":"input_audio"}],"role":"user"}]}`,
+			`{"messages":[{"content":"sys\n\ndev","role":"system"},{"content":[{"text":"a","type":"text"},{"image_url":{"detail":"high","url":"https://e.org/i.png"},"type":"image_url"},{"file":{"file_data":"YQ==","filename":"f"},"type":"file"}],"role":"user"},{"content":"b\n\nc\n\nd","role":"assistant"},{"content":"later","role":"system"},{"content":[{"input_audio":{"data":"YQ==","format":"mp3"},"type":"input_audio"},{"input_audio":{"data":"YQ==","format":"wav"},"type":"input_audio"}],"role":"user"}]}`,
 			"input_image hologram"},
 		{"calls", `{"input":[{"role":"user","content":"go"},
 			{"type":"message","role":"assistant","content":"I look."},
@@ -107,7 +115,7 @@ func TestChatRequest(t *testing.T) {
 			{"type":"shell_call","call_id":"5","action":{"commands":["ls"]}},{"type":"shell_call_output","call_id":"5","output":[{"stdout":"o","stderr":""}]},
 			{"type":"function_call","name":"n"},{"type":"function_call"},{"type":"web_search_call","id":"w"},{"type":"compaction","encrypted_content":"x"},{"type":"web_search_call","id":"w"}]}`,
 			`{"messages":[{"content":"go","role":"user"},
-			{"content":"I look. Then.","role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"shell"},"id":"1","type":"function"},{"function":{"arguments":"{\"input\":\"a\\\"b\"}","name":"apply_patch"},"id":"2","type":"function"}]},
+			{"content":"I look.\n\n Then.","role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"shell"},"id":"1","type":"function"},{"function":{"arguments":"{\"input\":\"a\\\"b\"}","name":"apply_patch"},"id":"2","type":"function"}]},
 			{"content":"x\n[attachment 1 of the next message]\ny","role":"tool","tool_call_id":"1"},{"content":"ok","role":"tool","tool_call_id":"2"},
 			{"content":[{"image_url":{"url":"data:image/png;base64,YQ=="},"type":"image_url"}],"role":"user"},
 			{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":"{\"a\":1}","name":"mcp__db__q"},"id":"3","type":"function"}]},{"content":"{\"b\":2}","role":"tool","tool_call_id":"3"},
@@ -142,6 +150,23 @@ func TestChatRequest(t *testing.T) {
 				t.Error("the chat shares maps or lists with the body")
 			}
 		})
+	}
+}
+
+// The guard reads every part on its own. The translation must not make an identifier of the pieces.
+func TestTranslationJoinsNoIdentifiers(t *testing.T) {
+	e, err := guard.NewEngine(config.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := e.Inspect(object(t, `{"input":[
+		{"role":"assistant","content":[{"type":"output_text","text":"The id is 12345"},{"type":"output_text","text":"678Z and the card is 41111111"},{"type":"output_text","text":"11111111"}]},
+		{"type":"function_call","call_id":"1","name":"f","arguments":"{}"},{"role":"assistant","content":"ES91 2100 0418"},{"role":"assistant","content":" 4502 0005 1332"},{"type":"function_call_output","call_id":"1","output":"x"}]}`), Dialect.Endpoint())
+	chat, _ := Dialect.ChatRequest(in.Redacted)
+	for _, m := range oai.Messages(chat) {
+		if fs := guard.DetectPII(oai.Text(m["content"])); len(fs) != 0 {
+			t.Errorf("%+v in %q", fs, m["content"])
+		}
 	}
 }
 

@@ -65,8 +65,9 @@ type Metrics struct {
 	piiL, ruleL, reasonL, loopL                *labelSet
 	actionL, resultL, userL                    *labelSet
 
-	costMu   sync.RWMutex // guards cost, which is replaced when its labels change
+	costMu   sync.Mutex // guards cost, which is replaced when its labels change, and users
 	withUser bool
+	users    map[prometheus.Metric][]string // the cost series of users, with their labels until they are collected and nil after that
 
 	mu       sync.Mutex
 	hash     string          // value of the live config_info series
@@ -233,11 +234,12 @@ func (m *Metrics) Tokens(backend string, in, out, cached int64) {
 type Cost struct{ Gateway, Namespace, Team, Tier, Backend, User string }
 
 func newCost(user bool) *prometheus.CounterVec {
-	labels := []string{"gateway", "namespace", "team", "tier", "backend"}
+	labels, help := []string{"gateway", "namespace", "team", "tier", "backend"}, "Cost in USD computed from the configured prices."
 	if user {
 		labels = append(labels, "user")
+		help += " A series with a user is 0 the first time that it is collected, so that increase() sees where it begins; a second Prometheus may miss that."
 	}
-	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: prefix + "cost_usd_total", Help: "Cost in USD computed from the configured prices."}, labels)
+	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: prefix + "cost_usd_total", Help: help}, labels)
 }
 
 // UserLabel switches the user label of the cost. The counters start again, as after a restart: a family has one set of labels.
@@ -247,7 +249,7 @@ func (m *Metrics) UserLabel(on bool) {
 	if on == m.withUser {
 		return
 	}
-	m.withUser, m.cost = on, newCost(on)
+	m.withUser, m.cost, m.users = on, newCost(on), map[prometheus.Metric][]string{}
 }
 
 // costCollector describes nothing: a registry never lets a metric change its labels otherwise.
@@ -255,22 +257,45 @@ type costCollector struct{ m *Metrics }
 
 func (costCollector) Describe(chan<- *prometheus.Desc) {}
 
+// Collect shows a series with a user as 0 the first time, whatever it is worth by then. increase() in PromQL ignores the first value of
+// a series, and nobody knows the users before they spend something, so the budget of a team would miss the first requests of each one, on
+// every pod. The real value follows with the next scrape. "The first time" is once per process: of two Prometheus servers that scrape the
+// same pod, only one gets the 0. The other may count less for a new user, by what was spent before its first scrape. So may the only one
+// when somebody else reads /metrics before it.
 func (c costCollector) Collect(ch chan<- prometheus.Metric) {
-	c.m.costMu.RLock()
-	defer c.m.costMu.RUnlock()
-	c.m.cost.Collect(ch)
+	m := c.m
+	m.costMu.Lock()
+	defer m.costMu.Unlock()
+	all := make(chan prometheus.Metric)
+	go func(cost *prometheus.CounterVec) {
+		cost.Collect(all)
+		close(all)
+	}(m.cost)
+	for x := range all {
+		if labels := m.users[x]; labels != nil {
+			m.users[x] = nil
+			x = prometheus.MustNewConstMetric(x.Desc(), prometheus.CounterValue, 0, labels...)
+		}
+		ch <- x
+	}
 }
 
 // CostUSD adds the cost of a request. A cost of 0 only creates the series: increase() in PromQL does not see the first value of a
 // series that starts with one.
 func (m *Metrics) CostUSD(c Cost, usd float64) {
-	m.costMu.RLock()
-	defer m.costMu.RUnlock()
+	m.costMu.Lock()
+	defer m.costMu.Unlock()
 	l := []string{c.Gateway, c.Namespace, c.Team, tierLabel(c.Tier), m.backendL.value(c.Backend)}
 	if m.withUser {
 		l = append(l, m.user(c.User))
 	}
-	add(m.cost.WithLabelValues(l...), usd)
+	x := m.cost.WithLabelValues(l...)
+	if m.withUser && c.User != "" {
+		if _, known := m.users[x]; !known {
+			m.users[x] = l
+		}
+	}
+	add(x, usd)
 }
 
 // user names are data of the identity provider, such as e-mail addresses.

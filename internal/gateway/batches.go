@@ -137,7 +137,7 @@ func (t *turn) teamBatch(body map[string]any) *oai.Error {
 		return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "domain_not_allowed",
 			Message: fmt.Sprintf("The requests of a provider batch are not routed, and your team %q is limited to some domains. Use /v1/batch/tasks instead.", t.team.Name),
 			Extra:   map[string]any{"team": t.team.Name}}
-	case body["input_file_id"] == nil || t.limits.maxTier == "":
+	case t.limits.maxTier == "" || inlineOnly(body):
 	case t.limits.degraded:
 		return t.overBudget("no_backend_within_budget")
 	default:
@@ -146,6 +146,21 @@ func (t *turn) teamBatch(body map[string]any) *oai.Error {
 			Extra:   map[string]any{"team": t.team.Name, "max_tier": t.limits.maxTier}}
 	}
 	return nil
+}
+
+// inlineOnly reports a batch whose requests are all in the body. Anything else that is not a setting of the batch may name a file.
+func inlineOnly(body map[string]any) bool {
+	if l, _ := body["requests"].([]any); len(l) == 0 {
+		return false
+	}
+	for k := range body {
+		switch k {
+		case "requests", "endpoint", "completion_window", "metadata", "model":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // setBatchModels replaces the models that the requests of a batch name, as the gateway does with live ones.
@@ -168,7 +183,9 @@ func setBatchModels(body map[string]any, b *config.Backend) {
 		for _, k := range []string{"body", "params"} {
 			if req, ok := item[k].(map[string]any); ok {
 				dropModelLists(req)
-				req["model"] = m
+				if req["model"] = m; m == "" {
+					delete(req, "model") // the backend has none for this path, so the provider refuses the request
+				}
 			}
 		}
 	}
@@ -490,7 +507,7 @@ func taskView(t batch.Task) map[string]any {
 	return m
 }
 
-// taskSnapshot returns the configuration for a call about stored tasks, or nil when it has answered that there is no access.
+// taskSnapshot returns the configuration for reading stored tasks, or nil when it has answered that there is no access.
 func (s *Server) taskSnapshot(w http.ResponseWriter, r *http.Request) *snapshot {
 	t, e := s.begin(r, guard.EndpointBatchTask, config.CapChat, false)
 	if e != nil {
@@ -541,10 +558,7 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
-	sn, id := s.taskSnapshot(w, r), r.PathValue("id")
-	if sn == nil {
-		return
-	}
+	sn, id := s.snap.Load(), r.PathValue("id") // people may remove what they stored, whatever their team may still use
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return

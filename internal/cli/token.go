@@ -175,15 +175,15 @@ func (a *app) whoami(ctx context.Context, args []string) error {
 	}
 	endpoints := ""
 	if info, err := a.gatewayInfo(ctx, name); err != nil {
-		endpoints = fmt.Sprintf("unknown: %v", err)
+		endpoints = "unknown: " + clean(err.Error(), 1000)
 	} else {
 		for _, k := range slices.Sorted(maps.Keys(info.Endpoints)) {
 			endpoints += fmt.Sprintf("\n  %-10s %s", clean(k, 40), clean(info.Endpoints[k], 200))
 		}
 	}
-	fmt.Fprintf(a.stdout, "User:      %s\nGroups:    %s\nExpires:   %s\nIssuer:    %s\nAudience:  %s\nGateway:   %s\nEndpoints: %s\n\nRead from the local token. Its signature was not verified: only the gateway does that.\n",
-		c.user(), groups, expires, clean(s.Issuer, 200), clean(s.Audience, 200), name, cmp.Or(endpoints, "none"))
-	return nil
+	_, err = fmt.Fprintf(a.stdout, "User:      %s\nGroups:    %s\nExpires:   %s\nIssuer:    %s\nAudience:  %s\nGateway:   %s\nEndpoints: %s\n\nRead from the local token. Its signature was not verified: only the gateway does that.\n",
+		c.user(), groups, expires, clean(s.Issuer, 200), clean(s.Audience, 200), clean(name, 200), cmp.Or(endpoints, "none"))
+	return err
 }
 
 func (a *app) logout(ctx context.Context, args []string) error {
@@ -200,6 +200,13 @@ func (a *app) logout(ctx context.Context, args []string) error {
 	var pickErr error
 	if err := st.update(ctx, func(all *sessions) {
 		if name, pickErr = all.pick(*gateway); pickErr != nil {
+			return
+		}
+		if all.Gateways[name] == nil { // a typo must not look like a success: the refresh token of the real one is still here
+			pickErr = fmt.Errorf("there is no session for %s", name)
+			if len(all.Gateways) > 0 {
+				pickErr = fmt.Errorf("%w. There are sessions for %s", pickErr, strings.Join(slices.Sorted(maps.Keys(all.Gateways)), ", "))
+			}
 			return
 		}
 		if delete(all.Gateways, name); all.Last == name {

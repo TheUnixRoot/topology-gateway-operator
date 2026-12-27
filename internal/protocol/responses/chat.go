@@ -347,20 +347,24 @@ func (c *conversation) message(it map[string]any) {
 	case role == "":
 		return
 	case role == "assistant":
-		var b strings.Builder
+		// The guard has read each part on its own, so they must not become one word here: "12345" and "678Z" are an identifier.
+		var l []string
 		for _, p := range parts {
-			s, _ := p.(map[string]any)["text"].(string)
-			b.WriteString(s)
+			if s, _ := p.(map[string]any)["text"].(string); s != "" {
+				l = append(l, s)
+			}
 		}
-		if b.Len() == 0 {
+		if l == nil {
 			return
 		}
 		if c.calling != nil { // nothing may stand between a call and its output
-			prev, _ := c.calling["content"].(string)
-			c.calling["content"] = prev + b.String()
+			if prev, _ := c.calling["content"].(string); prev != "" {
+				l = slices.Insert(l, 0, prev)
+			}
+			c.calling["content"] = strings.Join(l, "\n\n")
 			return
 		}
-		c.add(role, b.String())
+		c.add(role, strings.Join(l, "\n\n"))
 	case len(parts) == 0:
 	default:
 		if role == "developer" {

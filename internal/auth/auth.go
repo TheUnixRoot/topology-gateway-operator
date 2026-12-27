@@ -53,6 +53,8 @@ type Identity struct {
 	User    string // the configured claim, or the subject; printable, at most 256 bytes
 	Groups  []string
 	Expires time.Time // without the clock skew
+	// GroupsUnknown: the token says that the user has groups, but not which.
+	GroupsUnknown bool
 }
 
 // Error says why a token was refused. Message is for the client: it never quotes the token or its claims.
@@ -191,11 +193,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	if !usableName(sub) {
 		return nil, refuse(ResultBadClaims, "the token has no usable subject")
 	}
-	if groupsElsewhere(claims, v.o.GroupsClaim) {
-		return nil, refuse(ResultBadClaims, "the token does not hold the groups of the user, because there are too many: the identity provider must be told to write only those that matter")
-	}
 	exp, _ := claims.GetExpirationTime()
-	return &Identity{Subject: sub, User: user(claims, v.o.UsernameClaim, sub), Groups: groups(claims, v.o.GroupsClaim), Expires: exp.Time}, nil
+	return &Identity{Subject: sub, User: user(claims, v.o.UsernameClaim, sub), Groups: groups(claims, v.o.GroupsClaim), Expires: exp.Time,
+		GroupsUnknown: groupsElsewhere(claims, v.o.GroupsClaim)}, nil
 }
 
 // candidates returns the keys that may have signed the token. It only trusts what the key set says about a key: a key or an address
@@ -294,7 +294,7 @@ func groups(c jwt.MapClaims, claim string) []string {
 }
 
 // groupsElsewhere reports a token that only refers to its groups: a distributed claim (OpenID Connect Core 5.6.2), which Entra ID uses
-// for users of many groups. Without this check they would lose the restrictions of their team, and nobody would notice.
+// for users of many groups. Read as "no groups", it would lift the restrictions of their team, and nobody would notice.
 func groupsElsewhere(c jwt.MapClaims, claim string) bool {
 	if names, ok := c["_claim_names"].(map[string]any); ok {
 		first, _, _ := strings.Cut(claim, ".")
@@ -308,7 +308,8 @@ func groupsElsewhere(c jwt.MapClaims, claim string) bool {
 
 // TeamFor returns the team of a caller; teams are in the order of the configuration, by priority and name. An identity takes the
 // first team with one of its groups or its subject, else the first default team; ok is false when there are teams, but none for it.
-// A caller without an identity (an API key, or an open gateway) can only take a default team, and is fine without one.
+// A caller without an identity (an API key, or an open gateway) can only take a default team, and is fine without one. An identity whose
+// groups are unknown gets no further than the first team that has groups: nobody can tell whether it is a member.
 func TeamFor(teams []config.Team, id *Identity) (team *config.Team, ok bool) {
 	if len(teams) == 0 {
 		return nil, true
@@ -322,6 +323,9 @@ func TeamFor(teams []config.Team, id *Identity) (team *config.Team, ok bool) {
 			t := &teams[i]
 			if slices.Contains(t.Subjects, id.Subject) || slices.ContainsFunc(t.Groups, func(g string) bool { return member[g] }) {
 				return t, true
+			}
+			if id.GroupsUnknown && len(t.Groups) > 0 {
+				return nil, false
 			}
 		}
 	}

@@ -78,13 +78,14 @@ func (a *app) do(r *http.Request, sent url.Values, into any) error {
 		if ue := (*url.Error)(nil); errors.As(err, &ue) {
 			err = ue.Err // without the URL, whose query is not ours to print
 		}
-		return fmt.Errorf("cannot reach %s: %w", host, err)
+		// net/http quotes what it cannot read, such as a redirect that repeats the refresh token.
+		return fmt.Errorf("cannot reach %s: %s", host, withhold(err.Error(), sent))
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
 	switch {
 	case err != nil:
-		return fmt.Errorf("cannot read the answer of %s: %w", host, err)
+		return fmt.Errorf("cannot read the answer of %s: %s", host, withhold(err.Error(), sent))
 	case len(body) > maxBody:
 		return fmt.Errorf("the answer of %s is too large", host)
 	case res.StatusCode != http.StatusOK:
@@ -103,7 +104,7 @@ func (a *app) do(r *http.Request, sent url.Values, into any) error {
 	return nil
 }
 
-// withhold removes from the text of a provider what was sent to it, and every long word.
+// withhold removes from the text of a server what was sent to it, and every long word.
 func withhold(s string, sent url.Values) string {
 	for _, k := range []string{"code", "code_verifier", "refresh_token", "device_code"} {
 		if v := sent.Get(k); v != "" {
@@ -127,9 +128,10 @@ func loopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// checkURL accepts https, and http on the own machine or when the user allows it.
+// checkURL accepts https, and http on the own machine or when the user allows it. The host ends up in command lines and in front of
+// people, and net/url lets quotes, shell characters and look-alikes of every script through there.
 func checkURL(what, s string, insecure bool) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(s))
+	u, err := url.Parse(s)
 	switch {
 	case err != nil || u.Host == "" || u.Hostname() == "" || u.Opaque != "":
 		return nil, fmt.Errorf("%s is not a URL", what)
@@ -139,6 +141,8 @@ func checkURL(what, s string, insecure bool) (*url.URL, error) {
 		return nil, fmt.Errorf("%s must not have a fragment", what)
 	case u.Scheme != "https" && u.Scheme != "http":
 		return nil, fmt.Errorf("%s must be an https URL", what)
+	case strings.ContainsFunc(u.Host, func(r rune) bool { return !(r < 0x80 && bareKey(byte(r))) && !strings.ContainsRune(".:[]", r) }):
+		return nil, fmt.Errorf("%s has a host with characters other than letters, digits, '.', '-' and '_'. Write an internationalised name in its xn-- form", what)
 	case u.Scheme == "http" && !insecure && !loopback(u.Hostname()):
 		return nil, fmt.Errorf("%s uses http on %s: tokens would travel in the clear (--insecure-http allows it)", what, clean(u.Host, 100))
 	}
@@ -162,5 +166,6 @@ func gatewayURL(s string, insecure bool) (string, error) {
 		u.Host = strings.TrimSuffix(u.Host, ":"+p)
 	}
 	u.Path, u.RawPath = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1"), "" // agents want the base URL with /v1, people paste it here
-	return u.String(), nil
+	// These are the characters of a path that net/url leaves as they are and a shell does not. The URL is part of printed commands.
+	return strings.NewReplacer("$", "%24", "&", "%26", ",", "%2C", ";", "%3B").Replace(u.String()), nil
 }

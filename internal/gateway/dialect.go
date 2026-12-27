@@ -90,6 +90,9 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	if e == nil {
 		body, e = readBody(w, r)
 	}
+	if e == nil {
+		e = messages.ValidateCount(body)
+	}
 	if e != nil {
 		t.fail(w, e)
 		return
@@ -150,14 +153,20 @@ func (t *turn) answerDialect(res *upstream.Result) ([]byte, map[string]any) {
 	switch {
 	case err != nil:
 		return res.Body, nil
-	case res.Status >= 400 && native:
+	case res.Status >= 400 && native && t.onlyError(m):
 		return res.Body, nil
 	case res.Status >= 400:
 		e := upstream.ErrorOf(res.Body)
-		e.Status, e.Type, e.Code = res.Status, "invalid_request_error", "upstream_rejected"
+		e.Status = res.Status
+		if e.Type == "upstream_error" { // the backend said none
+			e.Type = "invalid_request_error"
+		}
+		if e.Code == "upstream_failed" {
+			e.Code = "upstream_rejected"
+		}
 		return oai.Encode(t.dialect.ErrorBody(e)), nil
 	case native:
-		usage := t.dialect.Usage(m)
+		usage := t.estimate(t.dialect.Usage(m), answerTokens(m), true)
 		if a, ok := t.adapter.(protocol.Restorer); ok {
 			a.Restore(m)
 		}
@@ -167,10 +176,24 @@ func (t *turn) answerDialect(res *upstream.Result) ([]byte, map[string]any) {
 		return oai.Encode(m), usage
 	}
 	usage, _ := m["usage"].(map[string]any)
+	usage = t.estimate(usage, answerTokens(m), true)
 	if t.rehydrates() {
 		m, _ = guard.RehydrateJSON(t.insp.Redactor, m).(map[string]any)
 	}
 	return oai.Encode(t.adapter.Answer(m)), usage
+}
+
+// onlyError tells whether a body is the error envelope of the dialect and nothing else. A Responses backend may report an error in a whole
+// response object, which repeats the request with the prompts and the cards of the gateway.
+func (t *turn) onlyError(body map[string]any) bool {
+	envelope := t.dialect.ErrorBody(&oai.Error{})
+	for k := range body {
+		if _, known := envelope[k]; !known && k != "request_id" {
+			return false
+		}
+	}
+	_, ok := body["error"].(map[string]any)
+	return ok && body["type"] == envelope["type"]
 }
 
 // streamDialect relays a stream in the format of the client, whatever the backend speaks.
@@ -229,7 +252,7 @@ func (s *Server) streamDialect(w http.ResponseWriter, r *http.Request, t *turn, 
 	detect := t.sn.cfg.Policy.LoopGuard.DetectTextStreamLoops
 	first, sent := true, streamed{}
 	end := func(status int) {
-		t.accountStream(res.Backend, relay.Usage(), sent, status)
+		t.accountStream(res, relay.Usage(), sent, false)
 		t.finish(status)
 	}
 	fail := func(e *oai.Error, detail string) {
@@ -242,7 +265,8 @@ func (s *Server) streamDialect(w http.ResponseWriter, r *http.Request, t *turn, 
 		switch {
 		case errors.Is(err, io.EOF):
 			_ = send(append(flush(), relay.End()...))
-			end(http.StatusOK)
+			t.accountStream(res, relay.Usage(), sent, true)
+			t.finish(http.StatusOK)
 			return
 		case err != nil && r.Context().Err() != nil:
 			end(499)
@@ -341,21 +365,65 @@ func textBytes(v any) (n int64) {
 	return n
 }
 
-// accountStream records what a stream cost. A budget must not be avoidable by closing the connection before the usage arrives, so
-// for a team the missing numbers are estimated.
-func (t *turn) accountStream(b *config.Backend, usage map[string]any, sent streamed, status int) {
-	if out, _ := oai.Int(usage["completion_tokens"]); t.team != nil && (status != http.StatusOK || usage == nil) && out < sent.tokens() {
-		u := maps.Clone(usage)
-		if u == nil {
-			u = map[string]any{}
-		}
-		if in, _ := oai.Int(u["prompt_tokens"]); in == 0 {
-			u["prompt_tokens"] = t.usage.InputTokens + int64(oai.EstimateTokens(t.prompt.Identity)+oai.EstimateTokens(t.prompt.Domain)+t.sel.Tokens)
-		}
-		u["completion_tokens"] = sent.tokens()
-		usage = u
+// answerTokens measures a JSON answer of any endpoint.
+func answerTokens(m map[string]any) (n int64) {
+	for _, k := range []string{"choices", "output", "content", "answers"} {
+		n += textBytes(m[k])
 	}
-	t.account(b, usage)
+	return (n + 3) / 4
+}
+
+// A budget must not be avoidable by a backend that keeps its usage to itself, or by closing the connection before the usage arrives.
+// So for a team the missing numbers are estimated: here, and in the two functions below.
+
+// estimate completes the usage of an answer. seen is what the gateway saw of it, and counts for more than what a backend reported before
+// the answer was complete.
+func (t *turn) estimate(usage map[string]any, seen int64, complete bool) map[string]any {
+	if t.team == nil {
+		return usage
+	}
+	in, out := reported(usage)
+	if in > 0 && out > 0 && complete {
+		return usage
+	}
+	u := maps.Clone(usage)
+	if u == nil {
+		u = map[string]any{}
+	}
+	if in == 0 {
+		in = t.usage.InputTokens + int64(oai.EstimateTokens(t.prompt.Identity)+oai.EstimateTokens(t.prompt.Domain)+t.sel.Tokens)
+	}
+	if out == 0 || !complete {
+		out = max(out, seen)
+	}
+	u["prompt_tokens"], u["completion_tokens"] = in, out
+	return u
+}
+
+// accountStream records what a stream cost. complete says that it reached its own end.
+func (t *turn) accountStream(res *upstream.Result, usage map[string]any, sent streamed, complete bool) {
+	if sent.events > 0 || !res.Stream.Failed() { // an error instead of an answer is a refusal, as it is with an HTTP status
+		usage = t.estimate(usage, sent.tokens(), complete)
+	}
+	t.account(res.Backend, usage)
+}
+
+// accountUnreported records what the attempts cost that a backend worked on in vain, because the client left or the time was up. How much
+// it had written by then is not known.
+func (t *turn) accountUnreported(l []upstream.Attempt) {
+	if t.team == nil {
+		return
+	}
+	for _, a := range l {
+		b := t.sn.cfg.Backend(a.Backend)
+		switch {
+		case !a.Unreported:
+		case t.batchMode == config.BatchProvider: // the same as for a batch that was accepted
+			t.srv.metrics.CostUSD(t.cost(b), t.worstCase(b))
+		default:
+			t.account(b, t.estimate(nil, 0, false))
+		}
+	}
 }
 
 // askUsage makes a backend report the usage of a stream when a budget depends on it. The client that did not ask does not see it.
