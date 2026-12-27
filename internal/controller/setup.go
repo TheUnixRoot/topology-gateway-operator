@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
 )
@@ -34,6 +35,7 @@ import (
 // Field indexes of the cache.
 const (
 	indexSecret  = "secretRefs"
+	indexToken   = "prometheusTokenRef"
 	indexBackend = "backendRefs"
 	indexPolicy  = "policyRef"
 	indexLoRA    = "loraRefs"
@@ -114,6 +116,13 @@ func Setup(mgr ctrl.Manager, o Options) error {
 			}
 			return l
 		}},
+		// Apart from the other Secrets of a gateway: this one never reaches the pods, so its change must not reconcile them.
+		{&v1alpha1.TopologyGateway{}, indexToken, func(o client.Object) []string {
+			if b := o.(*v1alpha1.TopologyGateway).Spec.Budgets; b != nil && b.AuthSecretRef.IsSet() {
+				return []string{b.AuthSecretRef.Name}
+			}
+			return nil
+		}},
 	} {
 		if err := fi.IndexField(ctx, x.obj, x.field, x.get); err != nil {
 			return err
@@ -129,6 +138,15 @@ func Setup(mgr ctrl.Manager, o Options) error {
 	// status computed from a cache that was behind.
 	specOnly := builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.LabelChangedPredicate{}))
 	to := handler.EnqueueRequestsFromMapFunc
+	r := &TopologyGatewayReconciler{Client: c, Live: mgr.GetAPIReader(), Events: mgr.GetEventRecorder(managedBy), DefaultImage: o.DefaultGatewayImage,
+		budgets: &budgetStore{}}
+	budgets := newBudgetReconciler(r)
+	if err := ctrl.NewControllerManagedBy(mgr).Named("budget").For(&v1alpha1.TopologyGateway{}, specOnly).
+		Watches(&v1alpha1.TeamPolicy{}, to(m.teamToGateways), specOnly).
+		WatchesMetadata(&corev1.Secret{}, to(m.tokenToGateways)).
+		WithOptions(controller.Options{MaxConcurrentReconciles: budgetWorkers}).Complete(counted("budget", budgets)); err != nil {
+		return err
+	}
 	for _, b := range []struct {
 		name string
 		r    reconcile.Reconciler
@@ -142,19 +160,23 @@ func Setup(mgr ctrl.Manager, o Options) error {
 			Watches(&v1alpha1.LoRAAdapter{}, to(m.loraToDomains), specOnly)},
 		{"factualcard", newCardReconciler(c), ctrl.NewControllerManagedBy(mgr).For(&v1alpha1.FactualCard{})},
 		{"guardpolicy", newPolicyReconciler(c), ctrl.NewControllerManagedBy(mgr).For(&v1alpha1.GuardPolicy{})},
+		{"teampolicy", newTeamReconciler(c, r.budgets), ctrl.NewControllerManagedBy(mgr).For(&v1alpha1.TeamPolicy{}).
+			Watches(&v1alpha1.TopologyGateway{}, to(m.gatewayToTeams), specOnly).
+			WatchesRawSource(source.Channel(budgets.teams, &handler.EnqueueRequestForObject{}))},
 	} {
 		if err := b.b.Named(b.name).WithOptions(opts).Complete(counted(b.name, b.r)); err != nil {
 			return err
 		}
 	}
 
-	r := &TopologyGatewayReconciler{Client: c, Live: mgr.GetAPIReader(), Events: mgr.GetEventRecorder(managedBy), DefaultImage: o.DefaultGatewayImage}
 	b := ctrl.NewControllerManagedBy(mgr).For(&v1alpha1.TopologyGateway{}).
 		Watches(&v1alpha1.InferenceBackend{}, to(m.backendToGateways), specOnly).
 		Watches(&v1alpha1.GuardPolicy{}, to(m.policyToGateways), specOnly).
 		Watches(&v1alpha1.Domain{}, to(m.domainToGateways), specOnly).
 		Watches(&v1alpha1.FactualCard{}, to(m.cardToGateways), specOnly).
 		Watches(&v1alpha1.LoRAAdapter{}, to(m.loraToGateways), specOnly).
+		Watches(&v1alpha1.TeamPolicy{}, to(m.teamToGateways), specOnly).
+		WatchesRawSource(source.Channel(budgets.gateways, &handler.EnqueueRequestForObject{})).
 		WatchesMetadata(&corev1.Secret{}, to(m.secretToGateways))
 	for _, x := range ownedKinds() {
 		if _, ok := x.(*autoscalingv2.HorizontalPodAutoscaler); ok { // its status changes every few seconds
@@ -292,5 +314,28 @@ func (m mapper) loraToGateways(ctx context.Context, o client.Object) []reconcile
 		return (g.Spec.LoRASelector != nil && selects(g.Spec.LoRASelector, o.GetLabels())) ||
 			slices.ContainsFunc(domains.Items, func(d v1alpha1.Domain) bool { return selects(g.Spec.DomainSelector, d.Labels) })
 	})
+	return requests(set)
+}
+
+func (m mapper) teamToGateways(ctx context.Context, o client.Object) []reconcile.Request {
+	set := map[types.NamespacedName]struct{}{}
+	m.gateways(ctx, set, o.GetNamespace(), func(g *v1alpha1.TopologyGateway) bool { return selects(g.Spec.TeamPolicySelector, o.GetLabels()) })
+	return requests(set)
+}
+
+func (m mapper) tokenToGateways(ctx context.Context, o client.Object) []reconcile.Request {
+	set := map[types.NamespacedName]struct{}{}
+	m.gateways(ctx, set, o.GetNamespace(), nil, indexToken, o.GetName())
+	return requests(set)
+}
+
+// gatewayToTeams returns every policy of the namespace: the selector of a gateway that is gone or changed is not known.
+func (m mapper) gatewayToTeams(ctx context.Context, o client.Object) []reconcile.Request {
+	var l v1alpha1.TeamPolicyList
+	m.list(ctx, &l, o.GetNamespace())
+	set := map[types.NamespacedName]struct{}{}
+	for i := range l.Items {
+		set[client.ObjectKeyFromObject(&l.Items[i])] = struct{}{}
+	}
 	return requests(set)
 }

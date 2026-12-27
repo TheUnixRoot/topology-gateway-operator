@@ -37,6 +37,10 @@ spec:
     - jsonPath: .status.resolvedCards
       name: Cards
       type: integer
+    - jsonPath: .status.resolvedTeams
+      name: Teams
+      priority: 1
+      type: integer
     - jsonPath: .status.routingMode
       name: Routing
       type: string
@@ -589,8 +593,9 @@ spec:
                 properties:
                   allowExternalEgress:
                     default: true
-                    description: AllowExternalEgress lets the gateway reach any address.
-                      When false only cluster-internal destinations are allowed.
+                    description: |-
+                      AllowExternalEgress lets the gateway reach any address. When false only cluster-internal destinations are allowed: with oidc the
+                      identity provider must then run in the cluster too.
                     type: boolean
                   enabled:
                     type: boolean

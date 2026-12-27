@@ -168,9 +168,12 @@ func (t *turn) overBudget(reason string) *oai.Error {
 	b := t.team.Budget
 	t.ev.Type, t.ev.Rule = "block", "team_budget"
 	t.srv.metrics.Budget(t.team.Name, config.ActionBlock)
-	return &oai.Error{Status: http.StatusTooManyRequests, Type: errPolicy, Code: "budget_exceeded",
-		Message: fmt.Sprintf("The budget of your team %q for the last %s is used up.", t.team.Name, b.Window),
-		Extra:   map[string]any{"team": t.team.Name, "window": b.Window, "limit_usd": b.LimitUSD, "state": b.State, "reason": reason}}
+	msg := fmt.Sprintf("The budget of your team %q for the last %s is used up.", t.team.Name, b.Window)
+	if b.Window == "" { // the operator blocks the members of a policy that was never valid
+		msg, reason = fmt.Sprintf("The policy of your team %q is invalid. Ask the administrator of the gateway to correct it.", t.team.Name), "policy_invalid"
+	}
+	return &oai.Error{Status: http.StatusTooManyRequests, Type: errPolicy, Code: "budget_exceeded", Message: msg,
+		Extra: map[string]any{"team": t.team.Name, "window": b.Window, "limit_usd": b.LimitUSD, "state": b.State, "reason": reason}}
 }
 
 func (t *turn) maxCost() float64 {

@@ -293,11 +293,14 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               currentSpendUSD:
-                description: CurrentSpendUSD in the window. It stays at the last known
-                  value while the metrics are unavailable.
+                description: |-
+                  CurrentSpendUSD in the window. It follows changes of one percentage point or more, and stays at the last known value while the
+                  metrics are unavailable.
                 type: number
               enforcementState:
-                description: BudgetState of a team.
+                description: |-
+                  EnforcementState is what the gateway enforces. While the metrics are unavailable, onMetricsUnavailable keep-last goes on with the
+                  last state and the BudgetEvaluated condition says why; the other policies set metrics-unavailable.
                 enum:
                 - normal
                 - soft-degraded
@@ -305,7 +308,8 @@ spec:
                 - metrics-unavailable
                 type: string
               lastEvaluatedAt:
-                description: LastEvaluatedAt is the time of the last successful evaluation.
+                description: LastEvaluatedAt is the time of a successful evaluation.
+                  It moves with the numbers, and every ten minutes while they stay.
                 format: date-time
                 type: string
               observedGeneration:

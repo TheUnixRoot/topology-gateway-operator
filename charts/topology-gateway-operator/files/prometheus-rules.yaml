@@ -1,0 +1,74 @@
+# Rules of the optional PrometheusRule (metrics.prometheusRule). They are kept out of the templates, so that the placeholders of
+# Prometheus need no escaping and promtool can check this file as it is.
+groups:
+  # The spending of the last hour, all the time. A gateway with spec.budgets.useRecordingRule adds up samples that are one hour
+  # apart, which is much cheaper than the raw counters over 30 days. The expression must not change without the operator.
+  - name: topology-gateway.budgets
+    rules:
+      - record: topology_gateway_team_cost_usd_1h
+        expr: sum by (gateway, namespace, team) (increase(topology_gateway_cost_usd_total[1h]))
+  - name: topology-gateway.alerts
+    rules:
+      - alert: TopologyGatewayBudgetSoftThreshold
+        expr: max without (instance, pod, container, endpoint) (topology_gateway_team_budget_state{state="soft-degraded"}) == 1
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: Team {{ $labels.team }} reached the soft threshold of its budget.
+          description: The gateway in namespace {{ $labels.namespace }} applies the softAction of the TeamPolicy {{ $labels.team }}. Look at its status with "kubectl get teampolicies".
+      - alert: TopologyGatewayBudgetHardThreshold
+        expr: max without (instance, pod, container, endpoint) (topology_gateway_team_budget_state{state="hard-blocked"}) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Team {{ $labels.team }} used up its budget.
+          description: The gateway in namespace {{ $labels.namespace }} applies the hardAction of the TeamPolicy {{ $labels.team }} until older spending leaves the window or the limit is raised.
+      - alert: TopologyGatewayBudgetBlocksRequests
+        expr: sum without (instance, pod, container, endpoint) (increase(topology_gateway_budget_blocks_total{action="block-429"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Requests of team {{ $labels.team }} are refused because of its budget.
+          description: '{{ $value | printf "%.0f" }} requests got 429 budget_exceeded in 10 minutes in namespace {{ $labels.namespace }}.'
+      # What the operator sees. It also covers onMetricsUnavailable keep-last, where the state of the teams does not change.
+      - alert: TopologyGatewayBudgetsNotEvaluated
+        expr: max without (instance, pod, container, endpoint) (topology_operator_budgets_unavailable) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The operator cannot evaluate the budgets of {{ $value }} gateways.
+          description: Prometheus did not give a usable answer to the operator for 10 minutes, so spending is not limited as configured. The BudgetEvaluated condition of the TeamPolicies says why.
+      # What the gateways enforce, with onMetricsUnavailable allow or degrade-to-local.
+      - alert: TopologyGatewayBudgetMetricsUnavailable
+        expr: max without (instance, pod, container, endpoint) (topology_gateway_team_budget_state{state="metrics-unavailable"}) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The budget of team {{ $labels.team }} is not evaluated.
+          description: The gateway in namespace {{ $labels.namespace }} applies spec.budgets.onMetricsUnavailable to team {{ $labels.team }}.
+      - alert: TopologyGatewayOIDCKeysUnavailable
+        expr: sum without (instance, pod, container, endpoint) (increase(topology_gateway_oidc_auth_total{result="keys_unavailable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: A gateway cannot read the keys of the identity provider.
+          description: Users of the gateway in namespace {{ $labels.namespace }} cannot log in. Check that its pods reach the issuer, and the NetworkPolicy.
+      # Expired and missing tokens are everyday life; the other results mean a wrong client, a wrong configuration or an attack.
+      - alert: TopologyGatewayOIDCTokensRefused
+        expr: |
+          sum without (instance, pod, container, endpoint, result) (rate(topology_gateway_oidc_auth_total{result!~"ok|missing|expired|keys_unavailable"}[10m]))
+            / sum without (instance, pod, container, endpoint, result) (rate(topology_gateway_oidc_auth_total[10m])) > 0.2
+          and
+          sum without (instance, pod, container, endpoint, result) (increase(topology_gateway_oidc_auth_total{result!~"ok|missing|expired|keys_unavailable"}[10m])) > 20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: A gateway refuses many tokens.
+          description: '{{ $value | humanizePercentage }} of the tokens in namespace {{ $labels.namespace }} are invalid. topology_gateway_oidc_auth_total says why, by result.'

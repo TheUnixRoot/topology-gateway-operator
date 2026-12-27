@@ -568,3 +568,13 @@ func TestRefusalsOfLargeRequestsArrive(t *testing.T) {
 		}
 	}
 }
+
+func TestMembersOfAnInvalidPolicyLearnWhy(t *testing.T) {
+	r, p := sso(t, teams(func(e, _ *config.Team) {
+		e.Budget = &config.TeamBudget{State: config.BudgetHard, Action: config.ActionBlock}
+	}), nil, backend(newMock(t, "cloud")))
+	res := r.post("/v1/chat/completions", chat("hi"), "Authorization", "Bearer "+p.Issue(map[string]any{"groups": []string{"eng"}}))
+	if res.status != 429 || !strings.Contains(res.raw, "is invalid") || !strings.Contains(res.raw, "policy_invalid") {
+		t.Errorf("%d %s", res.status, res.raw)
+	}
+}

@@ -328,7 +328,8 @@ type GatewayPDB struct {
 type GatewayNetworkPolicy struct {
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
-	// AllowExternalEgress lets the gateway reach any address. When false only cluster-internal destinations are allowed.
+	// AllowExternalEgress lets the gateway reach any address. When false only cluster-internal destinations are allowed: with oidc the
+	// identity provider must then run in the cluster too.
 	// +kubebuilder:default=true
 	// +optional
 	AllowExternalEgress *bool `json:"allowExternalEgress,omitempty"`
@@ -465,6 +466,7 @@ type TopologyGatewayStatus struct {
 // +kubebuilder:printcolumn:name="Backends",type=integer,JSONPath=`.status.resolvedBackends`
 // +kubebuilder:printcolumn:name="Domains",type=integer,JSONPath=`.status.resolvedDomains`
 // +kubebuilder:printcolumn:name="Cards",type=integer,JSONPath=`.status.resolvedCards`
+// +kubebuilder:printcolumn:name="Teams",type=integer,JSONPath=`.status.resolvedTeams`,priority=1
 // +kubebuilder:printcolumn:name="Routing",type=string,JSONPath=`.status.routingMode`
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`,priority=1
 // +kubebuilder:printcolumn:name="Degraded",type=string,JSONPath=`.status.conditions[?(@.type=="Degraded")].status`,priority=1

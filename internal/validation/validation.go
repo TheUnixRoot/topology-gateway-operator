@@ -191,10 +191,14 @@ func InferenceBackendWarnings(b *v1alpha1.InferenceBackend) (w []string) {
 	if u, err := url.Parse(s.BaseURL); err == nil && u.Scheme == "http" && s.Auth.Mode != v1alpha1.AuthModeNone && !s.Local {
 		w = append(w, "spec.baseURL uses plain http: credentials and prompts travel unencrypted")
 	}
+	vision := s.Models.Vision + s.Models.Chat
+	if s.Protocol == v1alpha1.ProtocolAnthropic {
+		vision += s.Models.Messages
+	}
 	for _, x := range []struct {
 		c     v1alpha1.Capability
 		model string
-	}{{v1alpha1.CapabilityChat, s.Models.Chat}, {v1alpha1.CapabilityVision, s.Models.Vision + s.Models.Chat}, {v1alpha1.CapabilityDiffusion, s.Models.Diffusion},
+	}{{v1alpha1.CapabilityChat, s.Models.Chat}, {v1alpha1.CapabilityVision, vision}, {v1alpha1.CapabilityDiffusion, s.Models.Diffusion},
 		{v1alpha1.CapabilityEmbeddings, s.Models.Embeddings}, {v1alpha1.CapabilityDecision, s.Models.Decision},
 		{v1alpha1.CapabilityResponses, s.Models.Responses + s.Models.Chat}, {v1alpha1.CapabilityMessages, s.Models.Messages + s.Models.Chat}} {
 		if x.model == "" && slices.Contains(s.Capabilities, x.c) {
@@ -384,7 +388,8 @@ func TopologyGateway(g *v1alpha1.TopologyGateway) (errs field.ErrorList) {
 	for _, x := range []struct {
 		name string
 		sel  *metav1.LabelSelector
-	}{{"domainSelector", s.DomainSelector}, {"factualCardSelector", s.FactualCardSelector}, {"loraSelector", s.LoRASelector}} {
+	}{{"domainSelector", s.DomainSelector}, {"factualCardSelector", s.FactualCardSelector}, {"loraSelector", s.LoRASelector},
+		{"teamPolicySelector", s.TeamPolicySelector}} {
 		errs = append(errs, metav1validation.ValidateLabelSelector(x.sel, metav1validation.LabelSelectorValidationOptions{}, spec.Child(x.name))...)
 	}
 	r, rp := &s.Routing, spec.Child("routing")
@@ -487,6 +492,29 @@ func oidcAuth(p *field.Path, o *v1alpha1.OIDCAuth) (errs field.ErrorList) {
 	return errs
 }
 
+// UnreachableIssuer returns the host with the keys of the identity provider when the NetworkPolicy only lets the pods reach the cluster
+// and that host looks like one outside, or "". Rules match addresses and not names, so the operator cannot open the way to one host:
+// opening it to all would break the promise of allowExternalEgress.
+func UnreachableIssuer(g *v1alpha1.TopologyGateway) string {
+	o, n := g.Spec.GatewayAuth.OIDC, &g.Spec.NetworkPolicy
+	if o == nil || !o.Enabled || !n.Enabled || n.AllowExternalEgress == nil || *n.AllowExternalEgress {
+		return ""
+	}
+	v := o.JWKSURL
+	if v == "" {
+		v = o.IssuerURL
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSuffix(u.Hostname(), ".")
+	if !strings.Contains(h, ".") || strings.HasSuffix(h, ".svc") || strings.Contains(h, ".svc.") {
+		return ""
+	}
+	return h
+}
+
 func budgets(p *field.Path, b *v1alpha1.GatewayBudgets) (errs field.ErrorList) {
 	if b == nil {
 		return nil
@@ -561,6 +589,9 @@ func TopologyGatewayWarnings(g *v1alpha1.TopologyGateway) (w []string) {
 		if s.GatewayAuth.APIKeySecretRef.IsSet() && !o.AllowAPIKeyFallback {
 			w = append(w, "spec.gatewayAuth.apiKeySecretRef does not open the gateway while oidc.allowAPIKeyFallback is false")
 		}
+	}
+	if h := UnreachableIssuer(g); h != "" {
+		w = append(w, fmt.Sprintf("spec.networkPolicy.allowExternalEgress is false: the pods cannot read the keys of the identity provider at %q unless it runs in this cluster", h))
 	}
 	if b := s.Budgets; b != nil && b.Enabled && b.AuthSecretRef.IsSet() && strings.HasPrefix(b.PrometheusURL, "http://") {
 		w = append(w, "spec.budgets.prometheusURL uses plain http: the token travels unencrypted")

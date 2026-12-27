@@ -141,14 +141,17 @@ const (
 type TeamPolicyStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// CurrentSpendUSD in the window. It stays at the last known value while the metrics are unavailable.
+	// CurrentSpendUSD in the window. It follows changes of one percentage point or more, and stays at the last known value while the
+	// metrics are unavailable.
 	// +optional
 	CurrentSpendUSD float64 `json:"currentSpendUSD,omitempty"`
 	// +optional
 	UtilizationPct float64 `json:"utilizationPct,omitempty"`
+	// EnforcementState is what the gateway enforces. While the metrics are unavailable, onMetricsUnavailable keep-last goes on with the
+	// last state and the BudgetEvaluated condition says why; the other policies set metrics-unavailable.
 	// +optional
 	EnforcementState BudgetState `json:"enforcementState,omitempty"`
-	// LastEvaluatedAt is the time of the last successful evaluation.
+	// LastEvaluatedAt is the time of a successful evaluation. It moves with the numbers, and every ten minutes while they stay.
 	// +optional
 	LastEvaluatedAt *metav1.Time `json:"lastEvaluatedAt,omitempty"`
 	// +listType=map

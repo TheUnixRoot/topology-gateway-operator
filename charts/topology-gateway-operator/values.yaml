@@ -57,6 +57,17 @@ metrics:
     scrapeTimeout: 10s
     # -- Labels the Prometheus instance selects on.
     labels: {}
+  prometheusRule:
+    # -- Rules for the metrics of the gateways: the hourly spending by team, which spec.budgets.useRecordingRule of a gateway needs,
+    # and alerts for budgets and single sign-on. Requires the CRDs of the Prometheus Operator. The Prometheus that evaluates them
+    # must scrape the pods of the gateways, and the operator for TopologyGatewayBudgetsNotEvaluated.
+    enabled: false
+    # -- Set to false to get the recording rule only.
+    alerts: true
+    # -- How often the rules are evaluated. Less than 5m: a longer gap in the recorded series loses spending.
+    interval: 1m
+    # -- Labels the Prometheus instance selects on.
+    labels: {}
 
 webhook:
   # -- Admission webhooks: they refuse invalid specs at apply time instead of reporting them in the status. References to missing

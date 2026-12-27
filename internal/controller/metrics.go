@@ -19,10 +19,17 @@ var (
 		Help: "Times a gateway.yaml was written."})
 	secretRollouts = prometheus.NewCounter(prometheus.CounterOpts{Name: "topology_operator_secret_rollouts_total",
 		Help: "Rolling updates started because a referenced Secret changed."})
+	budgetEvaluations = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "topology_operator_budget_evaluations_total",
+		Help: "Queries for the budgets of a gateway by result (success, no_data, unavailable)."}, []string{"result"})
+	budgetsUnavailable = prometheus.NewGauge(prometheus.GaugeOpts{Name: "topology_operator_budgets_unavailable",
+		Help: "Gateways whose last evaluation of budgets failed."})
 )
 
 func init() {
-	metrics.Registry.MustRegister(reconcileTotal, gatewaysReady, configUpdates, secretRollouts)
+	metrics.Registry.MustRegister(reconcileTotal, gatewaysReady, configUpdates, secretRollouts, budgetEvaluations, budgetsUnavailable)
+	for _, r := range []string{evaluationOK, evaluationNoData, evaluationUnavailable} { // from 0 on, so that increase() sees the first one
+		budgetEvaluations.WithLabelValues(r)
+	}
 }
 
 // counted reports the outcome of every reconciliation.

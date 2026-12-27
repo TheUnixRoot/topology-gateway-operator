@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,18 +56,21 @@ type TopologyGatewayReconciler struct {
 	ready readySet
 	// noCRD remembers the gateways that were told that the ServiceMonitor CRD is missing.
 	noCRD sync.Map
-	// policies holds the publishedPolicy of each gateway: it outlives a ConfigMap that somebody edits or deletes.
-	policies sync.Map
+	// last holds the published part of each gateway: it outlives a ConfigMap that somebody edits or deletes.
+	last sync.Map
+	// budgets are the decisions of the budget controller. Optional.
+	budgets *budgetStore
 }
 
-// publishedPolicy is the policy a gateway published last.
-type publishedPolicy struct {
+// published is what must survive an invalid policy or a budget that cannot be evaluated. It is never modified.
+type published struct {
 	gateway types.UID
-	config.Policy
+	policy  config.Policy
+	teams   []config.Team
 }
 
-// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways;inferencebackends;loraadapters;domains;factualcards;guardpolicies,verbs=get;list;watch
-// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/status;inferencebackends/status;loraadapters/status;domains/status;factualcards/status;guardpolicies/status,verbs=patch
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways;inferencebackends;loraadapters;domains;factualcards;guardpolicies;teampolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/status;inferencebackends/status;loraadapters/status;domains/status;factualcards/status;guardpolicies/status;teampolicies/status,verbs=patch
 // +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps;services;serviceaccounts;persistentvolumeclaims,verbs=get;list;watch;create;update;delete
@@ -85,7 +89,7 @@ func (r *TopologyGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.ready.set(req.NamespacedName, false)
 			r.noCRD.Delete(req.NamespacedName)
-			r.policies.Delete(req.NamespacedName)
+			r.last.Delete(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -221,6 +225,7 @@ func (g *gatewayRun) converge(ctx context.Context) error {
 	st.SecretHash = secrets.digest
 	st.ResolvedBackends, st.ResolvedDomains = int32(len(cfg.Backends)), int32(len(cfg.Domains))
 	st.ResolvedCards, st.ResolvedLoRAs = int32(len(cfg.Cards)), int32(len(cfg.LoRAs))
+	st.ResolvedTeams = int32(len(cfg.Teams))
 	st.RoutingMode = config.RoutingLexical
 	if cfg.EmbeddingBackend() != nil {
 		st.RoutingMode = config.RoutingSemantic
@@ -319,7 +324,7 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 		if !g.failed(err) {
 			g.published = true
 			g.st.ConfigHash = hash
-			r.policies.Store(client.ObjectKeyFromObject(gw), publishedPolicy{gw.UID, cfg.Policy})
+			r.last.Store(client.ObjectKeyFromObject(gw), &published{gw.UID, cfg.Policy, cfg.Teams})
 		}
 		if changed {
 			configUpdates.Inc()
@@ -563,16 +568,20 @@ func (r *TopologyGatewayReconciler) gather(ctx context.Context, gw *v1alpha1.Top
 			return in, err
 		}
 		if _, errs := usablePolicy(in.Policy); in.Policy == nil || len(errs) > 0 {
-			var err error
-			if in.LastPolicy, err = r.lastPolicy(ctx, gw); err != nil {
+			last, err := r.lastPublished(ctx, gw)
+			if err != nil {
 				return in, err
+			}
+			if last != nil {
+				in.LastPolicy = &last.policy
 			}
 		}
 	}
 	var loras v1alpha1.LoRAAdapterList
 	var domains v1alpha1.DomainList
 	var cards v1alpha1.FactualCardList
-	for _, l := range []client.ObjectList{&loras, &domains, &cards} {
+	var teams v1alpha1.TeamPolicyList
+	for _, l := range []client.ObjectList{&loras, &domains, &cards, &teams} {
 		if err := r.List(ctx, l, client.InNamespace(gw.Namespace), client.UnsafeDisableDeepCopy); err != nil { // Render copies what it uses
 			return in, err
 		}
@@ -580,29 +589,52 @@ func (r *TopologyGatewayReconciler) gather(ctx context.Context, gw *v1alpha1.Top
 	for i := range loras.Items {
 		in.LoRAs[loras.Items[i].Name] = &loras.Items[i]
 	}
-	in.Domains, in.Cards = domains.Items, cards.Items
+	// The order of the cache is random. The status lists the issues in this one, and a new text would cause the next reconciliation.
+	slices.SortFunc(domains.Items, func(a, b v1alpha1.Domain) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(cards.Items, func(a, b v1alpha1.FactualCard) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(teams.Items, func(a, b v1alpha1.TeamPolicy) int { return strings.Compare(a.Name, b.Name) })
+	in.Domains, in.Cards, in.Teams = domains.Items, cards.Items, teams.Items
+	if len(in.Teams) > 0 {
+		last, err := r.lastPublished(ctx, gw)
+		if err != nil {
+			return in, err
+		}
+		if last != nil {
+			in.LastTeams = last.teams
+		}
+	}
+	if budgetsEnabled(gw) {
+		in.Budgets, in.BudgetProblem = r.budgets.published(client.ObjectKeyFromObject(gw), gw.UID)
+	}
 	return in, nil
 }
 
-// lastPolicy returns the policy the pods of a gateway run with, or nil. An operator that has just started finds it in the
-// ConfigMap. It asks the API server: a cache that is behind could bring back a weaker policy than the last one.
-func (r *TopologyGatewayReconciler) lastPolicy(ctx context.Context, gw *v1alpha1.TopologyGateway) (*config.Policy, error) {
-	if p, ok := r.policies.Load(client.ObjectKeyFromObject(gw)); ok && p.(publishedPolicy).gateway == gw.UID {
-		return ptr(p.(publishedPolicy).Policy), nil
+// lastPublished returns the policy and the teams that the pods of a gateway run with, or nil. An operator that has just started
+// finds them in the ConfigMap. It asks the API server: a cache that is behind could bring back a weaker policy than the last one.
+func (r *TopologyGatewayReconciler) lastPublished(ctx context.Context, gw *v1alpha1.TopologyGateway) (*published, error) {
+	if p, ok := r.last.Load(client.ObjectKeyFromObject(gw)); ok && p.(*published).gateway == gw.UID {
+		return p.(*published), nil
 	}
 	cm := &corev1.ConfigMap{}
 	err := r.Live.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: namesFor(gw.Name).Config}, cm)
 	if err != nil || !metav1.IsControlledBy(cm, gw) {
 		return nil, client.IgnoreNotFound(err)
 	}
-	// Only the policy counts, also when this release would refuse the document of an older one.
+	// Only these parts count, each on its own, also when this release would refuse the document of an older one.
+	raw := []byte(cm.Data[configKey])
 	last := struct {
 		Policy config.Policy `json:"policy"`
 	}{config.DefaultPolicy()}
-	if yaml.Unmarshal([]byte(cm.Data[configKey]), &last) != nil {
+	if yaml.Unmarshal(raw, &last) != nil {
 		return nil, nil // somebody broke it
 	}
-	return &last.Policy, nil
+	var teams struct {
+		Teams []config.Team `json:"teams"`
+	}
+	if yaml.Unmarshal(raw, &teams) != nil {
+		teams.Teams = nil
+	}
+	return &published{gw.UID, last.Policy, teams.Teams}, nil
 }
 
 // announce emits one Event per transition: a gateway that degrades or degrades further, recovers, becomes ready or stops being so.

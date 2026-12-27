@@ -14,6 +14,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 	"k8s.io/kube-openapi/pkg/validation/strfmt"
@@ -21,11 +23,13 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/validation"
 )
 
 const (
 	quickstart = "01-quickstart-url-token.yaml"
 	fullSystem = "02-full-system0-system1-system2.yaml"
+	enterprise = "03-enterprise-sso-teams-budgets.yaml"
 )
 
 type manifest struct {
@@ -35,6 +39,7 @@ type manifest struct {
 	domains  map[string]v1alpha1.Domain
 	cards    map[string]v1alpha1.FactualCard
 	policies map[string]v1alpha1.GuardPolicy
+	teams    map[string]v1alpha1.TeamPolicy
 	gateways []v1alpha1.TopologyGateway
 	count    int
 }
@@ -56,7 +61,7 @@ func load(t *testing.T, file string) manifest {
 		t.Fatal(err)
 	}
 	m := manifest{map[string]corev1.Secret{}, map[string]v1alpha1.InferenceBackend{}, map[string]v1alpha1.LoRAAdapter{}, map[string]v1alpha1.Domain{},
-		map[string]v1alpha1.FactualCard{}, map[string]v1alpha1.GuardPolicy{}, nil, 0}
+		map[string]v1alpha1.FactualCard{}, map[string]v1alpha1.GuardPolicy{}, map[string]v1alpha1.TeamPolicy{}, nil, 0}
 	seen := map[string]bool{}
 	r := utilyaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(raw)))
 	for {
@@ -96,6 +101,8 @@ func load(t *testing.T, file string) manifest {
 			m.cards[name] = strict[v1alpha1.FactualCard](t, doc)
 		case "GuardPolicy":
 			m.policies[name] = strict[v1alpha1.GuardPolicy](t, doc)
+		case "TeamPolicy":
+			m.teams[name] = strict[v1alpha1.TeamPolicy](t, doc)
 		case "TopologyGateway":
 			m.gateways = append(m.gateways, strict[v1alpha1.TopologyGateway](t, doc))
 		default:
@@ -129,7 +136,8 @@ func (m manifest) checkReferences(t *testing.T) {
 		}
 		models := map[v1alpha1.Capability]string{v1alpha1.CapabilityChat: b.Spec.Models.Chat, v1alpha1.CapabilityVision: b.Spec.Models.Vision,
 			v1alpha1.CapabilityDiffusion: b.Spec.Models.Diffusion, v1alpha1.CapabilityEmbeddings: b.Spec.Models.Embeddings,
-			v1alpha1.CapabilityDecision: b.Spec.Models.Decision, v1alpha1.CapabilityBatch: "-"}
+			v1alpha1.CapabilityDecision: b.Spec.Models.Decision, v1alpha1.CapabilityBatch: "-",
+			v1alpha1.CapabilityResponses: b.Spec.Models.Responses + b.Spec.Models.Chat, v1alpha1.CapabilityMessages: b.Spec.Models.Messages + b.Spec.Models.Chat}
 		for _, c := range b.Spec.Capabilities {
 			if models[c] == "" {
 				t.Errorf("backend %s: no model for %s", n, c)
@@ -251,16 +259,71 @@ func TestFullSystem(t *testing.T) {
 	}
 }
 
+func TestEnterprise(t *testing.T) {
+	m := load(t, enterprise)
+	m.checkReferences(t)
+	if len(m.gateways) != 1 || len(m.teams) != 3 || len(m.backends) != 2 {
+		t.Fatalf("%d gateways, %d teams, %d backends", len(m.gateways), len(m.teams), len(m.backends))
+	}
+	protocols := map[v1alpha1.BackendProtocol]v1alpha1.InferenceBackend{}
+	for n, b := range m.backends {
+		protocols[b.Spec.Protocol] = b
+		if b.Spec.Pricing.InputPer1M <= 0 || b.Spec.Pricing.OutputPer1M <= 0 {
+			t.Errorf("backend %s has no price: its requests never use a budget", n)
+		}
+		validation.DefaultInferenceBackend(&b)
+		if errs, w := validation.InferenceBackend(&b), validation.InferenceBackendWarnings(&b); len(errs)+len(w) > 0 {
+			t.Errorf("backend %s: %v %v", n, errs, w)
+		}
+	}
+	base, ok := protocols[v1alpha1.ProtocolOpenAI]
+	if _, native := protocols[v1alpha1.ProtocolAnthropic]; !native || !ok || !slices.Contains(base.Spec.Capabilities, v1alpha1.CapabilityMessages) {
+		t.Error("want an anthropic backend, and an openai one that takes over /v1/messages after a downgrade")
+	}
+
+	g := m.gateways[0]
+	validation.DefaultTopologyGateway(&g)
+	if errs, w := validation.TopologyGateway(&g), validation.TopologyGatewayWarnings(&g); len(errs)+len(w) > 0 {
+		t.Errorf("gateway: %v %v", errs, w)
+	}
+	if o := g.Spec.GatewayAuth.OIDC; o == nil || !o.Enabled || g.Spec.Budgets == nil || !g.Spec.Budgets.Enabled {
+		t.Error("oidc and budgets must be enabled")
+	}
+	sel, err := metav1.LabelSelectorAsSelector(g.Spec.TeamPolicySelector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := 0
+	for n, p := range m.teams {
+		validation.DefaultTeamPolicy(&p)
+		if errs := validation.TeamPolicy(&p); len(errs) > 0 {
+			t.Errorf("team %s: %v", n, errs)
+		}
+		if !sel.Matches(labels.Set(p.Labels)) {
+			t.Errorf("the gateway does not select team %s", n)
+		}
+		if p.Spec.Budget == nil || !p.Spec.Budget.Enabled {
+			t.Errorf("team %s has no budget", n)
+		}
+		if p.Spec.Match.Default {
+			defaults++
+		}
+	}
+	if defaults != 1 {
+		t.Errorf("%d default teams", defaults)
+	}
+}
+
 // Fields with a pattern or an enum in the CRD are only checked by the API server; this catches them earlier.
 func TestSamplesMatchTheCRDs(t *testing.T) {
-	for _, name := range []string{"inferencebackends", "loraadapters", "domains", "factualcards", "guardpolicies", "topologygateways"} {
+	for _, name := range []string{"inferencebackends", "loraadapters", "domains", "factualcards", "guardpolicies", "teampolicies", "topologygateways"} {
 		raw, err := os.ReadFile("../crd/bases/topology.theunixroot.dev_" + name + ".yaml")
 		if err != nil {
 			t.Fatal(err)
 		}
 		crd := strict[apiextensionsv1.CustomResourceDefinition](t, raw)
 		check := validator(t, crd)
-		for _, file := range []string{quickstart, fullSystem} {
+		for _, file := range []string{quickstart, fullSystem, enterprise} {
 			sample, err := os.ReadFile(file)
 			if err != nil {
 				t.Fatal(err)
