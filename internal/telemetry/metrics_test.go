@@ -372,8 +372,8 @@ func TestCostByUser(t *testing.T) {
 
 func TestTeamBudgets(t *testing.T) {
 	m := NewMetrics()
-	m.Teams([]config.Team{{Name: "gone", Budget: &config.TeamBudget{State: config.BudgetHard}}})
-	m.Teams([]config.Team{{Name: "core", Budget: &config.TeamBudget{State: config.BudgetSoft, UtilizationPct: 85}}, {Name: "free"}})
+	m.Teams([]config.Team{{Name: "gone", Budget: &config.TeamBudget{State: config.BudgetHard, Window: "24h"}}})
+	m.Teams([]config.Team{{Name: "core", Budget: &config.TeamBudget{State: config.BudgetSoft, UtilizationPct: 85, Window: "24h"}}, {Name: "free"}})
 	m.Budget("core", config.ActionBlock)
 	m.OIDC("expired")
 	got := gather(t, m)

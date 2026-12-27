@@ -158,3 +158,29 @@ func TestCost(t *testing.T) {
 		}
 	}
 }
+
+// Codex waits for a running command with write_stdin and no characters. A poll neither counts nor makes the repeated calls around it new.
+func TestPollsAreNoRepeats(t *testing.T) {
+	call := func(name, args string) string {
+		return fmt.Sprintf(`{"type":"function_call","call_id":"c","name":%q,"arguments":%s}`, name, args)
+	}
+	const poll, run = `"{\"session_id\":7,\"chars\":\"\",\"yield_time_ms\":5000}"`, `"{\"cmd\":\"make\"}"`
+	for name, c := range map[string]struct {
+		calls []string
+		want  int
+	}{
+		"empty":            {[]string{call("write_stdin", poll)}, 0},
+		"missing":          {[]string{call("write_stdin", `"{\"session_id\":7}"`)}, 0},
+		"as an object":     {[]string{call("write_stdin", `{"session_id":7,"chars":""}`)}, 0},
+		"characters":       {[]string{call("write_stdin", `"{\"session_id\":7,\"chars\":\"y\\n\"}"`)}, 8},
+		"another tool":     {[]string{call("read", poll)}, 8},
+		"no JSON":          {[]string{call("write_stdin", `"x"`)}, 8},
+		"between repeats":  {[]string{call("exec_command", run), call("write_stdin", poll)}, 8},
+		"other session id": {[]string{call("exec_command", run), call("write_stdin", `"{\"session_id\":8}"`)}, 8},
+	} {
+		body := `{"input":[` + strings.Repeat(strings.Join(c.calls, ",")+",", 7) + strings.Join(c.calls, ",") + `]}`
+		if n, _ := maxRepeats(decode(t, body)); n != c.want {
+			t.Errorf("%s: %d repeats, want %d", name, n, c.want)
+		}
+	}
+}

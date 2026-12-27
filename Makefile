@@ -134,7 +134,7 @@ e2e: helm kind ## Run the end-to-end test on an ephemeral kind cluster.
 ##@ Deployment
 .PHONY: install
 install: manifests ## Install the CRDs in the current cluster.
-	kubectl apply --server-side -f config/crd/bases
+	kubectl apply --server-side --force-conflicts -f config/crd/bases
 
 .PHONY: uninstall
 uninstall: ## Remove the CRDs from the current cluster.

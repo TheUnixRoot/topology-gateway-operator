@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -13,6 +15,12 @@ import (
 
 //go:embed rules.json
 var rulesJSON []byte
+
+// givenNames are common ones in Spanish, English and Arabic, without those that are also a word, a place or a product at the start
+// of a sentence.
+//
+//go:embed given_names.txt
+var givenNames string
 
 type ruleSet struct {
 	Strong          map[string][]string `json:"strong"`
@@ -26,6 +34,19 @@ type ruleSet struct {
 	MarkerBreakNext []string            `json:"marker_break_next"`
 	TopicBreaks     []string            `json:"topic_breaks"`
 	BlockThreshold  float64             `json:"block_threshold"`
+	Technical       []struct {
+		Terms      []string `json:"terms"`
+		Words      []string `json:"words"`
+		FillBefore []string `json:"fill_before"`
+		Fill       []string `json:"fill"`
+		Compound   bool     `json:"compound"`
+		Code       bool     `json:"code"`
+	} `json:"technical"`
+	Roles       []string `json:"roles"`
+	Names       []string `json:"names"`
+	MailHeaders []string `json:"mail_headers"`
+	NameVerbs   []string `json:"name_verbs"`
+	Saints      []string `json:"saints"`
 }
 
 // embeddedRules is read-only once parsed; every engine builds its own lexicon from it.
@@ -43,6 +64,7 @@ const flagThreshold = 0.4
 const (
 	maxTermWords = 8
 	maxTermRunes = 128
+	maxFill      = 4                          // words from a term to the one that makes it technical
 	maxWord      = maxTermRunes * utf8.UTFMax // bytes; a longer word is in no lexicon
 )
 
@@ -61,17 +83,39 @@ type term struct {
 	kind   termKind
 	cat    int     // index in lexicon.cats
 	weight float64 // kExtra and kSelf
+	tech   *technical
 }
+
+// technical describes when a term is not about a person: non-binary files, unions of C and fingerprints of keys share their words with
+// special categories. The term itself stays strong, or "I am agnostic" would pass.
+type technical struct {
+	words            map[int32]bool
+	fillBefore, fill map[int32]bool // may lie between the term and one of the words
+	compound, code   bool
+}
+
+// class is what else a word can be, a set of bits.
+type class uint8
+
+const (
+	breaksNext class = 1 << iota
+	breaksTopic
+	givenName
+	nameVerb
+	saint
+	role
+	nameTerm  // a strong term that is also a name of people
+	startTerm // some term begins with it
+)
 
 // lexicon is a trie over word ids: a lookup costs one step per word however many terms share a prefix.
 type lexicon struct {
-	rules      *ruleSet
-	cats       []string
-	vocab      map[string]int32 // word -> id, from 1
-	edges      map[uint64]int32 // node<<32 | word -> node
-	terms      [][]term         // by node; node 0 is the root
-	breakNext  map[int32]bool
-	topicBreak map[int32]bool
+	rules   *ruleSet
+	cats    []string
+	vocab   map[string]int32 // word -> id, from 1
+	edges   map[uint64]int32 // node<<32 | word -> node
+	terms   [][]term         // by node; node 0 is the root
+	classes []class          // by word id
 }
 
 func newLexicon(cats []string) (*lexicon, error) {
@@ -79,8 +123,13 @@ func newLexicon(cats []string) (*lexicon, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &lexicon{rules: r, cats: cats, vocab: map[string]int32{}, edges: map[uint64]int32{}, terms: make([][]term, 1),
-		breakNext: map[int32]bool{}, topicBreak: map[int32]bool{}}, nil
+	l := &lexicon{rules: r, cats: cats, vocab: map[string]int32{}, edges: map[uint64]int32{}, terms: make([][]term, 1), classes: make([]class, 1)}
+	for c, words := range map[class][]string{breaksNext: r.MarkerBreakNext, breaksTopic: r.TopicBreaks, givenName: {givenNames}, nameVerb: r.NameVerbs, saint: r.Saints, role: r.Roles, nameTerm: r.Names} {
+		for _, w := range words {
+			tokenize(w, func(w []byte, _, _ int) { l.classes[l.id(string(w))] |= c })
+		}
+	}
+	return l, nil
 }
 
 func (l *lexicon) id(w string) int32 {
@@ -88,6 +137,7 @@ func (l *lexicon) id(w string) int32 {
 	if id == 0 {
 		id = int32(len(l.vocab) + 1)
 		l.vocab[w] = id
+		l.classes = append(l.classes, 0)
 	}
 	return id
 }
@@ -96,7 +146,11 @@ func (l *lexicon) id(w string) int32 {
 func (l *lexicon) add(text string, t term) bool {
 	node := int32(0)
 	tokenize(text, func(w []byte, _, _ int) {
-		e := uint64(node)<<32 | uint64(l.id(string(w)))
+		id := l.id(string(w))
+		if node == 0 {
+			l.classes[id] |= startTerm
+		}
+		e := uint64(node)<<32 | uint64(id)
 		n := l.edges[e]
 		if n == 0 {
 			n = int32(len(l.terms))
@@ -110,6 +164,25 @@ func (l *lexicon) add(text string, t term) bool {
 	}
 	l.terms[node] = append(l.terms[node], t)
 	return true
+}
+
+// technicals returns the technical uses of the terms that have some.
+func (l *lexicon) technicals() map[string]*technical {
+	ids := func(words []string) map[int32]bool {
+		m := make(map[int32]bool, len(words))
+		for _, w := range words {
+			m[l.id(w)] = true
+		}
+		return m
+	}
+	out := map[string]*technical{}
+	for _, r := range l.rules.Technical {
+		t := &technical{ids(r.Words), ids(r.FillBefore), ids(r.Fill), r.Compound, r.Code}
+		for _, s := range r.Terms {
+			out[s] = t
+		}
+	}
+	return out
 }
 
 // foldTable maps lower-case letters with diacritics to their base letter.
@@ -200,9 +273,28 @@ func tokenize(s string, emit func(w []byte, start, end int)) {
 }
 
 type token struct {
-	id         int32 // 0 = not in the lexicon
-	start, end int   // offsets in the text it comes from
+	id         int32  // 0 = not in the lexicon
+	about      uint32 // see open and closing, and the flags; one field, because a struct of more than four is slow to append
+	start, end int    // offsets in the text it comes from
 }
+
+// Flags of a token, above the bytes of open and closing.
+const (
+	somebody uint32 = 1 << (16 + iota) // a given name with a capital letter
+	mailbox                            // part of the name or the address in "Christian Weber <christian@example.org>"
+)
+
+// open and closing are the first and the last byte between this word and the one before it, or 0 at the start of a text.
+func (t token) open() byte    { return byte(t.about) }
+func (t token) closing() byte { return byte(t.about >> 8) }
+
+// follows tells whether only one character, and no line break, separates the word from the one before it.
+func (s *scanner) follows(i int) bool {
+	return i > 0 && i < len(s.toks) && s.toks[i].open() != 0 && s.toks[i].open() != '\n' && s.toks[i].start-s.toks[i-1].end == 1
+}
+
+// class of the word at i.
+func (s *scanner) is(i int, c class) bool { return s.lx.classes[s.toks[i].id]&c != 0 }
 
 type hit struct {
 	*term
@@ -229,6 +321,7 @@ type scanner struct {
 	weak     []int32 // per category: first weak term seen in context
 	hits     []hit
 	marks    [2][]mark                               // personal, clinical
+	named    []int                                   // the verb after a given name: "Marta tiene", "Ana López is"
 	match    func(cat int, sc float64, from, to int) // optional; called for every scored term
 }
 
@@ -251,8 +344,17 @@ func (s *scanner) start(identity bool) {
 }
 
 func (s *scanner) add(text string) {
+	last := 0 // end of the word before; no word ends at 0
 	tokenize(text, func(w []byte, start, end int) {
-		s.toks = append(s.toks, token{s.lx.vocab[string(w)], start, end})
+		id, about := s.lx.vocab[string(w)], uint32(0)
+		if last > 0 && last < start {
+			about = uint32(text[last]) | uint32(text[start-1])<<8
+		}
+		if id != 0 {
+			about |= s.lx.nameFlags(id, text, start, end, s.identity)
+		}
+		last = end
+		s.toks = append(s.toks, token{id, about, start, end})
 		if len(s.toks) >= scanBlock+2*scanMargin {
 			s.score(len(s.toks) - scanMargin)
 			drop := s.scored - scanMargin
@@ -262,16 +364,119 @@ func (s *scanner) add(text string) {
 	})
 }
 
+// nameFlags tells whether the word at [start, end) is a name here.
+func (l *lexicon) nameFlags(id int32, text string, start, end int, identity bool) (f uint32) {
+	c := l.classes[id]
+	if c&givenName != 0 {
+		if r, _ := utf8.DecodeRuneInString(text[start:]); unicode.IsUpper(r) {
+			f = somebody
+		}
+	}
+	if c&nameTerm != 0 && identity && l.inMailbox(text, start, end) {
+		f |= mailbox
+	}
+	return f
+}
+
 func (s *scanner) finish() { s.score(len(s.toks)) }
 
+// The words of a name in front of a mailbox. A full stop only belongs to an initial: "She is Christian. Ana Weber <...>".
+var (
+	nameAfterRE  = regexp.MustCompile(`^((?: (?:\p{Lu}\.|\p{Lu}[\p{L}'’-]+)){0,4})\\?"? ?(?:<|\\u003[cC]|&lt;)(?:[^<>\s@]{1,64}@|\[PII:EMAIL_)`)
+	nameBeforeRE = regexp.MustCompile(`(?:^|[^\p{L}.])(?:\p{Lu}\.|\p{Lu}[\p{L}'’-]+),? $`)
+	headerRE     = regexp.MustCompile(`(\p{L}+): *$`)
+	addressRE    = regexp.MustCompile(`^[A-Za-z0-9._%+-]{0,64}@`)
+)
+
+// inMailbox tells whether the word at [start, end) belongs to an address or to the display name of a mailbox, as git writes authors:
+// two words of a name or more, or one alone after a header such as "Author:", at the start of a line or after another mailbox.
+// "Religion: Christian <...>" is none.
+func (l *lexicon) inMailbox(text string, start, end int) bool {
+	after := text[end:min(len(text), end+256)]
+	if strings.IndexByte(after, '@') < 0 && !strings.Contains(after, "[PII:") {
+		return false // as almost always, and much faster
+	}
+	if addressRE.MatchString(after) {
+		return true
+	}
+	m := nameAfterRE.FindStringSubmatch(after)
+	if r, _ := utf8.DecodeRuneInString(text[start:]); m == nil || !unicode.IsUpper(r) {
+		return false
+	}
+	before := text[max(0, start-48):start]
+	if m[1] != "" || nameBeforeRE.MatchString(before) {
+		return true
+	}
+	if h := headerRE.FindStringSubmatch(before); h != nil {
+		return slices.Contains(l.rules.MailHeaders, strings.ToLower(h[1]))
+	}
+	return start == 0 || text[start-1] == '\n' || strings.HasSuffix(before, ">, ")
+}
+
+// name looks for a verb after the given name at i, with at most two words in between. A name after "San" is a place.
+func (s *scanner) name(i int) {
+	if s.follows(i) && s.is(i-1, saint) {
+		return
+	}
+	for k := i + 1; k < len(s.toks) && k <= i+3; k++ {
+		if t := &s.toks[k]; t.open() == 0 || strings.IndexByte(".!?;:", t.open()) >= 0 || t.closing() == '\n' && !(t.open() == '\n' && t.start-s.toks[k-1].end == 1) {
+			return // another sentence
+		}
+		if s.is(k, nameVerb) {
+			if k+1 == len(s.toks) || !s.is(k+1, breaksNext) {
+				s.named = append(s.named, k)
+			}
+			return
+		}
+	}
+}
+
+// technical tells whether the term of a hit is used as developers do.
+func (s *scanner) technical(h hit) bool {
+	t, end := h.tech, h.at+h.n
+	if t == nil {
+		return false
+	}
+	if p := &s.toks[h.at]; t.compound && h.at > 0 && (p.open() == '-' && s.follows(h.at) || p.closing()&^1 == 0x90 && p.open() == 0xE2 && p.start-s.toks[h.at-1].end == 3) { // U+2010 and U+2011 are hyphens too
+		return true
+	}
+	for i := h.at; i > h.at-maxFill && s.follows(i); i-- {
+		id := s.toks[i-1].id
+		if t.words[id] {
+			return true
+		}
+		if !t.fillBefore[id] {
+			break
+		}
+	}
+	for i := end; i < end+maxFill && s.follows(i); i++ {
+		switch id := s.toks[i].id; {
+		case t.words[id]:
+			return !s.follows(i+1) || !s.is(i+1, role) // "a non-binary data scientist"
+		case !t.fill[id]:
+			return false
+		}
+	}
+	return false
+}
+
+// apart tells whether the identity in the text says nothing about a hit: it is in the name of a mailbox or in an identifier of code.
+func (s *scanner) apart(h hit) bool {
+	if s.toks[h.at].about&mailbox != 0 && h.n == 1 {
+		return true
+	}
+	end := h.at + h.n
+	return h.tech != nil && h.tech.code && (s.follows(h.at) && s.toks[h.at].open() == '.' || s.follows(end) && strings.IndexByte(".([", s.toks[end].open()) >= 0)
+}
+
 func (s *scanner) find() {
-	s.hits, s.marks[0], s.marks[1] = s.hits[:0], s.marks[0][:0], s.marks[1][:0]
+	s.hits, s.marks[0], s.marks[1], s.named = s.hits[:0], s.marks[0][:0], s.marks[1][:0], s.named[:0]
 	add := func(node int32, at, n int) {
 		for i := range s.lx.terms[node] {
 			t := &s.lx.terms[node][i]
 			switch t.kind {
 			case kPersonal, kClinical:
-				if at+n >= len(s.toks) || !s.lx.breakNext[s.toks[at+n].id] {
+				if at+n >= len(s.toks) || !s.is(at+n, breaksNext) {
 					s.marks[t.kind-kPersonal] = append(s.marks[t.kind-kPersonal], mark{at, at + n - 1})
 				}
 			default:
@@ -280,6 +485,12 @@ func (s *scanner) find() {
 		}
 	}
 	for i := range s.toks {
+		if s.toks[i].about&somebody != 0 {
+			s.name(i)
+		}
+		if !s.is(i, startTerm) {
+			continue
+		}
 		first, node := int32(0), int32(0)
 		for k := i; k < len(s.toks) && s.toks[k].id != 0; k++ {
 			if node = s.lx.edges[uint64(node)<<32|uint64(s.toks[k].id)]; node == 0 {
@@ -300,8 +511,8 @@ func (s *scanner) broken(from, to int) bool {
 	if from > to {
 		from, to = to, from
 	}
-	for _, t := range s.toks[from:to] {
-		if t.id != 0 && s.lx.topicBreak[t.id] {
+	for i := from; i < to; i++ {
+		if s.is(i, breaksTopic) {
 			return true
 		}
 	}
@@ -327,12 +538,15 @@ func (s *scanner) score(upto int) {
 	s.find()
 	w := s.lx.rules.Weights
 	var next [2]int
+	named := 0
 	for _, h := range s.hits {
 		if h.at < s.scored || h.at >= upto {
 			continue
 		}
 		sc := h.weight
-		if h.kind == kStrong || h.kind == kWeak {
+		if s.technical(h) {
+			sc = w["strong_alone"]
+		} else if h.kind == kStrong || h.kind == kWeak {
 			for k := range next {
 				for next[k] < len(s.marks[k]) && s.marks[k][next[k]].at < h.at {
 					next[k]++
@@ -345,8 +559,14 @@ func (s *scanner) score(upto int) {
 				if clinical {
 					sc = math.Max(sc, w["strong_clinical"])
 				}
-				if s.identity {
+				if s.identity && !s.apart(h) {
 					sc = math.Max(sc, w["strong_pii"])
+				}
+				for ; named < len(s.named) && s.named[named] < h.at; named++ {
+				}
+				if named > 0 { // a name is weaker context than "my son": it only counts for strong terms that follow it
+					p := s.named[named-1]
+					personal = personal || h.at-p <= s.lx.rules.WindowPersonal && !s.broken(p, h.at)
 				}
 				if personal {
 					sc = math.Max(sc, w["strong_personal"])

@@ -251,8 +251,13 @@ func (s *Server) streamDialect(w http.ResponseWriter, r *http.Request, t *turn, 
 	loops := map[string]*vsr.TextLoop{}
 	detect := t.sn.cfg.Policy.LoopGuard.DetectTextStreamLoops
 	first, sent := true, streamed{}
+	var reported map[string]any // by a backend that failed after some work
 	end := func(status int) {
-		t.accountStream(res, relay.Usage(), sent, false)
+		if reported != nil {
+			t.accountStream(res, reported, sent, true)
+		} else {
+			t.accountStream(res, relay.Usage(), sent, false)
+		}
 		t.finish(status)
 	}
 	fail := func(e *oai.Error, detail string) {
@@ -278,6 +283,10 @@ func (s *Server) streamDialect(w http.ResponseWriter, r *http.Request, t *turn, 
 			fail(&oai.Error{Status: http.StatusBadGateway, Type: "upstream_error", Code: "stream_interrupted", Message: "The upstream closed the stream before it finished."}, "stream_interrupted")
 			return
 		case res.Stream.Failed():
+			if event, err := oai.DecodeObject(data); err == nil && native {
+				answer, _ := event["response"].(map[string]any) // only a failed event of the Responses API has it
+				reported = t.dialect.Usage(answer)
+			}
 			fail(upstream.ErrorOf(data), "stream_error")
 			return
 		}

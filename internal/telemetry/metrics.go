@@ -314,7 +314,8 @@ func (m *Metrics) Budget(team, action string) {
 // OIDC records the result of a token check.
 func (m *Metrics) OIDC(result string) { m.oidc.WithLabelValues(m.resultL.value(result)).Inc() }
 
-// Teams publishes the budgets of a configuration and forgets those of the last one.
+// Teams publishes the budgets of a configuration and forgets those of the last one. A budget without a window only blocks the members of
+// an invalid policy: nothing is used up, which is what the alerts say about these numbers.
 func (m *Metrics) Teams(teams []config.Team) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -322,7 +323,7 @@ func (m *Metrics) Teams(teams []config.Team) {
 	m.state.Reset()
 	for i := range teams {
 		b := teams[i].Budget
-		if b == nil {
+		if b == nil || b.Window == "" {
 			continue
 		}
 		m.usage.WithLabelValues(teams[i].Name).Set(b.UtilizationPct / 100)

@@ -656,7 +656,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("X-Topology-Config-Hash", sn.loaded.Hash)
-	oai.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "capabilities": slices.Sorted(maps.Keys(caps))})
+	// Codex reads the models of its own API from "models" and logs an error when the field is missing. Empty, it keeps its own list.
+	oai.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "models": []any{}, "capabilities": slices.Sorted(maps.Keys(caps))})
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {

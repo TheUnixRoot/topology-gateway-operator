@@ -86,7 +86,7 @@ func (s *Server) authenticate(sn *snapshot, r *http.Request) (*auth.Identity, *o
 func errNoTeam(id *auth.Identity) *oai.Error {
 	msg := "No team policy of this gateway applies to you."
 	if id != nil && id.GroupsUnknown {
-		msg = "Your token does not hold your groups, probably because there are too many. The identity provider must be told to write only the groups that matter to this gateway."
+		msg = "Your token does not hold your groups in a form that this gateway can read, or leaves them out because there are too many. The identity provider must be told to write the groups that matter to this gateway as a list of names."
 	}
 	return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "team_required", Message: msg}
 }
@@ -171,13 +171,68 @@ func (t *turn) checkBudget() *oai.Error {
 func (t *turn) overBudget(reason string) *oai.Error {
 	b := t.team.Budget
 	t.ev.Type, t.ev.Rule = "block", "team_budget"
-	t.srv.metrics.Budget(t.team.Name, config.ActionBlock)
+	if !t.stored { // it waits, and nobody gets the 429 that an alert reads out of this number
+		t.srv.metrics.Budget(t.team.Name, config.ActionBlock)
+	}
 	msg := fmt.Sprintf("The budget of your team %q for the last %s is used up.", t.team.Name, b.Window)
 	if b.Window == "" { // the operator blocks the members of a policy that was never valid
 		msg, reason = fmt.Sprintf("The policy of your team %q is invalid. Ask the administrator of the gateway to correct it.", t.team.Name), "policy_invalid"
 	}
 	return &oai.Error{Status: http.StatusTooManyRequests, Type: errPolicy, Code: "budget_exceeded", Message: msg,
 		Extra: map[string]any{"team": t.team.Name, "window": b.Window, "limit_usd": b.LimitUSD, "state": b.State, "reason": reason}}
+}
+
+// restricts tells whether a tier limit keeps anything away from a team. The highest tier does not.
+func restricts(tier string) bool { return tier != "" && tier != config.Tiers[len(config.Tiers)-1] }
+
+// overTier refuses what the tier limit of the team rules out. Only when the policy alone would allow it, the budget is the reason.
+func (t *turn) overTier(msg string) *oai.Error {
+	if !restricts(t.team.MaxTier) {
+		return t.overBudget("no_backend_within_budget")
+	}
+	return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "tier_not_allowed", Message: msg,
+		Extra: map[string]any{"team": t.team.Name, "max_tier": t.limits.maxTier}}
+}
+
+// checkTools refuses the tools that run at the provider with a model that the client names: it may be above the tier of the team. Such a
+// tool often needs its model, so the gateway does not just remove it.
+func (t *turn) checkTools(body map[string]any) *oai.Error {
+	if t.team == nil || !restricts(t.limits.maxTier) || !namesModel(body) {
+		return nil
+	}
+	return t.overTier(fmt.Sprintf("A tool or plugin of the request names a model for the provider to run, and your team %q is limited to tier %q. Leave it out.", t.team.Name, t.limits.maxTier))
+}
+
+// namesModel looks where the three APIs define tools. The Responses API can also define some between the messages.
+func namesModel(body map[string]any) bool {
+	if toolsNameModel(body["tools"]) {
+		return true
+	}
+	plugins, _ := body["plugins"].([]any)
+	for _, x := range plugins {
+		if p, _ := x.(map[string]any); p["model"] != nil {
+			return true
+		}
+	}
+	input, _ := body["input"].([]any)
+	return slices.ContainsFunc(input, func(x any) bool {
+		it, _ := x.(map[string]any)
+		return toolsNameModel(it["tools"])
+	})
+}
+
+// toolsNameModel leaves the tools of the client alone, where a parameter may be called model too. Those of the Anthropic API need no type.
+func toolsNameModel(v any) bool {
+	l, _ := v.([]any)
+	return slices.ContainsFunc(l, func(x any) bool {
+		tool, _ := x.(map[string]any)
+		switch tool["type"] {
+		case nil, "function", "custom":
+			return false
+		}
+		p, _ := tool["parameters"].(map[string]any)
+		return tool["model"] != nil || p["model"] != nil || toolsNameModel(tool["tools"]) // of a namespace
+	})
 }
 
 func (t *turn) maxCost() float64 {

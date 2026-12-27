@@ -34,13 +34,20 @@ Single sign-on, teams with budgets, and the APIs of coding agents. Still no data
 
 - Personal data passed unredacted in base64 text with blanks or extra padding, and tool results that are JSON objects were not read
   completely.
-- The Art. 9 detector missed members of "a trade union".
+- The Art. 9 detector missed plain sentences about a named person ("David is HIV positive") and members of "a trade union". It no longer
+  refuses common words of developers, such as "framework-agnostic" or "converting to int".
+- Generated images and images in the results of MCP tools were read as text.
 - The status of a gateway could be rewritten without end when a cache returned its objects in another order.
 
 ### Upgrade
 
-Helm does not update CRDs: apply them first, as [the guide](docs/enterprise.md#upgrade-from-v01) says. Objects of v0.1 work without a
-change. Do not run gateway images that are older than the operator.
+Helm does not update CRDs: apply them first with `--force-conflicts`, as [the guide](docs/enterprise.md#upgrade-from-v01) says. Objects of
+v0.1 work without a change. Do not run gateway images that are older than the operator.
+
+`/v1/responses` and `/v1/messages` are on after the upgrade; `spec.endpoints.responses` and `spec.endpoints.messages` switch them off.
+
+v0.1 does not know single sign-on: read [Going back to v0.1](docs/enterprise.md#going-back-to-v01) before a rollback, or a gateway that only
+has `oidc` is open to everybody.
 
 ## [0.1.0] - 2026-12-26
 

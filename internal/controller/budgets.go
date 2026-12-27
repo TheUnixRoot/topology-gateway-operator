@@ -14,6 +14,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -55,8 +56,9 @@ type evaluation struct {
 // gatewayBudgets is never modified once it is in the store.
 type gatewayBudgets struct {
 	gateway types.UID
-	teams   map[string]evaluation
+	teams   map[string]evaluation // nil when there was no evaluation yet
 	problem string
+	invalid string // why the spec allows no evaluation; the teams then keep their last decisions
 }
 
 // budgetStore is written by the budget controller, and read by the ones that publish the configuration and the status.
@@ -92,7 +94,7 @@ func (s *budgetStore) put(key types.NamespacedName, b *gatewayBudgets) {
 	}
 	failing := 0
 	for _, x := range s.m {
-		if x.problem != "" {
+		if x.problem != "" || x.invalid != "" {
 			failing++
 		}
 	}
@@ -140,12 +142,21 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 	validation.DefaultTopologyGateway(gw)
-	if len(validation.TopologyGateway(gw)) > 0 { // the gateway keeps its last good state, and the decisions belong to it
-		return ctrl.Result{}, nil
-	}
 	var policies v1alpha1.TeamPolicyList
 	if err := r.List(ctx, &policies, client.InNamespace(gw.Namespace), client.UnsafeDisableDeepCopy); err != nil {
 		return ctrl.Result{}, err
+	}
+	// The other errors of a spec do not stop the evaluation: the pods go on spending, and keepConfig gives them the decisions.
+	if errs := budgetErrors(gw); len(errs) > 0 {
+		kept := &gatewayBudgets{gateway: gw.UID, invalid: errs.ToAggregate().Error()}
+		if b := r.store.get(req.NamespacedName, gw.UID); b != nil {
+			kept.teams = b.teams
+		}
+		r.store.put(req.NamespacedName, kept)
+		for i := range policies.Items {
+			wake(ctx, r.teams, &policies.Items[i])
+		}
+		return ctrl.Result{}, nil // a new spec wakes this controller
 	}
 	budgets := map[string]*v1alpha1.TeamBudget{}
 	for _, t := range selectTeams(gw, policies.Items) {
@@ -162,7 +173,7 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 	before, last := r.store.get(req.NamespacedName, gw.UID), &published{}
-	if before == nil { // after a restart the published decisions are all that is known
+	if before == nil || before.teams == nil { // after a restart the published decisions are all that is known
 		before = &gatewayBudgets{}
 		if p, err := r.last(ctx, gw); err != nil {
 			return ctrl.Result{}, err
@@ -216,6 +227,16 @@ func (r *budgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		wake(ctx, r.teams, &v1alpha1.TeamPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: name}})
 	}
 	return ctrl.Result{RequeueAfter: again}, nil
+}
+
+// budgetErrors returns what is wrong with the parts of a spec that an evaluation needs.
+func budgetErrors(gw *v1alpha1.TopologyGateway) (errs field.ErrorList) {
+	for _, e := range validation.TopologyGateway(gw) {
+		if strings.HasPrefix(e.Field, "spec.budgets") || strings.HasPrefix(e.Field, "spec.teamPolicySelector") {
+			errs = append(errs, e)
+		}
+	}
+	return errs
 }
 
 // decidedBefore reports whether the spending of any team of a gateway was ever known. After a restart, last has the published decisions.
@@ -370,6 +391,10 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 	where, reason := "", "NoData"
 	for _, g := range enforcing {
 		all := store.get(client.ObjectKeyFromObject(g), g.UID)
+		if all != nil && all.invalid != "" {
+			reason = "InvalidSpec"
+			problems = append(problems, fmt.Sprintf("%s: nothing is evaluated and the last decision stays in force: %s", g.Name, all.invalid))
+		}
 		if all == nil || all.teams[o.Name].spec != *b { // of the policy before the last change: a new one comes at once
 			continue
 		}
@@ -377,7 +402,7 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 		if where == "" || e.now.UtilizationPct > most.now.UtilizationPct {
 			most, where = e, g.Name
 		}
-		if e.problem != "" {
+		if e.problem != "" && all.invalid == "" {
 			if !e.noData {
 				reason = "MetricsUnavailable"
 			}
@@ -385,7 +410,9 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 		}
 	}
 	if where == "" {
-		if st.EnforcementState == "" {
+		if len(problems) > 0 {
+			condition(false, reason, strings.Join(problems, "; "))
+		} else if st.EnforcementState == "" {
 			condition(false, "Pending", "waiting for the first evaluation")
 		}
 		return // otherwise the last status is still the best answer

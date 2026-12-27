@@ -40,6 +40,9 @@ var systemKeys = map[string]bool{"instructions": true, "system": true, "tools": 
 
 var mediaKeys = map[string]bool{"data": true, "b64_json": true, "file_data": true, "image": true}
 
+// generatedImage is the item of the Responses API with the base64 of an image in the field result.
+const generatedImage = "image_generation_call"
+
 // opaqueKeys hold what a provider encrypted or signed. It comes back unchanged or the provider refuses it, and its letters are no words.
 var opaqueKeys = map[string]bool{"signature": true, "encrypted_content": true}
 
@@ -279,18 +282,22 @@ func (w *walker) walk(v any, key string, c scope) any {
 		kind, _ := x["type"].(string)
 		return w.object(x, sortedKeys(x), c, func(k string, v any, c scope) any {
 			if s, isText := v.(string); isText {
-				if k == "data" {
+				switch {
+				case k == "data", k == "blob": // blob is the one of MCP
 					return w.data(s, x, c)
+				case k == "result" && kind == generatedImage:
+					c.free = true // only its first bytes make it an image
+					return w.walk(s, "b64_json", c)
 				}
 				return w.walk(s, k, c)
 			}
 			_, isObject := v.(map[string]any)
 			_, isList := v.([]any)
 			switch {
+			case c.schema: // first, because a tool may well have a field called input or arguments
+				c.free = c.free || isList && (k == "input_examples" || k == "examples")
 			case k == "arguments", k == "input" && isObject: // tool arguments sent as JSON
 				c.free = true
-			case c.schema:
-				c.free = c.free || isList && (k == "input_examples" || k == "examples")
 			case k == "content" || k == "output":
 				c.result = c.result || k == "output" || strings.HasSuffix(kind, "tool_result") || oai.Role(x) == "tool" || oai.Role(x) == "function"
 				c.free = c.free || !isList && !known(v, c.result) // each part of a list is judged on its own
@@ -711,18 +718,26 @@ func (w *walker) plain(s string, c scope) string {
 type cut struct{ at, n int }
 
 // withoutMedia leaves out the images and other media inside a text, such as a screenshot in the JSON result of a tool or in
-// Markdown. Like a value that is only an image, their letters are no words.
+// Markdown. Like a value that is only an image, their letters are no words. After a quote, where nothing says that base64 follows,
+// the first bytes must be those of media.
 func withoutMedia(s string) (string, []cut) {
 	const mark = ";base64,"
 	var b strings.Builder
 	var cuts []cut
 	done := 0
 	for i := 0; ; {
-		k := strings.Index(s[i:], mark)
+		k := strings.IndexAny(s[i:], `;"`)
 		if k < 0 {
 			break
 		}
-		from := i + k + len(mark)
+		from, quoted := i+k+1, s[i+k] == '"'
+		if !quoted {
+			if !strings.HasPrefix(s[from-1:], mark) {
+				i = from
+				continue
+			}
+			from += len(mark) - 1
+		}
 		for i = from; i < len(s) && (isAlnum(s[i]) || strings.IndexByte("+/=-_", s[i]) >= 0 || strings.HasPrefix(s[i:], `\/`)); i++ {
 		}
 		if i-from < minMedia {
@@ -732,7 +747,7 @@ func withoutMedia(s string) (string, []cut) {
 		if enc == nil {
 			continue
 		}
-		if head, _ := enc.DecodeString(p[:min(len(p), 1024)]); printable(string(head)) {
+		if head, _ := enc.DecodeString(p[:min(len(p), 1024)]); printable(string(head)) || quoted && !hasSignature(head) {
 			continue
 		}
 		b.WriteString(s[done:from])

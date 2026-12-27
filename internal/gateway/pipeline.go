@@ -54,6 +54,7 @@ type turn struct {
 	stream     bool
 	json       bool // the answer is a JSON document
 	dry        bool // a preview leaves no trace in the state of live traffic
+	stored     bool // a task of the batch store, whose client got its answer long ago
 
 	dialect protocol.Dialect // nil for the endpoints of chat completions and the ones that have no conversation
 	chat    map[string]any   // the redacted request as chat completions: what the router reads. Only with a dialect
@@ -272,6 +273,9 @@ func (t *turn) guardRequest(body map[string]any, checkLoops bool) *oai.Error {
 	}
 	if t.dialect != nil {
 		t.chat, _ = t.dialect.ChatRequest(t.insp.Redacted)
+	}
+	if e := t.checkTools(body); e != nil {
+		return e
 	}
 	return t.costGuard()
 }
@@ -567,6 +571,10 @@ func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
 			}
 			return nil, b
 		}
+		if e.Code == "no_backend_available" && t.dialect != nil && t.capability == config.CapVision && !t.seesImages() {
+			// Agents retry a 503 for minutes and then tell their user that the API is overloaded. No retry can help here.
+			e = &oai.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: e.Code, Message: "No backend of this gateway accepts images."}
+		}
 		return nil, e
 	}
 	t.ev.Backend = res.Backend.Name
@@ -580,6 +588,14 @@ func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
 		}
 	}
 	return res, nil
+}
+
+// seesImages tells whether the configuration has a backend for images in this API, whatever its state and the limits of the caller.
+func (t *turn) seesImages() bool {
+	return slices.ContainsFunc(t.sn.cfg.Backends, func(b config.Backend) bool {
+		_, ok := b.Wire(t.dialectName(), config.CapVision)
+		return ok
+	})
 }
 
 // failovers records the backends that were tried before the one that answered, or all of them when none did.

@@ -185,6 +185,7 @@ gateway with the tokens of your identity provider (Keycloak, Entra ID, Okta, any
 kind: TopologyGateway
 spec:
   gatewayAuth:
+    enabled: true
     oidc: {enabled: true, issuerURL: https://idp.example.com/realms/corp, audience: topology-gateway}
   budgets: {enabled: true, prometheusURL: http://prometheus-operated.monitoring.svc:9090}
 ---
@@ -245,7 +246,11 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 **What it does not do.** The detectors are lexical and read text. They do not look into images, audio, PDFs or files uploaded
 straight to a provider with `input_file_id` of `/v1/batches`. Such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or
 `REDACT` when something else in them was redacted. A base64 file quoted inside a longer text is not decoded. The detectors can miss personal data in unusual spellings, and loop counters
-live in each replica. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
+live in each replica. Special-category data counts when the text is about somebody: "my son", "she has", an e-mail address or an id, or
+one of about 400 common given names in front of a verb ("Marta tiene ..."). A name that the list does not know is no such context, nor is
+one without its capital letter, so "Nerys has diabetes" passes. Racial or ethnic origin has no category of its own; `art9.extraRules`
+can add terms for it under one of the six. Some words have a technical meaning as well (`framework-agnostic`, the fingerprint of a
+key, a member of a C union): next to a technical word they are let through, elsewhere they can still be refused. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
 
 ## HTTP API
 
@@ -339,7 +344,8 @@ Semantics that matter:
   passthrough backend by priority; those elsewhere are never called and show in the status as `PassthroughOrigin`. Stored tasks
   never use passthrough backends, because the credential of a client is not stored.
 - **Circuit breakers** open on 5xx, 429, timeouts and errors that arrive inside a stream or a 200. An error that blames the
-  request does not count. Embedding calls have a circuit of their own: when
+  request does not count. Attempts that fail also count for `loopGuard.maxIdenticalRequests`, so raise it together with
+  `circuitBreaker.failureThreshold`. Embedding calls have a circuit of their own: when
   they fail, routing falls back to keywords and the chat goes on.
 - **Off-peak tasks** wait for the window of a backend that can run them, for a free slot and for a circuit to close. Waiting costs
   no attempt. The store starts by itself within a minute after a window opens; the CronJob is one more trigger, so its schedule

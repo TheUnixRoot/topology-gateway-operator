@@ -41,7 +41,7 @@ groups:
           severity: warning
         annotations:
           summary: The operator cannot evaluate the budgets of {{ $value }} gateways.
-          description: Prometheus did not give a usable answer to the operator for 10 minutes, so spending is not limited as configured. The BudgetEvaluated condition of the TeamPolicies says why.
+          description: Prometheus did not give a usable answer to the operator for 10 minutes, or spec.budgets or teamPolicySelector of a gateway is invalid, so spending is not limited as configured. The status of the gateway and of its TeamPolicies says why.
       # What the gateways enforce, with onMetricsUnavailable allow or degrade-to-local.
       - alert: TopologyGatewayBudgetMetricsUnavailable
         expr: max without (instance, pod, container, endpoint) (topology_gateway_team_budget_state{state="metrics-unavailable"}) == 1

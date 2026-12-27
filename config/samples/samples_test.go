@@ -191,7 +191,7 @@ func (m manifest) checkReferences(t *testing.T) {
 		if e := g.Spec.Routing.EmbeddingBackendRef; e != "" && (!used[e] || !slices.Contains(m.backends[e].Spec.Capabilities, v1alpha1.CapabilityEmbeddings)) {
 			t.Errorf("gateway %s: %q does not serve embeddings", g.Name, e)
 		}
-		if a := g.Spec.GatewayAuth; a.Enabled {
+		if a := g.Spec.GatewayAuth; a.Enabled && a.APIKeySecretRef != nil { // single sign-on needs no key
 			secretKey("gatewayAuth", a.APIKeySecretRef.Name, a.APIKeySecretRef.Key)
 		}
 		if a := g.Spec.AdminAPI.AuthSecretRef; a.IsSet() {

@@ -148,8 +148,10 @@ func validateInput(v any) *oai.Error {
 				return e
 			}
 		}
-		if e := validateTools(it["tools"], "input"); e != nil {
-			return e
+		if kind == "additional_tools" || kind == "tool_search_output" { // those of mcp_list_tools have no type
+			if e := validateTools(it["tools"], "input"); e != nil {
+				return e
+			}
 		}
 	}
 	return nil

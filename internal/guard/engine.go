@@ -59,13 +59,14 @@ func NewEngine(p config.Policy) (*Engine, error) {
 			return nil, fmt.Errorf("policy.art9.disabledCategories: unknown category %q", c)
 		}
 	}
+	tech := lx.technicals()
 	for i, c := range lx.cats {
 		if slices.Contains(p.Art9.DisabledCategories, c) {
 			continue
 		}
 		for kind, l := range [][]string{kStrong: lx.rules.Strong[c], kWeak: lx.rules.Weak[c], kSelf: lx.rules.Self[c]} {
 			for _, t := range l {
-				lx.add(t, term{termKind(kind), i, lx.rules.Weights["strong_personal"]})
+				lx.add(t, term{termKind(kind), i, lx.rules.Weights["strong_personal"], tech[t]})
 			}
 		}
 	}
@@ -74,12 +75,6 @@ func NewEngine(p config.Policy) (*Engine, error) {
 	}
 	for _, t := range lx.rules.Clinical {
 		lx.add(t, term{kind: kClinical})
-	}
-	for _, w := range lx.rules.MarkerBreakNext {
-		lx.breakNext[lx.id(w)] = true
-	}
-	for _, w := range lx.rules.TopicBreaks {
-		lx.topicBreak[lx.id(w)] = true
 	}
 	for i, r := range p.Art9.ExtraRules {
 		at := fmt.Sprintf("policy.art9.extraRules[%d]", i)
@@ -91,7 +86,7 @@ func NewEngine(p config.Policy) (*Engine, error) {
 			return nil, fmt.Errorf("%s: weight out of range", at)
 		case len(strings.Fields(r.Term)) > maxTermWords || utf8.RuneCountInString(r.Term) > maxTermRunes:
 			return nil, fmt.Errorf("%s: term over %d words or %d characters", at, maxTermWords, maxTermRunes)
-		case !lx.add(r.Term, term{kExtra, cat, r.Weight}):
+		case !lx.add(r.Term, term{kind: kExtra, cat: cat, weight: r.Weight}):
 			return nil, fmt.Errorf("%s: term without letters or digits", at)
 		}
 	}

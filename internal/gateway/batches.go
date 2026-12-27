@@ -131,19 +131,32 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 // teamBatch refuses the batches that would take a team past its limits: their requests are not routed one by one, and nobody can see
 // what an uploaded file holds.
 func (t *turn) teamBatch(body map[string]any) *oai.Error {
+	for _, path := range batchPaths(body) {
+		if e := t.mayUse(batchEndpoint(path)); e != nil {
+			e.Message = fmt.Sprintf("A batch of your team %q may only hold requests to endpoints that the team may use, and has to name them.", t.team.Name)
+			return e
+		}
+	}
+	l, _ := body["requests"].([]any)
+	for _, x := range l {
+		item, _ := x.(map[string]any)
+		for _, k := range []string{"body", "params"} {
+			if req, ok := item[k].(map[string]any); ok {
+				if e := t.checkTools(req); e != nil {
+					return e
+				}
+			}
+		}
+	}
 	switch {
 	case t.team == nil:
 	case len(t.team.AllowedDomains) > 0:
 		return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "domain_not_allowed",
 			Message: fmt.Sprintf("The requests of a provider batch are not routed, and your team %q is limited to some domains. Use /v1/batch/tasks instead.", t.team.Name),
 			Extra:   map[string]any{"team": t.team.Name}}
-	case t.limits.maxTier == "" || inlineOnly(body):
-	case t.limits.degraded:
-		return t.overBudget("no_backend_within_budget")
+	case !restricts(t.limits.maxTier) || inlineOnly(body):
 	default:
-		return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "tier_not_allowed",
-			Message: fmt.Sprintf("The gateway cannot see which models an uploaded file names, and your team %q is limited to tier %q. Send the requests inline.", t.team.Name, t.limits.maxTier),
-			Extra:   map[string]any{"team": t.team.Name, "max_tier": t.limits.maxTier}}
+		return t.overTier(fmt.Sprintf("The gateway cannot see which models an uploaded file names, and your team %q is limited to tier %q. Send the requests inline.", t.team.Name, t.limits.maxTier))
 	}
 	return nil
 }
@@ -163,27 +176,87 @@ func inlineOnly(body map[string]any) bool {
 	return true
 }
 
+// batchPath is the path of an inline request: its own, or the one that the batch names once for all.
+func batchPath(body, item map[string]any) string {
+	for _, v := range []any{item["url"], body["endpoint"]} {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	if item["params"] != nil { // the form of the Anthropic API, which has batches of messages only
+		return messagesPath
+	}
+	return "/v1/chat/completions"
+}
+
+// batchPaths lists the paths that a batch may reach. A file goes where the batch says, so without that its path is unknown, which is "".
+func batchPaths(body map[string]any) (out []string) {
+	if body["endpoint"] != nil || !inlineOnly(body) {
+		s, _ := body["endpoint"].(string)
+		out = append(out, s)
+	}
+	l, _ := body["requests"].([]any)
+	for _, x := range l {
+		item, _ := x.(map[string]any)
+		out = append(out, batchPath(body, item))
+	}
+	return out
+}
+
+// batchEndpoint is the endpoint of this gateway that serves a path, or "", which no team may use. A query could hide the real path.
+func batchEndpoint(path string) guard.Endpoint {
+	switch {
+	case strings.ContainsAny(path, "?#"):
+	case strings.HasSuffix(path, "/chat/completions"):
+		return guard.EndpointChat
+	case strings.HasSuffix(path, "/responses"):
+		return guard.EndpointResponses
+	case strings.HasSuffix(path, "/messages"):
+		return guard.EndpointMessages
+	case strings.HasSuffix(path, "/images/generations"):
+		return guard.EndpointImages
+	}
+	return ""
+}
+
+// batchModel is the model that a live request to that path gets from this backend, or "" when the backend has none for it.
+func batchModel(b *config.Backend, path string, req map[string]any) string {
+	ep := batchEndpoint(path)
+	switch ep {
+	case guard.EndpointChat, guard.EndpointResponses, guard.EndpointMessages:
+		name, chat, capability := config.DialectChat, req, config.CapChat
+		if d := dialectOf(ep); d != nil {
+			name = d.Name()
+			chat, _ = d.ChatRequest(req)
+		}
+		if isVision(chat) {
+			capability = config.CapVision
+		}
+		return b.ModelFor(name, capability)
+	case guard.EndpointImages:
+		return b.Models.Diffusion
+	}
+	switch {
+	case strings.HasSuffix(path, "/embeddings"):
+		return b.Models.Embeddings
+	case strings.HasSuffix(path, "/completions"): // the older API for plain text
+		return b.Models.Chat
+	}
+	return ""
+}
+
 // setBatchModels replaces the models that the requests of a batch name, as the gateway does with live ones.
 func setBatchModels(body map[string]any, b *config.Backend) {
 	l, _ := body["requests"].([]any)
 	for _, x := range l {
 		item, _ := x.(map[string]any)
-		path, _ := item["url"].(string)
-		m := b.ModelFor("", config.CapChat)
-		switch {
-		case strings.HasSuffix(path, "/embeddings"):
-			m = b.Models.Embeddings
-		case strings.HasSuffix(path, "/images/generations"):
-			m = b.Models.Diffusion
-		case strings.HasSuffix(path, "/responses"):
-			m = b.ModelFor(config.DialectResponses, config.CapChat)
-		case strings.HasSuffix(path, "/messages"):
-			m = b.ModelFor(config.DialectMessages, config.CapChat)
-		}
+		path := batchPath(body, item)
 		for _, k := range []string{"body", "params"} {
 			if req, ok := item[k].(map[string]any); ok {
 				dropModelLists(req)
-				if req["model"] = m; m == "" {
+				if m := batchModel(b, path, req); m != "" {
+					req["model"] = m
+				} else {
 					delete(req, "model") // the backend has none for this path, so the provider refuses the request
 				}
 			}

@@ -53,7 +53,7 @@ type Identity struct {
 	User    string // the configured claim, or the subject; printable, at most 256 bytes
 	Groups  []string
 	Expires time.Time // without the clock skew
-	// GroupsUnknown: the token says that the user has groups, but not which.
+	// GroupsUnknown: the token says that the user has groups, but not which, or in a form that nobody can read.
 	GroupsUnknown bool
 }
 
@@ -194,8 +194,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, refuse(ResultBadClaims, "the token has no usable subject")
 	}
 	exp, _ := claims.GetExpirationTime()
-	return &Identity{Subject: sub, User: user(claims, v.o.UsernameClaim, sub), Groups: groups(claims, v.o.GroupsClaim), Expires: exp.Time,
-		GroupsUnknown: groupsElsewhere(claims, v.o.GroupsClaim)}, nil
+	member, unreadable := groups(claims, v.o.GroupsClaim)
+	return &Identity{Subject: sub, User: user(claims, v.o.UsernameClaim, sub), Groups: member, Expires: exp.Time,
+		GroupsUnknown: unreadable || groupsElsewhere(claims, v.o.GroupsClaim)}, nil
 }
 
 // candidates returns the keys that may have signed the token. It only trusts what the key set says about a key: a key or an address
@@ -269,28 +270,34 @@ func usableName(s string) bool {
 
 // groups reads the claim with that exact name or, failing that, follows it as a path, like realm_access.roles. A string is one
 // group, even with spaces or commas. The number of groups is bounded by the size of the token; none is dropped, because the team
-// of the user could then be the wrong one.
-func groups(c jwt.MapClaims, claim string) []string {
+// of the user could then be the wrong one. For the same reason unreadable reports a claim with anything else in it, such as an object:
+// that is not the same as no groups.
+func groups(c jwt.MapClaims, claim string) (out []string, unreadable bool) {
 	x, ok := c[claim]
 	if !ok {
 		x = map[string]any(c)
 		for name := range strings.SplitSeq(claim, ".") {
-			m, _ := x.(map[string]any)
+			m, ok := x.(map[string]any)
+			if !ok && x != nil {
+				return nil, true
+			}
 			x = m[name]
 		}
 	}
-	var out []string
 	switch x := x.(type) {
+	case nil:
 	case string:
 		out = []string{x}
 	case []any:
 		for _, g := range x {
-			if s, ok := g.(string); ok {
-				out = append(out, s)
-			}
+			s, ok := g.(string)
+			unreadable = unreadable || !ok && g != nil
+			out = append(out, s)
 		}
+	default:
+		unreadable = true
 	}
-	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+	return slices.DeleteFunc(out, func(s string) bool { return s == "" }), unreadable
 }
 
 // groupsElsewhere reports a token that only refers to its groups: a distributed claim (OpenID Connect Core 5.6.2), which Entra ID uses

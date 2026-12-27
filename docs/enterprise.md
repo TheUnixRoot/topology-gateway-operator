@@ -13,6 +13,7 @@ this page in one file.
 kind: TopologyGateway
 spec:
   gatewayAuth:
+    enabled: true                                      # oidc works without it, but v0.1 would then open the gateway
     oidc:
       enabled: true
       issuerURL: https://idp.example.com/realms/corp   # equal to the "iss" claim, character by character
@@ -36,7 +37,8 @@ spec:
 - Keycloak writes groups with their path: `/eng-platform`. Match that text, or turn "Full group path" off in the mapper.
 - Entra ID leaves the groups out of the token of a user who has too many. Such a token cannot show that its owner is *not* in a
   restricted team, so it gets `403 team_required` wherever a policy with `oidcGroups` could apply. In the token configuration of the
-  application, choose "Groups assigned to the application".
+  application, choose "Groups assigned to the application". A groups claim that is neither a text nor a list of texts, such as a list
+  of objects, counts as unknown in the same way.
 - With `networkPolicy.allowExternalEgress: false` the pods cannot reach a provider outside the cluster. The status says so.
 
 `GET /.well-known/topology-auth` publishes the issuer, the audience and the endpoints, and nothing else. The
@@ -61,6 +63,10 @@ completions, and any chat backend can serve them:
 What only a provider can do does not work: responses that it stores (`previous_response_id`, `conversation`, `background`), files that
 it holds, and MCP servers that it calls. The gateway refuses these with `400` and says why. A translation leaves out what chat completions
 do not know, such as `top_k` and tools that the provider runs.
+
+Agents send the thinking of the model back with each turn. An address, an IP or a number that the model itself wrote there is redacted
+like everything else, although the provider signed the text. A provider that checks the signature may then refuse the request. The ways
+out are `pii.redact: false`, or a backend with `local: true` together with `pii.skipForLocalBackends: true`.
 
 Claude Code asks for up to 32,000 tokens of output. The cost guard counts the worst case, so with expensive models the default cap of
 1 USD per request can refuse it: raise `maxReqCostUSD` in the `TeamPolicy`.
@@ -87,7 +93,11 @@ spec:
 - `teamPolicySelector` of the gateway selects policies by label. Omitted, it selects all of the namespace.
 - The gateway chooses the model of every request of a team: fields such as `models` and `fallbacks`, with which some providers try
   other models, are removed. Inline requests of `/v1/batches` get the model of the chosen backend. A batch of an uploaded file is refused
-  when the team has a tier limit, and every provider batch when it has `allowedDomains`; `/v1/batch/tasks` works with both.
+  when the team has a tier limit below `xxl`, and every provider batch when it has `allowedDomains`; `/v1/batch/tasks` works with both.
+- A tool that runs at the provider with a model of its own, such as `tools[].model` of an image tool, gets `403 tier_not_allowed` when
+  the team has a tier limit: nobody knows the tier of that model. Tools of the client are not affected.
+- With `allowedEndpoints`, a batch of `/v1/batches` needs `batch` and also the endpoint of its requests, such as `chat`. A batch of an
+  uploaded file has to name it in `endpoint`, and is refused without it.
 - Stored tasks follow the policy of the moment in which they run. When it was removed or renamed, the default policy takes them, and
   without one they fail with `team_required`.
 - An invalid policy never moves its members to another one: its last valid version stays. If there was none, they are refused.
@@ -131,6 +141,9 @@ What to know before you rely on it:
 - **Prometheus must scrape the pods**, those of the batch store included (port 9090 of both; the `ServiceMonitor` of the gateway covers
   them). When it has no data of a gateway, `onMetricsUnavailable` applies and the condition `BudgetEvaluated` says `NoData`. Only a new
   gateway gets ten minutes for its first scrape.
+- **Budgets outlive other mistakes.** A gateway with an invalid spec or a configuration that is too large keeps the last good one, and its
+  budgets go on in it. Only an error in `spec.budgets` or `teamPolicySelector` stops them: the last decisions stay in force, and the
+  status of the policies and the alert `TopologyGatewayBudgetsNotEvaluated` say so.
 - **Prometheus needs persistent storage.** One that starts empty reports 0 as soon as it scrapes again, and every team is free.
 - Calls without a usage report are charged by an estimate, those that the client abandoned or that timed out included.
 - Use one Prometheus, or an endpoint that removes the duplicates of a highly available pair: otherwise everything counts twice.
@@ -148,9 +161,25 @@ What to know before you rely on it:
 Helm does not update CRDs. Apply them before you upgrade the chart:
 
 ```sh
-kubectl apply --server-side -f charts/topology-gateway-operator/crds
+kubectl apply --server-side --force-conflicts -f charts/topology-gateway-operator/crds
 ```
+
+Without `--force-conflicts` it fails halfway, because the CRDs still belong to Helm.
 
 Objects of v0.1 work without a change. `topology_gateway_cost_usd_total` has new labels: `gateway`, `namespace`, `team` and `tier`.
 Do not run gateway images that are older than the operator. The pods of an existing gateway roll once, to the new image, and so does its
 batch store, which now serves its metrics on port 9090; a second `NetworkPolicy` opens that port only.
+
+`/v1/responses` and `/v1/messages` are on after the upgrade, for every caller and with the chat backends that you have. Set
+`spec.endpoints.responses` and `spec.endpoints.messages` to `false` to keep them off.
+
+### Going back to v0.1
+
+v0.1 does not know `gatewayAuth.oidc`, `TeamPolicy` and budgets, and ignores them. **A gateway that only has `oidc` is then open to
+everybody.** Before `helm rollback`, set `gatewayAuth.enabled: true` on it, or delete it:
+
+- Without `apiKeySecretRef`, v0.1 reports `InvalidSpec` and leaves the running pods alone. They go on checking tokens, with the last
+  configuration and the last decisions about budgets.
+- With `apiKeySecretRef`, v0.1 takes the gateway over: the keys open it without any team limit, and tokens get `401`.
+
+The CRDs stay as they are. v0.1 leaves out the backends with the capabilities `messages` or `responses`.

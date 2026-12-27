@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -200,10 +201,19 @@ func (g *gatewayRun) converge(ctx context.Context) error {
 	gw, st := g.gw, g.st
 	if errs := validation.TopologyGateway(gw); len(errs) > 0 {
 		msg := errs.ToAggregate().Error()
+		var err error
+		if budgetsEnabled(gw) { // the pods go on spending
+			if err = g.keepConfig(ctx, &corev1.ConfigMap{ObjectMeta: meta(g.n.Config)}, true); errors.Is(err, errNotOwned) {
+				err = nil // whose objects these are only counts when the spec can be applied
+			}
+		}
 		g.condition(v1alpha1.ConditionReady, false, "InvalidSpec", msg)
+		if len(g.issues) > 0 {
+			msg += "; " + joinIssues(g.issues)
+		}
 		g.condition(v1alpha1.ConditionDegraded, true, "InvalidSpec", "the last good state is kept: "+msg)
 		g.notPublished()
-		return nil
+		return err
 	}
 	unread := func(err error) error {
 		g.condition(v1alpha1.ConditionDegraded, true, "ReadError", "the last good state is kept: "+err.Error())
@@ -419,7 +429,8 @@ func (g *gatewayRun) marshal(cfg *config.GatewayConfig) ([]byte, string) {
 }
 
 // keepConfig reads the last good ConfigMap, which the pods keep serving. It only takes the address of the store out of it when
-// the Service there does not belong to the gateway.
+// the Service there does not belong to the gateway, and brings the budgets up to date: a mistake elsewhere must not let a team
+// spend without limit, nor keep it blocked.
 func (g *gatewayRun) keepConfig(ctx context.Context, cm *corev1.ConfigMap, store bool) error {
 	cm.Namespace = g.gw.Namespace
 	if err := g.r.Live.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
@@ -428,19 +439,55 @@ func (g *gatewayRun) keepConfig(ctx context.Context, cm *corev1.ConfigMap, store
 	if !owned(g.gw, cm) {
 		return fmt.Errorf("ConfigMap %q: %w", cm.Name, errNotOwned)
 	}
-	if last, err := config.Parse([]byte(cm.Data[configKey])); err == nil && !store && last.Endpoints.Batch.StoreURL != "" {
-		last.Endpoints.Batch.StoreURL = ""
-		raw, err := config.Marshal(last)
-		if err != nil {
-			return err
+	old := []byte(cm.Data[configKey])
+	raw := old
+	if last, err := config.Parse(old); err == nil {
+		if !store && last.Endpoints.Batch.StoreURL != "" {
+			last.Endpoints.Batch.StoreURL = ""
+			if raw, err = config.Marshal(last); err != nil {
+				return err
+			}
 		}
-		mutateConfigMap(g.gw, raw, config.Hash(raw))(cm)
-		if err := g.r.Update(ctx, cm); err != nil {
-			return err
+		decided := false
+		if g.decide(last.Teams) {
+			b, err := config.Marshal(last)
+			if err != nil {
+				return err
+			}
+			if decided = len(b) <= maxConfigBytes; decided {
+				raw = b
+			} else {
+				g.issues = append(g.issues, issuef("ConfigTooLarge", "the budgets are not enforced as evaluated, because the decisions do not fit into the ConfigMap either: every team keeps the last published one"))
+			}
+		}
+		if !bytes.Equal(raw, old) {
+			mutateConfigMap(g.gw, raw, config.Hash(raw))(cm)
+			if err := g.r.Update(ctx, cm); err != nil {
+				return err
+			}
+			configUpdates.Inc()
+		}
+		if decided {
+			g.r.last.Store(client.ObjectKeyFromObject(g.gw), &published{g.gw.UID, last.Policy, last.Teams})
 		}
 	}
-	g.st.ConfigHash = config.Hash([]byte(cm.Data[configKey]))
+	g.st.ConfigHash = config.Hash(raw)
 	return nil
+}
+
+// decide replaces the budgets of published teams with the last decisions, and reports whether that changed any.
+func (g *gatewayRun) decide(teams []config.Team) (changed bool) {
+	if !budgetsEnabled(g.gw) {
+		return false
+	}
+	budgets, _ := g.r.budgets.published(client.ObjectKeyFromObject(g.gw), g.gw.UID)
+	for i := range teams {
+		t := &teams[i]
+		if d, ok := budgets[t.Name]; ok && !isBlockedTeam(t) && (t.Budget == nil || *t.Budget != d) {
+			t.Budget, changed = &d, true
+		}
+	}
+	return changed
 }
 
 func (g *gatewayRun) serviceMonitor(ctx context.Context) {

@@ -213,7 +213,7 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 		return batch.Outcome{Status: http.StatusBadRequest, Error: "invalid_payload"}, nil
 	}
 	t := x.srv.newTurn(kind.ep, kind.capability)
-	t.mode, t.batchMode, t.localOnly = config.ModeBatch, config.BatchOffpeak, task.LocalOnly
+	t.stored, t.mode, t.batchMode, t.localOnly = true, config.ModeBatch, config.BatchOffpeak, task.LocalOnly
 	t.ev.Endpoint = string(guard.EndpointBatchTask)
 	if t.ep == guard.EndpointChat && isVision(body) {
 		t.capability = config.CapVision

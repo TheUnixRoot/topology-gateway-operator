@@ -130,6 +130,7 @@ spec:
     - name: openai-base
       priority: 2
   gatewayAuth:
+    enabled: true # oidc works without it, but after a rollback v0.1 would open the gateway: it does not know oidc
     oidc:
       enabled: true
       issuerURL: https://idp.example.com/realms/corp

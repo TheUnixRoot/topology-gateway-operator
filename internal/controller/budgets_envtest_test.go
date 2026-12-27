@@ -681,6 +681,161 @@ func TestInvalidTeamPolicyFailsClosed(t *testing.T) {
 	w.status("gw", v1alpha1.ConditionDegraded, false, "")
 }
 
+// The pods keep the last good configuration, but not its budgets: a team must not spend without limit because of a mistake elsewhere.
+func TestBudgetsApplyToAnUnpublishedConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		change func(*world)
+	}{
+		{"InvalidSpec", func(w *world) {
+			update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Spec.Service.AdminPort = g.Spec.Service.Port })
+		}},
+		{"ConfigTooLarge", func(w *world) {
+			for i := range 17 {
+				k := testCard(fmt.Sprintf("big-%d", i))
+				k.Spec.Content = strings.Repeat("x", 1<<16)
+				w.create(&k)
+			}
+		}},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			w, p := newWorld(t), newPrometheus(t)
+			p.spends("backend", 20)
+			w.create(testTeam("backend"))
+			w.quickstart(p.enforced())
+			w.decision("gw", "backend", config.BudgetNormal, config.ActionNone)
+			tc.change(w)
+			w.status("gw", v1alpha1.ConditionDegraded, true, tc.reason)
+			p.spends("backend", 105)
+			w.decision("gw", "backend", config.BudgetHard, config.ActionBlock)
+			w.evaluated("backend", true, "Evaluated", v1alpha1.BudgetHardBlocked, nil)
+			p.spends("backend", 20) // and the other way round
+			w.decision("gw", "backend", config.BudgetNormal, config.ActionNone)
+			w.status("gw", v1alpha1.ConditionDegraded, true, tc.reason)
+		})
+	}
+}
+
+// A decision is longer than "normal". Where the ConfigMap has no room for it, the status says that nobody is limited.
+func TestDecisionsThatDoNotFitAreReported(t *testing.T) {
+	w, p := newWorld(t), newPrometheus(t)
+	p.spends("backend", 20)
+	w.create(testTeam("backend"))
+	w.quickstart(p.enforced())
+	const cards = 16
+	content := strings.Repeat("x", 65000)
+	for i := range cards {
+		k := testCard(fmt.Sprintf("big-%d", i))
+		k.Spec.Content = content
+		w.create(&k)
+	}
+	w.config("gw", func(c *config.GatewayConfig) bool {
+		return len(c.Cards) == cards && c.Team("backend").Budget.State == config.BudgetNormal
+	})
+	size := func() int {
+		cm := &corev1.ConfigMap{}
+		w.mustGet("gw-config", cm)
+		return len(cm.Data[configKey])
+	}
+	const room = 5
+	missing := maxConfigBytes - room - size()
+	for i := 0; missing > 0; i++ {
+		n := min(missing, 1<<16-len(content))
+		update(w, fmt.Sprintf("big-%d", i), &v1alpha1.FactualCard{}, func(k *v1alpha1.FactualCard) { k.Spec.Content = strings.Repeat("x", len(content)+n) })
+		missing -= n
+	}
+	w.eventually("the ConfigMap is almost full", func() error {
+		if n := size(); n != maxConfigBytes-room {
+			return fmt.Errorf("%d bytes", n)
+		}
+		return nil
+	})
+	const said = "the budgets are not enforced as evaluated"
+	reported := func(reason string) {
+		t.Helper()
+		w.eventually(reason+" says so", func() error {
+			g := w.gateway("gw")
+			if err := hasCondition(g.Status.Conditions, g.Generation, v1alpha1.ConditionDegraded, true, reason); err != nil {
+				return err
+			}
+			if c := apimeta.FindStatusCondition(g.Status.Conditions, v1alpha1.ConditionDegraded); !strings.Contains(c.Message, said) {
+				return errors.New(c.Message)
+			}
+			return nil
+		})
+	}
+	p.spends("backend", 105)
+	reported("ConfigTooLarge")
+	gateway := func(change func(*v1alpha1.TopologyGateway)) { update(w, "gw", &v1alpha1.TopologyGateway{}, change) }
+	gateway(func(g *v1alpha1.TopologyGateway) { g.Spec.Service.AdminPort = g.Spec.Service.Port })
+	reported("InvalidSpec")
+	if n := size(); n != maxConfigBytes-room {
+		t.Errorf("%d bytes published", n)
+	}
+	gateway(func(g *v1alpha1.TopologyGateway) { g.Spec.Service.AdminPort = 0 })
+	k := testCard("big-0")
+	w.delete(&k)
+	w.decision("gw", "backend", config.BudgetHard, config.ActionBlock)
+	w.status("gw", v1alpha1.ConditionDegraded, false, "")
+}
+
+// Errors in the part of the spec that an evaluation needs stop it. The status and the gauge of the alert say so, and nobody is released.
+func TestInvalidBudgetsKeepTheDecisionsAndSaySo(t *testing.T) {
+	for name, spoil := range map[string]func(*v1alpha1.TopologyGateway){
+		"budgets": func(g *v1alpha1.TopologyGateway) { g.Spec.Budgets.PrometheusURL = "http://[::1" },
+		"selector": func(g *v1alpha1.TopologyGateway) {
+			g.Spec.TeamPolicySelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "team", Operator: "Like"}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, p := newWorld(t), newPrometheus(t)
+			p.spends("backend", 105)
+			w.create(testTeam("backend"))
+			w.quickstart(p.enforced())
+			w.decision("gw", "backend", config.BudgetHard, config.ActionBlock)
+			w.evaluated("backend", true, "Evaluated", v1alpha1.BudgetHardBlocked, nil)
+
+			before := w.gateway("gw")
+			update(w, "gw", &v1alpha1.TopologyGateway{}, spoil)
+			w.status("gw", v1alpha1.ConditionDegraded, true, "InvalidSpec")
+			if name == "budgets" {
+				o := w.evaluated("backend", false, "InvalidSpec", v1alpha1.BudgetHardBlocked, nil)
+				if c := apimeta.FindStatusCondition(o.Status.Conditions, v1alpha1.ConditionBudgetEvaluated); !strings.Contains(c.Message, "gw: nothing is evaluated") || !strings.Contains(c.Message, "spec.budgets.prometheusURL") {
+					t.Errorf("message: %s", c.Message)
+				}
+			} else { // such a selector selects nothing
+				w.evaluated("backend", false, "NotSelected", "", nil)
+			}
+
+			// An operator that starts now knows as little, and must not release the team later, when Prometheus does not answer.
+			_, r := w.restarted()
+			if _, err := r.Reconcile(w.ctx, w.request("gw")); err != nil {
+				t.Fatal(err)
+			}
+			b := r.store.get(w.request("gw").NamespacedName, before.UID)
+			if b == nil || b.invalid == "" {
+				t.Fatalf("no problem stored: %+v", b)
+			}
+			p.is("down")
+			update(w, "gw", &v1alpha1.TopologyGateway{}, func(g *v1alpha1.TopologyGateway) { g.Spec = before.Spec })
+			w.eventually("the cache has the valid spec again", func() error {
+				if _, err := r.Reconcile(w.ctx, w.request("gw")); err != nil {
+					return err
+				}
+				if b := r.store.get(w.request("gw").NamespacedName, before.UID); b.invalid != "" || b.problem == "" {
+					return fmt.Errorf("%+v", b)
+				}
+				return nil
+			})
+			if d := r.store.get(w.request("gw").NamespacedName, before.UID).teams["backend"].published; d.State != config.BudgetHard {
+				t.Errorf("released after a restart: %+v", d)
+			}
+			w.evaluated("backend", false, "MetricsUnavailable", v1alpha1.BudgetHardBlocked, nil)
+			w.decision("gw", "backend", config.BudgetHard, config.ActionBlock)
+		})
+	}
+}
+
 func TestTeamStatusSaysWhyNothingIsEnforced(t *testing.T) {
 	w, p := newWorld(t), newPrometheus(t)
 	w.create(testTeam("backend"))

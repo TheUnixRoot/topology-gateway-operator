@@ -486,7 +486,9 @@ paths:
         Passes the batch to the Batch API of a backend with provider batches enabled. Inline requests are inspected and redacted like
         live ones; the contents of a file that was uploaded to the provider beforehand are out of reach of the gateway. Members of a team
         get the model of the chosen backend in every inline request; an uploaded file is refused (`tier_not_allowed`, or `budget_exceeded`
-        while the budget lowers the tier) when their tier is limited, and any batch (`domain_not_allowed`) when their domains are.
+        while only the budget limits the tier) when their tier is limited, and any batch (`domain_not_allowed`) when their domains are.
+        When their endpoints are limited, they may only reach those in a batch too (`endpoint_not_allowed`), and a batch of an uploaded
+        file has to name its `endpoint`.
       parameters:
         - $ref: '#/components/parameters/TenantId'
         - $ref: '#/components/parameters/UpstreamAuthorization'
@@ -1129,7 +1131,9 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Probe'}
     BadRequest:
-      description: The body is not valid JSON (`invalid_json`) or a field is wrong.
+      description: |
+        The body is not valid JSON (`invalid_json`) or a field is wrong. `/v1/responses` and `/v1/messages` also answer it to an image when
+        no backend is configured for images (`no_backend_available`), because agents retry a 503.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -1150,7 +1154,10 @@ components:
       description: |
         The TeamPolicy of the caller does not allow it: no policy applies (`team_required`), or the endpoint (`endpoint_not_allowed`), the
         domain (`domain_not_allowed`) or every tier that could serve it (`tier_not_allowed`) is outside of what the team may use. It is
-        `team_required` too when the token does not hold the groups of its owner and a policy depends on them.
+        `team_required` too when the token does not hold the groups of its owner, or not in a readable form, and a policy depends on them.
+        A team with a tier limit also gets `tier_not_allowed` for a tool that runs at the provider with a model named in the request, such
+        as `tools[].model` of `advisor` or `image_generation`, `tools[].parameters.model` or `plugins[].model`; it is `budget_exceeded`
+        while only the budget limits the tier. Functions and custom tools of the client may have a parameter of that name.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -1316,7 +1323,7 @@ components:
 
                 | Status | Codes |
                 |---|---|
-                | 400 | `invalid_json` and one code per invalid field |
+                | 400 | `invalid_json`, one code per invalid field, and `no_backend_available` for an image in the APIs of agents |
                 | 401 | `unauthorized` |
                 | 403 | `team_required`, `endpoint_not_allowed`, `domain_not_allowed`, `tier_not_allowed` |
                 | 404 | `endpoint_disabled`, `task_not_found`, `batch_not_found`, `not_found` |
@@ -1561,6 +1568,7 @@ components:
               created: {type: integer}
               owned_by: {type: string}
               capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
+        models: {type: array, maxItems: 0, description: Always empty. Codex asks for the field and then keeps its own list.}
         capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
     Capability:
       type: string

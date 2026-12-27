@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/TheUnixRoot/topology-gateway-operator/api/v1alpha1"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/budget"
@@ -262,4 +265,31 @@ func TestStatusHasTheNumbersOfTheNewBudget(t *testing.T) {
 	report(300)
 	evaluated(300.5) // no news
 	report(300)
+}
+
+// The alert TopologyGatewayBudgetsNotEvaluated watches this gauge.
+func TestGaugeCountsGatewaysWithoutAnEvaluation(t *testing.T) {
+	value := func() float64 {
+		l, err := metrics.Registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range l {
+			if f.GetName() == "topology_operator_budgets_unavailable" {
+				return f.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		t.Fatal("no gauge")
+		return 0
+	}
+	s := &budgetStore{}
+	for i, tc := range []struct {
+		b    *gatewayBudgets
+		want float64
+	}{{&gatewayBudgets{}, 0}, {&gatewayBudgets{problem: "Prometheus is away"}, 1}, {&gatewayBudgets{invalid: "spec.budgets is wrong"}, 2}, {nil, 2}} {
+		s.put(types.NamespacedName{Name: strconv.Itoa(i)}, tc.b)
+		if got := value(); got != tc.want {
+			t.Errorf("%d: %v, want %v", i, got, tc.want)
+		}
+	}
 }

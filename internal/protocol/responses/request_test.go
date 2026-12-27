@@ -88,6 +88,16 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+// The provider gives out the tools of an MCP server as an item, and they have no type. The client has to send the item back.
+func TestToolListsOfMCPAreAccepted(t *testing.T) {
+	for kind, code := range map[string]string{"mcp_list_tools": "", "additional_tools": "invalid_tools", "tool_search_output": "invalid_tools"} {
+		e := Dialect.Validate(object(t, `{"input":[{"type":"`+kind+`","id":"i","server_label":"wiki","tools":[{"name":"ask","description":"Ask","annotations":null,"input_schema":{"type":"object"}}]},{"role":"user","content":"go"}]}`))
+		if (e != nil) != (code != "") || e != nil && e.Code != code {
+			t.Errorf("%s: %+v, want %q", kind, e, code)
+		}
+	}
+}
+
 func TestChatRequest(t *testing.T) {
 	for _, tc := range []struct{ name, body, chat, dropped string }{
 		{"text", `{"model":"m","input":"hi","stream":true,"max_output_tokens":7,"temperature":0.5,"top_p":1,"reasoning":{"effort":"low","summary":"auto"},"text":{"verbosity":"low","format":{"type":"text"}},"user":"u","metadata":{"a":"b"},"service_tier":"flex","store":true,"include":["x"],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":"k"}`,

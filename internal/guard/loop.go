@@ -132,6 +132,9 @@ func maxRepeats(body map[string]any) (n int, name string) {
 	}
 	calls := map[[sha256.Size]byte]*repeats{}
 	toolCalls(history, 0, func(tool string, args any) {
+		if polls(tool, args) {
+			return
+		}
 		k := digest(tool, canonical(args))
 		c := calls[k]
 		if c == nil {
@@ -149,6 +152,19 @@ func maxRepeats(body map[string]any) (n int, name string) {
 		}
 	}
 	return n, name
+}
+
+// polls tells whether a call only waits for the output of a running command: write_stdin of Codex without characters. Its arguments
+// are always the same, so it neither counts nor is a new call.
+func polls(tool string, args any) bool {
+	if tool != "write_stdin" {
+		return false
+	}
+	if s, ok := args.(string); ok {
+		args, _ = oai.Decode([]byte(s))
+	}
+	m, ok := args.(map[string]any)
+	return ok && (m["chars"] == nil || m["chars"] == "")
 }
 
 // hostedCalls are calls of tools that the provider defines and the client runs, with the field of their arguments.
