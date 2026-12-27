@@ -12,10 +12,13 @@
 | V2-H3 `TeamPolicy` CRD, budgets from Prometheus | done |
 | V2-H4 `topology` CLI | done |
 | V2-H5 `bench/` against LiteLLM | done; LiteLLM itself not measured |
-| V2-H6 kind e2e, CI, two adversarial rounds | pending |
-| V2-H7 Verification, documents, `DONE_V2.flag` | pending |
+| V2-H6 kind e2e, CI, three adversarial rounds | done |
+| V2-H7 Verification, documents, `DONE_V2.flag` | done |
 
 Baseline: `go test -race ./...` of `v0.1.0` passes on the branch, 21 packages.
+Final: 726 tests with `-race`, coverage 94.8 %, 108 checks on kind, local benchmark; the figures are in README.md under "Verified results".
+No test of v0.1 was removed. Those that count kinds, webhooks, routes or labels of the cost metric were adapted to v0.2.
+Left to the maintainer: the merge into `main`, the tags `v0.1.0` and `v0.2.0`, and `bench/run-vs-litellm.sh` on a machine that can pull LiteLLM.
 
 | Path | Content |
 |---|---|

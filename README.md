@@ -435,19 +435,26 @@ A tag `v*` publishes the images for amd64 and arm64, the chart and the `topology
 
 ### Verified results
 
-Measured on 2026-12-26 on one Linux amd64 machine with 4 shared cores: Go 1.27.5, envtest 1.38.0, kind v0.33.0 with Kubernetes
-1.34.0. `make verify` and `make e2e` repeat them.
+Measured on 2026-12-27 on one Linux amd64 machine with 4 shared cores: Go 1.27.5, envtest 1.38.0, kind v0.33.0 with Kubernetes
+1.34.0. `make verify`, `make e2e` and `make bench` repeat them.
 
 | Check | Result |
 |---|---|
-| `go test -race ./...` with envtest | 416 tests, 832 with subtests, in 21 packages: 0 failed, 0 skipped, 2 min 9 s |
-| Statement coverage of `cmd` and `internal` | 95.5 % by all tests (`-coverpkg`), 94.0 % when each package only counts its own |
-| `scripts/e2e-kind.sh`: both images, the chart and both samples on a real cluster | 71 checks passed, 0 failed, 2 min 59 s |
+| `go test -race ./...` with envtest | 726 tests, 1,832 with subtests, in 33 packages: 0 failed, 0 skipped |
+| Statement coverage of `cmd` and `internal` | 94.8 % when each package only counts its own tests |
+| `scripts/e2e-kind.sh`: both images, the chart, single sign-on, teams, budgets and the agent APIs on a real cluster | 108 checks passed, 0 failed, 3 min 52 s |
 | `gofmt`, `go vet`, drift of generated files, private identifiers, `helm lint` | clean |
-| Image size | gateway 28.6 MB, operator 51.7 MB |
+| Image size | gateway 29.5 MB, operator 52.1 MB |
+| Time added by the whole pipeline at 100 requests per second | median 0.7 to 1.0 ms; at p99 0.6 to 6.4 ms, and 15.9 ms with streams of `/v1/messages` |
+| Requests of the benchmark with personal values that reached the upstream raw | 0 of 8,070 through the gateway, all 8,070 without it |
+| Turns with Art. 9 data that reached the upstream | 0 of 25. The first run missed 2, and the detector was extended for them |
 
-The backends of the end-to-end test are mocks. Not tested: live providers, cert-manager, a real
-autoscaler, and running the arm64 images.
+[bench/RESULTS_LOCAL.md](bench/RESULTS_LOCAL.md) has all figures of the benchmark, and [bench/README.md](bench/README.md) its method and
+limits. LiteLLM was not measured: its image could not be downloaded there. `bench/run-vs-litellm.sh` compares both on your machine.
+
+The providers, the identity provider and Prometheus of these tests are mocks. Codex, Claude Code and the Python SDKs of OpenAI and
+Anthropic were run against mock providers. Not tested: live providers, a real identity provider or Prometheus server, cert-manager, a real
+autoscaler, the arm64 images, and the `topology` command on macOS and Windows.
 
 ## License
 
