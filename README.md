@@ -237,9 +237,10 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 - `failMode: audit` records violations instead of refusing them. It does not turn redaction off.
 - The map that undoes the redaction lives in memory for one request. Off-peak tasks are stored redacted, so their results keep
   the markers.
-- Caches, sessions, loop counters, tasks and provider batches belong to a tenant: the API key together with `X-Tenant-Id` when
-  `gatewayAuth` is on, so nobody reads the tasks of another key by naming its tenant. Without `gatewayAuth` the header is all there
-  is, and it is not verified. Only a digest is kept. A client that changes its key no longer sees its earlier tasks.
+- Caches, sessions, loop counters, tasks and provider batches belong to a tenant: the API key, or with single sign-on the
+  user (`sub`), together with `X-Tenant-Id` when `gatewayAuth` is on, so nobody reads the tasks of another caller by naming its
+  tenant. Without `gatewayAuth` the header is all there is, and it is not verified. Only a digest is kept. A client that changes its
+  API key no longer sees its earlier tasks; a new token of the same user changes nothing.
 - The credential of a backend never reaches a client: an error, or any other answer or stream event that quotes it, is replaced
   or refused. Only dummies shorter than 16 characters (`none`, `EMPTY`) may appear inside a normal answer.
 
@@ -250,7 +251,8 @@ live in each replica. Special-category data counts when the text is about somebo
 one of about 400 common given names in front of a verb ("Marta tiene ..."). A name that the list does not know is no such context, nor is
 one without its capital letter, so "Nerys has diabetes" passes. Racial or ethnic origin has no category of its own; `art9.extraRules`
 can add terms for it under one of the six. Some words have a technical meaning as well (`framework-agnostic`, the fingerprint of a
-key, a member of a C union): next to a technical word they are let through, elsewhere they can still be refused. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
+key, a member of a C union): next to a technical word they are let through, unless the sentence is about somebody, and elsewhere they
+can still be refused. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
 
 ## HTTP API
 
@@ -315,7 +317,8 @@ const res = await fetch(`${admin}/api/v1/events/stream`, { headers: { Authorizat
 - `adminAPI.authSecretRef` protects `/api/v1/*` with a bearer key. `EventSource` cannot send headers, so use `fetch`.
 - `adminAPI.corsOrigins` lists the origins of your UI. The default is none.
 - Counters and events belong to one replica. Aggregate with Prometheus, or read every pod.
-- No route returns a prompt, personal data or a token.
+- No route returns a prompt, personal data or a token, with one exception: `metrics.includeUserLabel: true` puts the names of the users
+  on `/metrics`, which needs no key.
 
 ## Custom resources
 
@@ -361,7 +364,7 @@ Semantics that matter:
   `NameConflict`. With a foreign `<gateway>-batch-store` Service no task and no key is sent. With a foreign `<gateway>-config`
   ConfigMap the operator removes the pods of the gateway, because they would send your tokens wherever that file says.
 
-`kubectl get topology` lists all of them. The gateways of the two samples:
+`kubectl get topology` lists all of them. The gateways of the first two samples:
 
 ```
 $ kubectl get topologygateways -A

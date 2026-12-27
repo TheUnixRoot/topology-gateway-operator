@@ -328,24 +328,34 @@ func newTeamReconciler(c client.Client, store *budgetStore) *statusReconciler[*v
 			if err := c.List(ctx, &l, client.InNamespace(o.Namespace), client.UnsafeDisableDeepCopy); err != nil {
 				return err
 			}
-			var users []*v1alpha1.TopologyGateway
+			var users, unknown []*v1alpha1.TopologyGateway
 			for i := range l.Items {
-				if g := &l.Items[i]; g.DeletionTimestamp == nil && selects(g.Spec.TeamPolicySelector, o.Labels) {
+				if g := &l.Items[i]; g.DeletionTimestamp != nil {
+					continue
+				} else if selects(g.Spec.TeamPolicySelector, o.Labels) {
 					users = append(users, g)
+				} else if _, err := metav1.LabelSelectorAsSelector(g.Spec.TeamPolicySelector); err != nil {
+					unknown = append(unknown, g)
 				}
 			}
-			slices.SortFunc(users, func(a, b *v1alpha1.TopologyGateway) int { return strings.Compare(a.Name, b.Name) })
+			for _, x := range [][]*v1alpha1.TopologyGateway{users, unknown} {
+				slices.SortFunc(x, func(a, b *v1alpha1.TopologyGateway) int { return strings.Compare(a.Name, b.Name) })
+			}
+			nobody := "no TopologyGateway of the namespace selects this policy"
+			if len(unknown) > 0 {
+				nobody += ", but spec.teamPolicySelector is invalid on " + gatewayNames(unknown) + ": the pods there keep the last published teams and decisions"
+			}
 			t, st := checkTeam(o), &o.Status
 			if ready := func(ok bool, reason, message string) {
 				setCondition(&st.Conditions, o.Generation, v1alpha1.ConditionReady, ok, reason, message)
 			}; len(t.errs) == 0 && *t.Spec.Enabled && len(users) == 0 {
-				ready(false, "NotSelected", "no TopologyGateway of the namespace selects this policy")
+				ready(false, "NotSelected", nobody)
 			} else if len(t.errs) == 0 && *t.Spec.Enabled {
 				ready(true, "Accepted", "used by "+gatewayNames(users))
 			} else {
 				readyFrom(&st.Conditions, o.Generation, *t.Spec.Enabled, t.errs, "")
 			}
-			budgetStatus(o, t, users, store)
+			budgetStatus(o, t, users, nobody, store)
 			st.ObservedGeneration = o.Generation
 			return nil
 		}}
@@ -360,7 +370,7 @@ func gatewayNames(l []*v1alpha1.TopologyGateway) string {
 }
 
 // budgetStatus reports the budget of a policy. With several gateways it is the one that uses most of it.
-func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.TopologyGateway, store *budgetStore) {
+func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.TopologyGateway, nobody string, store *budgetStore) {
 	st, b := &o.Status, t.budget()
 	condition := func(ok bool, reason, message string) {
 		setCondition(&st.Conditions, o.Generation, v1alpha1.ConditionBudgetEvaluated, ok, reason, message)
@@ -371,11 +381,11 @@ func budgetStatus(o *v1alpha1.TeamPolicy, t checkedTeam, users []*v1alpha1.Topol
 	case !*t.Spec.Enabled:
 		reason, message = "Disabled", "spec.enabled is false"
 	case t.Spec.Budget == nil || !t.Spec.Budget.Enabled:
-		reason, message = "BudgetDisabled", "spec.budget is not enabled: nothing limits the spending"
+		reason, message = "BudgetDisabled", "spec.budget is not enabled"
 	case len(users) == 0:
-		reason, message = "NotSelected", "no TopologyGateway of the namespace selects this policy"
+		reason, message = "NotSelected", nobody
 	case len(enforcing) == 0:
-		reason, message = "GatewayBudgetsDisabled", "spec.budgets is not enabled on "+gatewayNames(users)+": nothing limits the spending"
+		reason, message = "GatewayBudgetsDisabled", "spec.budgets is not enabled on "+gatewayNames(users)
 	case b == nil:
 		condition(false, "InvalidSpec", "spec.budget is invalid: the last decision stays in force")
 		return

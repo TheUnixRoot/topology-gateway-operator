@@ -250,7 +250,7 @@ func TestStatusHasTheNumbersOfTheNewBudget(t *testing.T) {
 	}
 	report := func(want float64) {
 		t.Helper()
-		budgetStatus(o, checkTeam(o), []*v1alpha1.TopologyGateway{gw}, store)
+		budgetStatus(o, checkTeam(o), []*v1alpha1.TopologyGateway{gw}, "", store)
 		o.Status.ObservedGeneration = o.Generation
 		if o.Status.CurrentSpendUSD != want || o.Status.UtilizationPct != 10 {
 			t.Errorf("generation %d: %+v, want %v USD", o.Generation, o.Status, want)

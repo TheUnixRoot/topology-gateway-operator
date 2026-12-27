@@ -210,7 +210,7 @@ func namesModel(body map[string]any) bool {
 	}
 	plugins, _ := body["plugins"].([]any)
 	for _, x := range plugins {
-		if p, _ := x.(map[string]any); p["model"] != nil {
+		if p, _ := x.(map[string]any); hasModel(p) {
 			return true
 		}
 	}
@@ -231,8 +231,18 @@ func toolsNameModel(v any) bool {
 			return false
 		}
 		p, _ := tool["parameters"].(map[string]any)
-		return tool["model"] != nil || p["model"] != nil || toolsNameModel(tool["tools"]) // of a namespace
+		return hasModel(tool) || hasModel(p) || toolsNameModel(tool["tools"]) // of a namespace
 	})
+}
+
+// hasModel looks for "model" and "models", also at the end of a longer name such as "analysis_models".
+func hasModel(m map[string]any) bool {
+	for k, v := range m {
+		if k = strings.TrimSuffix(k, "s"); v != nil && (k == "model" || strings.HasSuffix(k, "_model")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *turn) maxCost() float64 {

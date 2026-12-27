@@ -15,12 +15,13 @@ info:
 
     Bodies must be uncompressed JSON of at most 32 MiB and 1,000,000 values: what cannot be inspected is refused. A gateway that is
     busy with large bodies answers 503 (`gateway_busy`). A client that stops reading an answer is disconnected, after 30 seconds in a
-    stream and 2 minutes otherwise. Client headers are never forwarded to a backend; the token of `X-Upstream-Authorization` only
-    reaches backends with `passthrough` authentication, and only one provider: the scheme and host of the first of them by priority.
-    Passthrough backends elsewhere are never called for a client.
+    stream and 2 minutes otherwise. Client headers are not forwarded to a backend, with two exceptions. `anthropic-version` and
+    `anthropic-beta` of `/v1/messages` reach Anthropic backends. The credential of the client (`X-Upstream-Authorization`, and without
+    gateway authentication also `Authorization` or `x-api-key`) only reaches backends with `passthrough` authentication, and only one
+    provider: the scheme and host of the first of them by priority. Passthrough backends elsewhere are never called for a client.
 
-    Every error uses the envelope of the `Error` schema. An error found after a stream started travels as its last event, because
-    the status 200 is already on the wire.
+    Every error uses the envelope of the `Error` schema, those of `/v1/messages` the one of `AnthropicError`. An error found after a
+    stream started travels as its last event, because the status 200 is already on the wire.
     An error that a backend reports with a status 200 instead of an answer is handled like the HTTP error it describes.
   license:
     name: MIT
@@ -264,7 +265,8 @@ paths:
         The Messages API of Anthropic, as Claude Code speaks it, streaming included. The request goes through the same guards and the same
         routing as a chat completion. Backends with `protocol: anthropic` get it as it is; for the others it is translated to chat
         completions and the answer back. Errors have the format of that API. The credential may also travel in `x-api-key`.
-        `anthropic-version` and `anthropic-beta` are the only client headers that reach a backend, and only an Anthropic one.
+        `anthropic-version` and `anthropic-beta` reach a backend, but only an Anthropic one. No other header does, except the credential for
+        a backend with `passthrough` authentication.
       security: &anthropicSecurity
         - gatewayKey: []
         - anthropicKey: []
@@ -695,7 +697,9 @@ paths:
       operationId: getMetrics
       tags: [Admin]
       summary: Prometheus metrics
-      description: Series start with `topology_gateway_`. Labels are names of the configuration and enums, never data of a request.
+      description: |
+        Series start with `topology_gateway_`. Labels are names of the configuration and enums. Only with `metrics.includeUserLabel`
+        the cost has a label with the name of the user.
       security: []
       responses:
         '200':
@@ -945,8 +949,8 @@ components:
       in: header
       description: |
         Isolates caches, conversation pins, loop counters and off-peak tasks. Only a keyed digest of it is kept. When gateway
-        authentication is required, the tenant is the bearer key together with this header, so it divides the holder of one key and
-        never reaches the data of another key. Without gateway authentication nobody verifies the header; when it is missing, the
+        authentication is required, the tenant is the API key, or the subject of the token, together with this header, so it divides one
+        caller and never reaches the data of another. Without gateway authentication nobody verifies the header; when it is missing, the
         `Authorization` header identifies the tenant.
       schema: {type: string}
       example: acme

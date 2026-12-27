@@ -44,7 +44,7 @@ V2 decisions:
 - The tool loop guard counts since the last call that was new. It compares no results: timings make equal ones differ.
 - In the agent APIs, everything that the guard does not know is read as data.
 - The Art. 9 lexicon keeps its strong terms. Words with a technical use pass only next to a technical word, in a compound, or in the name of
-  a mailbox. A given name of the embedded list with a verb is a personal context; other names are not.
+  a mailbox, and not in a statement about somebody. A phrase that V1 refused stays open: its technical uses are listed, not its endings. A given name of the embedded list with a verb is a personal context; other names are not.
 - Budgets go on while a configuration cannot be published: only the decisions change in the last good one.
 
 Adversarial round 1 (identity, privacy, budgets, CLI and API): 37 findings, 35 real, each fixed with a regression test. The other two were
@@ -53,6 +53,9 @@ an intended behaviour and a documented limit.
 Adversarial round 2 (the fixes of round 1, and the real clients: Codex 0.180.0, Claude Code 2.1.358, the Python SDKs openai 3.76.1 and
 anthropic 2.25.0, against mock providers): 24 findings, 23 real, each fixed with a regression test, but for one that is a documented limit
 (signed thinking that is redacted).
+
+Adversarial round 3 (only the fixes of round 2, and the documents): 13 findings, 12 real, all fixed. Six of them were statements about
+people that the Art. 9 fixes of round 2 had let through although V1 refused them.
 
 ## V1 (`v0.1.0`)
 

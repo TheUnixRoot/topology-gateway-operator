@@ -52,17 +52,22 @@ topology configure claude-code --write     # or codex, opencode, copilot-byok, c
 ```
 
 Claude Code speaks `POST /v1/messages` and Codex `POST /v1/responses`. Both pass through the same privacy pipeline as chat
-completions, and any chat backend can serve them:
+completions, and any backend with the capability `chat` can serve them:
 
 | Backend | `/v1/messages` | `/v1/responses` |
 |---|---|---|
 | `protocol: anthropic`, capability `messages` | as it is | |
-| `protocol: openai`, capability `responses` | translated to chat completions | as it is |
-| `protocol: openai`, capability `chat` or `messages` | translated to chat completions | translated to chat completions |
+| `protocol: openai`, capability `chat` | translated to chat completions | translated to chat completions |
+| `protocol: openai`, capability `messages` | translated to chat completions | |
+| `protocol: openai`, capability `responses` | | as it is |
 
-What only a provider can do does not work: responses that it stores (`previous_response_id`, `conversation`, `background`), files that
-it holds, and MCP servers that it calls. The gateway refuses these with `400` and says why. A translation leaves out what chat completions
-do not know, such as `top_k` and tools that the provider runs.
+An empty cell means that the capability alone does not serve that API. A backend can have several.
+
+Conversations that only a provider knows do not work: responses that it stores (`previous_response_id`, `conversation`, `background`),
+files that a message names instead of bringing them, and `mcp_servers` and `container` of `/v1/messages`. The gateway refuses these with
+`400` and says why. Tools that the provider runs, such as `web_search`, `file_search` and `mcp` of `/v1/responses`, reach a backend that
+speaks the API itself. The provider then calls the servers and reads the stored files that they name, and the gateway cannot inspect what
+they exchange. A translation leaves out these tools, and what else chat completions do not know, such as `top_k`.
 
 Agents send the thinking of the model back with each turn. An address, an IP or a number that the model itself wrote there is redacted
 like everything else, although the provider signed the text. A provider that checks the signature may then refuse the request. The ways
@@ -95,7 +100,7 @@ spec:
   other models, are removed. Inline requests of `/v1/batches` get the model of the chosen backend. A batch of an uploaded file is refused
   when the team has a tier limit below `xxl`, and every provider batch when it has `allowedDomains`; `/v1/batch/tasks` works with both.
 - A tool that runs at the provider with a model of its own, such as `tools[].model` of an image tool, gets `403 tier_not_allowed` when
-  the team has a tier limit: nobody knows the tier of that model. Tools of the client are not affected.
+  the team has a tier limit: nobody knows the tier of that model. Fields such as `analysis_models` count too. Tools of the client are not affected.
 - With `allowedEndpoints`, a batch of `/v1/batches` needs `batch` and also the endpoint of its requests, such as `chat`. A batch of an
   uploaded file has to name it in `endpoint`, and is refused without it.
 - Stored tasks follow the policy of the moment in which they run. When it was removed or renamed, the default policy takes them, and
@@ -141,9 +146,10 @@ What to know before you rely on it:
 - **Prometheus must scrape the pods**, those of the batch store included (port 9090 of both; the `ServiceMonitor` of the gateway covers
   them). When it has no data of a gateway, `onMetricsUnavailable` applies and the condition `BudgetEvaluated` says `NoData`. Only a new
   gateway gets ten minutes for its first scrape.
-- **Budgets outlive other mistakes.** A gateway with an invalid spec or a configuration that is too large keeps the last good one, and its
-  budgets go on in it. Only an error in `spec.budgets` or `teamPolicySelector` stops them: the last decisions stay in force, and the
-  status of the policies and the alert `TopologyGatewayBudgetsNotEvaluated` say so.
+- **Budgets outlive other mistakes.** A gateway with an invalid spec, a configuration that is too large or a `Secret` that cannot be read
+  keeps the last good one, and its budgets go on in it. Only an error in `spec.budgets` or `teamPolicySelector` stops them: the last decisions stay in force, and the
+  status of the policies and the alert `TopologyGatewayBudgetsNotEvaluated` say so. A policy that you add, rename or remove, and a budget
+  that you turn off, waits until the gateway can publish again: until then the pods keep the old team with its last decision.
 - **Prometheus needs persistent storage.** One that starts empty reports 0 as soon as it scrapes again, and every team is free.
 - Calls without a usage report are charged by an estimate, those that the client abandoned or that timed out included.
 - Use one Prometheus, or an endpoint that removes the duplicates of a highly available pair: otherwise everything counts twice.

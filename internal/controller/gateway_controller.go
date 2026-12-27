@@ -199,27 +199,26 @@ func (g *gatewayRun) notPublished() {
 
 func (g *gatewayRun) converge(ctx context.Context) error {
 	gw, st := g.gw, g.st
-	if errs := validation.TopologyGateway(gw); len(errs) > 0 {
-		msg := errs.ToAggregate().Error()
-		var err error
-		if budgetsEnabled(gw) { // the pods go on spending
+	// kept reports why nothing can be published. The pods go on spending, so the last good configuration still gets the budgets.
+	kept := func(reason, msg string) (err error) {
+		if budgetsEnabled(gw) {
 			if err = g.keepConfig(ctx, &corev1.ConfigMap{ObjectMeta: meta(g.n.Config)}, true); errors.Is(err, errNotOwned) {
 				err = nil // whose objects these are only counts when the spec can be applied
 			}
 		}
-		g.condition(v1alpha1.ConditionReady, false, "InvalidSpec", msg)
 		if len(g.issues) > 0 {
 			msg += "; " + joinIssues(g.issues)
 		}
-		g.condition(v1alpha1.ConditionDegraded, true, "InvalidSpec", "the last good state is kept: "+msg)
+		g.condition(v1alpha1.ConditionDegraded, true, reason, "the last good state is kept: "+msg)
 		g.notPublished()
 		return err
 	}
-	unread := func(err error) error {
-		g.condition(v1alpha1.ConditionDegraded, true, "ReadError", "the last good state is kept: "+err.Error())
-		g.notPublished()
-		return err
+	if errs := validation.TopologyGateway(gw); len(errs) > 0 {
+		msg := errs.ToAggregate().Error()
+		g.condition(v1alpha1.ConditionReady, false, "InvalidSpec", msg)
+		return kept("InvalidSpec", msg)
 	}
+	unread := func(err error) error { return errors.Join(err, kept("ReadError", err.Error())) }
 	in, err := g.r.gather(ctx, gw)
 	if err != nil {
 		return unread(err)

@@ -35,18 +35,21 @@ type ruleSet struct {
 	TopicBreaks     []string            `json:"topic_breaks"`
 	BlockThreshold  float64             `json:"block_threshold"`
 	Technical       []struct {
-		Terms      []string `json:"terms"`
-		Words      []string `json:"words"`
-		FillBefore []string `json:"fill_before"`
-		Fill       []string `json:"fill"`
-		Compound   bool     `json:"compound"`
-		Code       bool     `json:"code"`
+		Terms       []string `json:"terms"`
+		Words       []string `json:"words"`
+		FillBefore  []string `json:"fill_before"`
+		Fill        []string `json:"fill"`
+		Compound    bool     `json:"compound"`
+		NotCompound []string `json:"not_compound"`
+		Code        bool     `json:"code"`
 	} `json:"technical"`
-	Roles       []string `json:"roles"`
-	Names       []string `json:"names"`
-	MailHeaders []string `json:"mail_headers"`
-	NameVerbs   []string `json:"name_verbs"`
-	Saints      []string `json:"saints"`
+	Roles        []string `json:"roles"`
+	Prepositions []string `json:"prepositions"`
+	Owns         []string `json:"owns"`
+	Names        []string `json:"names"`
+	MailHeaders  []string `json:"mail_headers"`
+	NameVerbs    []string `json:"name_verbs"`
+	Saints       []string `json:"saints"`
 }
 
 // embeddedRules is read-only once parsed; every engine builds its own lexicon from it.
@@ -64,7 +67,7 @@ const flagThreshold = 0.4
 const (
 	maxTermWords = 8
 	maxTermRunes = 128
-	maxFill      = 4                          // words from a term to the one that makes it technical
+	maxFill      = 5                          // words from a term to the one that makes it technical
 	maxWord      = maxTermRunes * utf8.UTFMax // bytes; a longer word is in no lexicon
 )
 
@@ -91,11 +94,12 @@ type term struct {
 type technical struct {
 	words            map[int32]bool
 	fillBefore, fill map[int32]bool // may lie between the term and one of the words
+	notCompound      map[int32]bool // "ex-agnostic" is about a person
 	compound, code   bool
 }
 
 // class is what else a word can be, a set of bits.
-type class uint8
+type class uint16
 
 const (
 	breaksNext class = 1 << iota
@@ -106,6 +110,8 @@ const (
 	role
 	nameTerm  // a strong term that is also a name of people
 	startTerm // some term begins with it
+	preposition
+	owns // "I have non-binary files" is about the files
 )
 
 // lexicon is a trie over word ids: a lookup costs one step per word however many terms share a prefix.
@@ -124,7 +130,7 @@ func newLexicon(cats []string) (*lexicon, error) {
 		return nil, err
 	}
 	l := &lexicon{rules: r, cats: cats, vocab: map[string]int32{}, edges: map[uint64]int32{}, terms: make([][]term, 1), classes: make([]class, 1)}
-	for c, words := range map[class][]string{breaksNext: r.MarkerBreakNext, breaksTopic: r.TopicBreaks, givenName: {givenNames}, nameVerb: r.NameVerbs, saint: r.Saints, role: r.Roles, nameTerm: r.Names} {
+	for c, words := range map[class][]string{breaksNext: r.MarkerBreakNext, breaksTopic: r.TopicBreaks, givenName: {givenNames}, nameVerb: r.NameVerbs, saint: r.Saints, role: r.Roles, nameTerm: r.Names, preposition: r.Prepositions, owns: r.Owns} {
 		for _, w := range words {
 			tokenize(w, func(w []byte, _, _ int) { l.classes[l.id(string(w))] |= c })
 		}
@@ -177,7 +183,7 @@ func (l *lexicon) technicals() map[string]*technical {
 	}
 	out := map[string]*technical{}
 	for _, r := range l.rules.Technical {
-		t := &technical{ids(r.Words), ids(r.FillBefore), ids(r.Fill), r.Compound, r.Code}
+		t := &technical{ids(r.Words), ids(r.FillBefore), ids(r.Fill), ids(r.NotCompound), r.Compound, r.Code}
 		for _, s := range r.Terms {
 			out[s] = t
 		}
@@ -281,12 +287,29 @@ type token struct {
 // Flags of a token, above the bytes of open and closing.
 const (
 	somebody uint32 = 1 << (16 + iota) // a given name with a capital letter
+	address                            // the word before it is an address: "ana@example.org is"
 	mailbox                            // part of the name or the address in "Christian Weber <christian@example.org>"
 )
 
 // open and closing are the first and the last byte between this word and the one before it, or 0 at the start of a text.
 func (t token) open() byte    { return byte(t.about) }
 func (t token) closing() byte { return byte(t.about >> 8) }
+
+// joined tells whether the word belongs to the same phrase as the one before it. A comma or a tab starts another column.
+func (s *scanner) joined(i int, t *technical) bool {
+	if i <= 0 || i >= len(s.toks) {
+		return false
+	}
+	switch p := &s.toks[i]; p.open() {
+	case ' ':
+		return p.start-s.toks[i-1].end == 1 || p.start-s.toks[i-1].end <= 3 && strings.IndexByte("'\"`*", p.closing()) >= 0 // to 'int'
+	case '-', '_':
+		return s.follows(i)
+	case '.', '(':
+		return t.code && s.follows(i)
+	}
+	return false
+}
 
 // follows tells whether only one character, and no line break, separates the word from the one before it.
 func (s *scanner) follows(i int) bool {
@@ -320,7 +343,7 @@ type scanner struct {
 	scored   int     // tokens before this one are only context
 	weak     []int32 // per category: first weak term seen in context
 	hits     []hit
-	marks    [2][]mark                               // personal, clinical
+	marks    [3][]mark                               // personal, clinical, and the personal ones that do not own a thing
 	named    []int                                   // the verb after a given name: "Marta tiene", "Ana López is"
 	match    func(cat int, sc float64, from, to int) // optional; called for every scored term
 }
@@ -372,6 +395,12 @@ func (l *lexicon) nameFlags(id int32, text string, start, end int, identity bool
 			f = somebody
 		}
 	}
+	if c&nameVerb != 0 && start > 0 && text[start-1] == ' ' {
+		w := text[max(0, start-256) : start-1]
+		if w = w[strings.LastIndexAny(w, " \t\n")+1:]; strings.IndexByte(w, '@') > 0 || strings.Contains(w, "[PII:EMAIL_") {
+			f |= address
+		}
+	}
 	if c&nameTerm != 0 && identity && l.inMailbox(text, start, end) {
 		f |= mailbox
 	}
@@ -384,7 +413,7 @@ func (s *scanner) finish() { s.score(len(s.toks)) }
 var (
 	nameAfterRE  = regexp.MustCompile(`^((?: (?:\p{Lu}\.|\p{Lu}[\p{L}'’-]+)){0,4})\\?"? ?(?:<|\\u003[cC]|&lt;)(?:[^<>\s@]{1,64}@|\[PII:EMAIL_)`)
 	nameBeforeRE = regexp.MustCompile(`(?:^|[^\p{L}.])(?:\p{Lu}\.|\p{Lu}[\p{L}'’-]+),? $`)
-	headerRE     = regexp.MustCompile(`(\p{L}+): *$`)
+	headerRE     = regexp.MustCompile(`(\p{L}+): *(?:(?:\p{Lu}\.|\p{Lu}[\p{L}'’-]+) ){0,3}$`)
 	addressRE    = regexp.MustCompile(`^[A-Za-z0-9._%+-]{0,64}@`)
 )
 
@@ -399,16 +428,19 @@ func (l *lexicon) inMailbox(text string, start, end int) bool {
 	if addressRE.MatchString(after) {
 		return true
 	}
+	if i := strings.IndexAny(after, `<\&`); i < 0 || strings.Count(after[:i], " ") > 5 {
+		return false // more words than nameAfterRE takes; it would find out slowly
+	}
 	m := nameAfterRE.FindStringSubmatch(after)
 	if r, _ := utf8.DecodeRuneInString(text[start:]); m == nil || !unicode.IsUpper(r) {
 		return false
 	}
 	before := text[max(0, start-48):start]
-	if m[1] != "" || nameBeforeRE.MatchString(before) {
-		return true
-	}
 	if h := headerRE.FindStringSubmatch(before); h != nil {
 		return slices.Contains(l.rules.MailHeaders, strings.ToLower(h[1]))
+	}
+	if m[1] != "" || nameBeforeRE.MatchString(before) {
+		return true
 	}
 	return start == 0 || text[start-1] == '\n' || strings.HasSuffix(before, ">, ")
 }
@@ -431,33 +463,63 @@ func (s *scanner) name(i int) {
 	}
 }
 
-// technical tells whether the term of a hit is used as developers do.
-func (s *scanner) technical(h hit) bool {
+// technical tells whether the term of a hit is used as developers do. When it is, sure tells that no person near it matters, because the
+// technical word is the subject: "the field belongs to the union".
+func (s *scanner) technical(h hit) (is, sure bool) {
 	t, end := h.tech, h.at+h.n
 	if t == nil {
-		return false
+		return false, false
 	}
-	if p := &s.toks[h.at]; t.compound && h.at > 0 && (p.open() == '-' && s.follows(h.at) || p.closing()&^1 == 0x90 && p.open() == 0xE2 && p.start-s.toks[h.at-1].end == 3) { // U+2010 and U+2011 are hyphens too
-		return true
+	if p := &s.toks[h.at]; t.compound && h.at > 0 && !t.notCompound[s.toks[h.at-1].id] && (p.open() == '-' && s.follows(h.at) || p.closing()&^1 == 0x90 && p.open() == 0xE2 && p.start-s.toks[h.at-1].end == 3) { // U+2010 and U+2011 are hyphens too
+		return true, false
 	}
-	for i := h.at; i > h.at-maxFill && s.follows(i); i-- {
+	for i := h.at; i > h.at-maxFill && s.joined(i, t); i-- {
 		id := s.toks[i-1].id
 		if t.words[id] {
-			return true
+			if h.kind != kSelf {
+				return true, false
+			}
+			return s.subject(i-1, t), true
 		}
 		if !t.fillBefore[id] {
 			break
 		}
 	}
-	for i := end; i < end+maxFill && s.follows(i); i++ {
+	for i := end; i < end+maxFill && s.joined(i, t); i++ {
 		switch id := s.toks[i].id; {
 		case t.words[id]:
-			return !s.follows(i+1) || !s.is(i+1, role) // "a non-binary data scientist"
+			return !s.joined(i+1, t) || !s.is(i+1, role), false // "a non-binary data scientist"
 		case !t.fill[id]:
-			return false
+			return false, false
 		}
 	}
-	return false
+	return false, false
+}
+
+// subject tells whether the technical word at i is what the sentence is about: "the field", "the type of the field", but not "the nurse
+// in the field".
+func (s *scanner) subject(i int, t *technical) bool {
+	for k := i; k > i-3 && s.joined(k, t); k-- {
+		if s.is(k-1, preposition) {
+			return s.joined(k-1, t) && t.words[s.toks[k-2].id]
+		}
+	}
+	return true
+}
+
+// person tells whether a technical use is part of a statement about somebody: "she is a non-binary operator". next is as in score.
+func (s *scanner) person(h hit, next [3]int, named int) bool {
+	after := h.kind != kSelf // these phrases have their subject in front
+	for k, win := range [...]int{1: s.lx.rules.WindowClinical, 2: s.lx.rules.WindowPersonal} {
+		ms := s.marks[k]
+		if !after {
+			ms = ms[:next[k]]
+		}
+		if k > 0 && s.near(ms, next[k], h.at, h.at+h.n, win) {
+			return true
+		}
+	}
+	return named > 0 && h.at-s.named[named-1] <= 2 && !s.is(s.named[named-1], owns)
 }
 
 // apart tells whether the identity in the text says nothing about a hit: it is in the name of a mailbox or in an identifier of code.
@@ -471,6 +533,7 @@ func (s *scanner) apart(h hit) bool {
 
 func (s *scanner) find() {
 	s.hits, s.marks[0], s.marks[1], s.named = s.hits[:0], s.marks[0][:0], s.marks[1][:0], s.named[:0]
+	s.marks[2] = s.marks[2][:0]
 	add := func(node int32, at, n int) {
 		for i := range s.lx.terms[node] {
 			t := &s.lx.terms[node][i]
@@ -478,6 +541,9 @@ func (s *scanner) find() {
 			case kPersonal, kClinical:
 				if at+n >= len(s.toks) || !s.is(at+n, breaksNext) {
 					s.marks[t.kind-kPersonal] = append(s.marks[t.kind-kPersonal], mark{at, at + n - 1})
+					if t.kind == kPersonal && !s.is(at+n-1, owns) {
+						s.marks[2] = append(s.marks[2], mark{at, at + n - 1})
+					}
 				}
 			default:
 				s.hits = append(s.hits, hit{t, at, n})
@@ -487,6 +553,9 @@ func (s *scanner) find() {
 	for i := range s.toks {
 		if s.toks[i].about&somebody != 0 {
 			s.name(i)
+		}
+		if s.toks[i].about&address != 0 && (i+1 == len(s.toks) || !s.is(i+1, breaksNext)) {
+			s.named = append(s.named, i)
 		}
 		if !s.is(i, startTerm) {
 			continue
@@ -537,21 +606,23 @@ func (s *scanner) near(ms []mark, i, at, end, win int) bool {
 func (s *scanner) score(upto int) {
 	s.find()
 	w := s.lx.rules.Weights
-	var next [2]int
+	var next [3]int
 	named := 0
 	for _, h := range s.hits {
 		if h.at < s.scored || h.at >= upto {
 			continue
 		}
 		sc := h.weight
-		if s.technical(h) {
+		for k := range next {
+			for next[k] < len(s.marks[k]) && s.marks[k][next[k]].at < h.at {
+				next[k]++
+			}
+		}
+		for ; named < len(s.named) && s.named[named] < h.at; named++ {
+		}
+		if technical, sure := s.technical(h); technical && (sure || !s.person(h, next, named)) {
 			sc = w["strong_alone"]
 		} else if h.kind == kStrong || h.kind == kWeak {
-			for k := range next {
-				for next[k] < len(s.marks[k]) && s.marks[k][next[k]].at < h.at {
-					next[k]++
-				}
-			}
 			personal := s.near(s.marks[0], next[0], h.at, h.at+h.n, s.lx.rules.WindowPersonal)
 			clinical := s.near(s.marks[1], next[1], h.at, h.at+h.n, s.lx.rules.WindowClinical)
 			if h.kind == kStrong {
@@ -561,8 +632,6 @@ func (s *scanner) score(upto int) {
 				}
 				if s.identity && !s.apart(h) {
 					sc = math.Max(sc, w["strong_pii"])
-				}
-				for ; named < len(s.named) && s.named[named] < h.at; named++ {
 				}
 				if named > 0 { // a name is weaker context than "my son": it only counts for strong terms that follow it
 					p := s.named[named-1]
