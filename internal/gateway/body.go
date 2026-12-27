@@ -45,6 +45,7 @@ type meteredBody struct {
 	held         int64 // taken from bodies
 	cost         int64 // of the work
 	working      bool  // cost is taken from work
+	translated   bool  // the request is also worked on as chat completions
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
@@ -107,9 +108,23 @@ func (b *meteredBody) untilSent(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GetConn: func(string) { b.endWork() }})
 }
 
+// dropBody reads the rest of the body of a refused request without keeping it. net/http would close the connection after 256 KiB, and
+// a client that is still sending would see that instead of the answer. The read deadline of recovered or readBody applies.
+func dropBody(r *http.Request) {
+	if r.ContentLength > maxRequestBytes {
+		return
+	}
+	var body io.Reader = r.Body
+	if b, ok := r.Body.(*meteredBody); ok {
+		body = b.ReadCloser
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxRequestBytes))
+}
+
 // metered runs h with a request whose body counts for the budgets.
 func (s *Server) metered(w http.ResponseWriter, r *http.Request, h http.HandlerFunc) {
-	b := &meteredBody{ReadCloser: r.Body, ctx: r.Context(), bodies: s.bodies, work: s.work}
+	b := &meteredBody{ReadCloser: r.Body, ctx: r.Context(), bodies: s.bodies, work: s.work,
+		translated: r.URL.Path == "/v1/responses" || r.URL.Path == messagesPath}
 	defer func() { b.endWork(); b.keep(0) }()
 	r = r.WithContext(r.Context())
 	r.Body = b
@@ -151,8 +166,7 @@ func readBody(w http.ResponseWriter, r *http.Request) (map[string]any, *oai.Erro
 		case errors.As(err, &big):
 			return nil, bad(http.StatusRequestEntityTooLarge, "request_too_large", "The request body is over 32 MiB.")
 		case errors.Is(err, errBusy):
-			// The rest is read and dropped: net/http would close the connection, and the client would see that instead of the answer.
-			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body.(*meteredBody).ReadCloser, maxRequestBytes))
+			dropBody(r)
 			return nil, gatewayBusy()
 		}
 		return nil, bad(http.StatusBadRequest, "unreadable_body", "The request body could not be read.")
@@ -163,7 +177,11 @@ func readBody(w http.ResponseWriter, r *http.Request) (map[string]any, *oai.Erro
 		return nil, bad(http.StatusRequestEntityTooLarge, "request_too_large", "The request body holds more than 1,000,000 JSON values.")
 	}
 	if b, ok := r.Body.(*meteredBody); ok {
-		b.cost = min(b.size*textWork+int64(values+2*embedded)*valueMemory, maxWork)
+		b.cost = b.size*textWork + int64(values+2*embedded)*valueMemory
+		if b.translated {
+			b.cost += b.size*2 + int64(values+2*embedded)*valueMemory // tool arguments are text there; the other texts are shared
+		}
+		b.cost = min(b.cost, maxWork)
 		if !b.hold(int64(values)*valueMemory) || !b.startWork() {
 			return nil, gatewayBusy()
 		}

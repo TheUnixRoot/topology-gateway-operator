@@ -51,6 +51,7 @@ type Stream struct {
 
 	auth string // Authorization value sent, to keep it out of the error events
 	mode string // how the backend authenticates
+	wire string // config.Dialect*
 
 	finished atomic.Bool // every choice has a finish_reason
 	once     sync.Once
@@ -83,7 +84,7 @@ func (s *Stream) Next() ([]byte, error) {
 			return nil, s.err
 		}
 	}
-	status, leak := embeddedError(data), leaks(data, s.auth, config.CapChat) // only chat is streamed
+	status, leak := eventError(data, s.wire), leaks(data, s.auth, or(s.wire, config.CapChat)) // only chat and the dialects are streamed
 	if status == 0 && !leak {
 		s.note(data)
 		return data, nil
@@ -99,6 +100,9 @@ func (s *Stream) Next() ([]byte, error) {
 	s.release(v, false)
 	return data, nil
 }
+
+// Failed tells that the event returned last is an error of the backend.
+func (s *Stream) Failed() bool { return s.err == ErrBackend }
 
 // end classifies the end of the stream and releases it.
 func (s *Stream) end() error {
@@ -147,6 +151,14 @@ func (s *Stream) Close() error {
 
 // note remembers which choices have finished.
 func (s *Stream) note(data []byte) {
+	if s.wire != config.DialectChat {
+		// These formats have a last event instead of [DONE]. Some servers keep the connection open after it.
+		if t := eventType(data); t == "response.completed" || t == "response.incomplete" || t == "message_stop" {
+			s.done = true
+			s.finished.Store(true)
+		}
+		return
+	}
 	var e struct {
 		Choices []struct {
 			Index  int     `json:"index"`
@@ -245,6 +257,65 @@ func (s *Stream) readLine() ([]byte, error) {
 	}
 }
 
+func eventType(data []byte) string {
+	var e struct{ Type string }
+	_ = json.Unmarshal(data, &e)
+	return e.Type
+}
+
+// eventError is embeddedError for an event of any wire format. The Responses API has two more forms: an event that is the error
+// itself, and a final response that holds it.
+func eventError(data []byte, wire string) int {
+	status := embeddedError(data)
+	if status != 0 || wire != config.DialectResponses {
+		return status
+	}
+	var e struct {
+		Type     string
+		Response struct{ Error json.RawMessage }
+	}
+	if json.Unmarshal(data, &e) != nil || (e.Type != "error" && e.Type != "response.failed") {
+		return 0
+	}
+	if inner := e.Response.Error; len(inner) > 0 {
+		data = inner
+	}
+	if status = embeddedError(oai.Encode(map[string]any{"error": json.RawMessage(data)})); status == 0 {
+		status = 502
+	}
+	return status
+}
+
+// ErrorOf reads the error in an event that Failed reports, for clients that get it in another format.
+func ErrorOf(data []byte) *oai.Error {
+	e := &oai.Error{Status: 502, Type: "upstream_error", Code: "upstream_failed", Message: "The backend reported an error."}
+	type body struct {
+		Message string
+		Error   json.RawMessage
+	}
+	var b struct {
+		body
+		Response body
+	}
+	if json.Unmarshal(data, &b) != nil {
+		return e
+	}
+	msg := b.Message
+	for _, raw := range []json.RawMessage{b.Response.Error, b.Error} {
+		var in body
+		var text string
+		if json.Unmarshal(raw, &in) == nil && in.Message != "" {
+			msg = in.Message
+		} else if json.Unmarshal(raw, &text) == nil && text != "" {
+			msg = text
+		}
+	}
+	if msg = strings.TrimSpace(msg); msg != "" && len(msg) <= 1024 {
+		e.Message = msg
+	}
+	return e
+}
+
 // errorNames are the codes and types without a number that decide more than "the backend failed": who is to blame, and whether
 // another backend may do better.
 var errorNames = map[string]int{
@@ -252,6 +323,7 @@ var errorNames = map[string]int{
 	"authentication_error": 401, "invalid_api_key": 401, "billing_error": 402, "permission_error": 403,
 	"model_not_found": 404, "not_found_error": 404, "request_too_large": 413,
 	"rate_limit_error": 429, "rate_limit_exceeded": 429, "insufficient_quota": 429,
+	"api_error": 500, "overloaded_error": 529,
 }
 
 // embeddedError returns the HTTP status that fits an error sent as an event of a stream or as a JSON 200, or 0 when there is no

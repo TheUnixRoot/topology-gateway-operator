@@ -55,6 +55,7 @@ type Client struct {
 // Requirement says which backends may serve a call and in which order they are preferred.
 type Requirement struct {
 	Capability string
+	Dialect    string // config.DialectResponses, config.DialectMessages, or "" for every other endpoint
 	Tier       string // "" = no preference
 	LocalOnly  bool
 	LoRA       string                     // adapter name, or ""
@@ -74,6 +75,9 @@ type Call struct {
 	Build      func(b *config.Backend, model string) (map[string]any, error)
 	Stream     bool
 	ClientAuth string // Authorization value for passthrough backends
+	ClientKey  string // x-api-key value for them, when the client has no Authorization
+	// Version and Beta are the anthropic-version and anthropic-beta headers for native Anthropic backends. The caller checked them.
+	Version, Beta string
 }
 
 // Attempt is one try against one backend.
@@ -96,6 +100,7 @@ type Result struct {
 	LoRAFallback bool
 	Attempts     []Attempt
 	Model        string
+	Wire         string // the format of the answer, as config.Backend.Wire returns it
 }
 
 // BackendStatus for the admin API and the readiness probe.
@@ -150,12 +155,12 @@ func (c *Client) Candidates(r Requirement) []*config.Backend {
 	for i := range c.cfg.Backends {
 		b := &c.cfg.Backends[i]
 		home := lora != nil && lora.Backend == b.Name
-		if !b.Has(r.Capability) || (r.LocalOnly && !b.Local) || !batchMode(b, r.BatchMode) || !c.credentialReady(b) ||
+		if _, ok := b.Wire(r.Dialect, r.Capability); !ok || (r.LocalOnly && !b.Local) || !batchMode(b, r.BatchMode) || !c.credentialReady(b) ||
 			(lora != nil && !home && lora.Fallback == "fail") || (r.Allow != nil && !r.Allow(b)) {
 			continue
 		}
 		preferred := r.Prefer == nil || r.Prefer(b)
-		pinned := r.PinModel != "" && b.Model(r.Capability) == r.PinModel
+		pinned := r.PinModel != "" && b.ModelFor(r.Dialect, r.Capability) == r.PinModel
 		l = append(l, ranked{b, [5]int{btoi(!preferred), btoi(!pinned), tierDistance(r.Tier, b.Tier), btoi(!home), b.Priority}})
 	}
 	slices.SortStableFunc(l, func(x, y ranked) int {
@@ -239,7 +244,7 @@ func (c *Client) Do(ctx context.Context, call Call) (*Result, error) {
 			if rep == nil {
 				break
 			}
-			res.Backend, res.Model, res.LoRAFallback = b, x.model, r.LoRA != "" && adapter == nil
+			res.Backend, res.Model, res.LoRAFallback, res.Wire = b, x.model, r.LoRA != "" && adapter == nil, x.wire
 			res.Status, res.Header, res.Body, res.Stream = rep.status, rep.header, rep.body, rep.stream
 			return res, nil
 		}
@@ -286,6 +291,9 @@ func errCanceled(ctx context.Context) *oai.Error {
 	return &oai.Error{Status: 499, Type: "invalid_request_error", Code: "client_closed_request", Message: "the client closed the request"}
 }
 
+// kind tells answerIn what an answer looks like.
+func (x *exchange) kind() string { return or(x.wire, x.capability) }
+
 // exchange is one HTTP request, ready to be sent.
 type exchange struct {
 	b          *config.Backend
@@ -296,13 +304,18 @@ type exchange struct {
 	body       []byte // nil = no body
 	stream     bool
 	auth       string // Authorization value, "" = none
+	apiKey     bool   // auth goes into x-api-key, without its scheme
+	wire       string // config.Dialect*
+	version    string // anthropic-version
+	beta       string // anthropic-beta
 	loraHeader string
 	loraName   string
 }
 
 func (c *Client) prepare(call Call, b *config.Backend, lora *config.LoRA) (exchange, error) {
 	r := call.Requirement
-	x := exchange{b: b, capability: r.Capability, method: call.Method, stream: call.Stream, model: b.Model(r.Capability)}
+	x := exchange{b: b, capability: r.Capability, method: call.Method, stream: call.Stream, model: b.ModelFor(r.Dialect, r.Capability)}
+	x.wire, _ = b.Wire(r.Dialect, r.Capability)
 	if x.method == "" {
 		x.method = http.MethodPost
 	}
@@ -318,7 +331,7 @@ func (c *Client) prepare(call Call, b *config.Backend, lora *config.LoRA) (excha
 	}
 	path := call.Path
 	if path == "" {
-		path = defaultPath(b, r)
+		path = defaultPath(b, r, x.wire)
 	}
 	var err error
 	if x.url, err = joinURL(b.BaseURL, path); err != nil {
@@ -327,11 +340,17 @@ func (c *Client) prepare(call Call, b *config.Backend, lora *config.LoRA) (excha
 	switch b.Auth {
 	case config.AuthSecret:
 		x.auth = "Bearer " + c.tokens[b.Name]
+		x.apiKey = b.Protocol == config.ProtocolAnthropic
 	case config.AuthPassthrough:
-		if !validHeaderValue(call.ClientAuth) {
+		if !validHeaderValue(call.ClientAuth) || !validHeaderValue(call.ClientKey) {
 			return x, &oai.Error{Status: 400, Type: "invalid_request_error", Code: "invalid_request", Message: "malformed Authorization header"}
 		}
-		x.auth = call.ClientAuth
+		if x.auth = call.ClientAuth; x.auth == "" && call.ClientKey != "" {
+			x.auth, x.apiKey = "Bearer "+call.ClientKey, b.Protocol == config.ProtocolAnthropic
+		}
+	}
+	if b.Protocol == config.ProtocolAnthropic {
+		x.version, x.beta = or(call.Version, anthropicVersion), call.Beta
 	}
 	if call.Build == nil {
 		return x, nil
@@ -366,7 +385,16 @@ func or(v, def string) string {
 	return v
 }
 
-func defaultPath(b *config.Backend, r Requirement) string {
+// anthropicVersion is sent when the client names none. The API requires the header.
+const anthropicVersion = "2023-06-01"
+
+func defaultPath(b *config.Backend, r Requirement, wire string) string {
+	switch wire {
+	case config.DialectResponses:
+		return "/responses"
+	case config.DialectMessages:
+		return "/messages"
+	}
 	if r.BatchMode == config.BatchProvider || r.Capability == config.CapBatch {
 		return or(b.Batch.ProviderEndpoint, "/batches")
 	}
@@ -493,8 +521,19 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Del("Authorization")
-	if x.auth != "" {
+	req.Header.Del("X-Api-Key")
+	switch {
+	case x.auth == "":
+	case x.apiKey:
+		req.Header.Set("X-Api-Key", credential(x.auth))
+	default:
 		req.Header.Set("Authorization", x.auth)
+	}
+	if x.version != "" {
+		req.Header.Set("Anthropic-Version", x.version)
+	}
+	if x.beta != "" {
+		req.Header.Set("Anthropic-Beta", x.beta)
 	}
 	resp, err := c.pool.http.Do(req)
 	if err != nil {
@@ -518,11 +557,11 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 		if err != nil {
 			return nil, broken(d, err, at)
 		}
-		if status := onlyError(raw, x.capability); status != 0 {
+		if status := onlyError(raw, x.kind()); status != 0 {
 			at.Status = status
 			return refused(x, status, resp.Header, raw, at)
 		}
-		if tooLarge || !isObject(raw) || leaks(raw, x.auth, x.capability) {
+		if tooLarge || !isObject(raw) || leaks(raw, x.auth, x.kind()) {
 			at.Outcome = OutcomeInvalidResponse
 			return nil, neutral
 		}
@@ -542,14 +581,14 @@ func (c *Client) send(parent context.Context, x exchange, at *Attempt) (*reply, 
 		at.Outcome = OutcomeInvalidResponse
 		return nil, failure
 	}
-	if status := embeddedError(first); status != 0 {
+	if status := eventError(first, x.wire); status != 0 {
 		at.Status = status
 		return refused(x, status, resp.Header, first, at)
 	}
 	if !d.timer.Stop() { // expired in this very moment
 		return nil, broken(d, errTimeout, at)
 	}
-	s.first, s.auth, s.mode = first, x.auth, x.b.Auth
+	s.first, s.auth, s.mode, s.wire = first, x.auth, x.b.Auth, x.wire
 	keep = true
 	at.Outcome = OutcomeOK
 	return &reply{status: resp.StatusCode, header: resp.Header, stream: s}, neutral
@@ -632,10 +671,21 @@ func leaks(raw []byte, auth, capability string) bool {
 	return slices.ContainsFunc(choices, func(c struct{ Error json.RawMessage }) bool { return !empty(c.Error) })
 }
 
-// answerIn returns the field that makes a document an answer, or nil.
+// messageEvents of the Anthropic API that carry an answer.
+var messageEvents = []string{`"message_start"`, `"content_block_start"`, `"content_block_delta"`, `"content_block_stop"`, `"message_delta"`, `"message_stop"`, `"ping"`}
+
+// answerIn returns the field that makes a document an answer, or nil. The capability is the wire format for the dialects.
 func answerIn(m map[string]json.RawMessage, capability string) json.RawMessage {
 	v := m["choices"]
 	switch capability {
+	case config.DialectResponses, config.DialectMessages:
+		if t := string(m["type"]); capability == config.DialectResponses && strings.HasPrefix(t, `"response.`) ||
+			capability == config.DialectMessages && slices.Contains(messageEvents, t) {
+			return m["type"] // an event of a stream
+		}
+		if v = m["output"]; capability == config.DialectMessages {
+			v = m["content"]
+		}
 	case config.CapDecision:
 		v = m["answers"]
 	case config.CapDiffusion, config.CapEmbeddings:

@@ -85,9 +85,12 @@ func (t *turn) publicBatch(batch map[string]any, b *config.Backend) {
 }
 
 func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
-	t := s.newTurn(guard.EndpointBatches, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatches, config.CapBatch, true)
 	t.mode, t.batchMode = config.ModeBatch, config.BatchProvider
-	body, e := readBody(w, r)
+	var body map[string]any
+	if e == nil {
+		body, e = readBody(w, r)
+	}
 	if e != nil {
 		t.fail(w, e)
 		return
@@ -112,6 +115,9 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 	if e != nil {
 		t.fail(w, e)
 		return
+	}
+	if t.team != nil && res.Status < 400 { // the provider bills it later and never tells the gateway
+		s.metrics.CostUSD(t.cost(res.Backend), t.worstCase(res.Backend))
 	}
 	t.headers(w.Header(), res)
 	s.relayBatch(w, t, res)
@@ -146,8 +152,11 @@ func (t *turn) batchCall(ctx context.Context, b *config.Backend, method, path st
 
 // batchTurn prepares a call about one existing batch.
 func (s *Server) batchTurn(r *http.Request) (*turn, *config.Backend, string, *oai.Error) {
-	t := s.newTurn(guard.EndpointBatches, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatches, config.CapBatch, false)
 	t.mode, t.batchMode = config.ModeBatch, config.BatchProvider
+	if e != nil {
+		return t, nil, "", e
+	}
 	t.fromHTTP(r, nil)
 	name, id, ok := strings.Cut(r.PathValue("id"), idSep)
 	if ok && validBatchID(id) {
@@ -192,8 +201,12 @@ func (s *Server) batchAction(w http.ResponseWriter, r *http.Request, cancel bool
 
 // handleBatchList walks the providers one after another, in the order of their names. The cursor says where to go on.
 func (s *Server) handleBatchList(w http.ResponseWriter, r *http.Request) {
-	t := s.newTurn(guard.EndpointBatches, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatches, config.CapBatch, false)
 	t.mode, t.batchMode = config.ModeBatch, config.BatchProvider
+	if e != nil {
+		t.fail(w, e)
+		return
+	}
 	t.fromHTTP(r, nil)
 	bs, after := t.candidates(), ""
 	slices.SortFunc(bs, func(a, b *config.Backend) int { return strings.Compare(a.Name, b.Name) })
@@ -303,12 +316,15 @@ func validateFor(ep guard.Endpoint, body map[string]any) *oai.Error {
 }
 
 func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
-	t := s.newTurn(guard.EndpointBatchTask, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatchTask, config.CapBatch, true)
 	if t.sn.store == nil {
 		t.fail(w, errNoStore())
 		return
 	}
-	envelope, e := readBody(w, r)
+	var envelope map[string]any
+	if e == nil {
+		envelope, e = readBody(w, r)
+	}
 	if e != nil {
 		t.fail(w, e)
 		return
@@ -341,7 +357,10 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	priority, _ := oai.Int(envelope["priority"])
 	t.ep, t.capability = kind.ep, kind.capability
-	if e := validateFor(t.ep, body); e != nil {
+	if e = t.mayUse(t.ep); e == nil {
+		e = validateFor(t.ep, body)
+	}
+	if e != nil {
 		t.fail(w, e)
 		return
 	}
@@ -362,6 +381,10 @@ func errNoStore() *oai.Error {
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, t *turn, body map[string]any, priority int) {
 	t.mode, t.batchMode, t.ev.Endpoint = config.ModeBatch, config.BatchOffpeak, string(guard.EndpointBatchTask)
 	t.allow = offpeak
+	if e := t.mayUse(guard.EndpointBatchTask); e != nil { // a chat can ask for it in a header
+		t.fail(w, e)
+		return
+	}
 	if e := t.guardRequest(body, true); e != nil {
 		t.fail(w, e)
 		return
@@ -374,7 +397,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, t *turn, body m
 	payload := oai.Clone(t.insp.Redacted).(map[string]any)
 	delete(payload, "stream")
 	delete(payload, "stream_options")
-	task, err := t.sn.store.Enqueue(t.mem.untilSent(r.Context()), batch.Task{Tenant: t.tenant, Endpoint: string(t.ep), Payload: oai.Encode(payload), LocalOnly: t.localOnly, Priority: priority})
+	task, err := t.sn.store.Enqueue(t.mem.untilSent(r.Context()), batch.Task{Tenant: t.tenant, Team: t.ev.Team, Endpoint: string(t.ep), Payload: oai.Encode(payload), LocalOnly: t.localOnly, Priority: priority})
 	if err != nil {
 		t.fail(w, asError(err))
 		return

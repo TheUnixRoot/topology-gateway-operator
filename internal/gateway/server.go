@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/auth"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/batch"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/cards"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
@@ -76,6 +77,7 @@ type Server struct {
 	last     atomic.Pointer[reloadInfo]
 	draining atomic.Bool
 	warm     chan struct{}
+	verifier chan struct{} // the snapshot may have another one
 }
 
 type reloadInfo struct {
@@ -92,7 +94,8 @@ type snapshot struct {
 	router   *router.Router
 	cards    *cards.Engine
 	client   *upstream.Client
-	store    *batch.Client // nil when off-peak tasks are disabled
+	store    *batch.Client  // nil when off-peak tasks are disabled
+	verifier *auth.Verifier // nil without OIDC. It outlives the snapshot while its settings stay
 	adminKey string
 	loadedAt time.Time
 }
@@ -103,7 +106,7 @@ func New(o Options) (*Server, error) {
 		o.Logger = slog.Default()
 	}
 	s := &Server{opts: o, log: o.Logger, metrics: telemetry.NewMetrics(), bus: telemetry.NewBus(eventBuffer), routing: router.NewState(),
-		loops: guard.NewLoopState(), sticky: vsr.NewSticky(stickyEntries, stickyTTL), bodies: semaphore.NewWeighted(bodyBudget), work: semaphore.NewWeighted(workBudget), started: time.Now(), warm: make(chan struct{}, 1)}
+		loops: guard.NewLoopState(), sticky: vsr.NewSticky(stickyEntries, stickyTTL), bodies: semaphore.NewWeighted(bodyBudget), work: semaphore.NewWeighted(workBudget), started: time.Now(), warm: make(chan struct{}, 1), verifier: make(chan struct{}, 1)}
 	s.pool = upstream.NewPool(upstream.PoolOptions{Transport: o.Transport, OnBreaker: func(name, from, to string) {
 		s.metrics.BreakerState(name, to)
 		s.bus.Publish(telemetry.Event{Type: "breaker", Backend: name, From: from, To: to})
@@ -143,6 +146,7 @@ func (s *Server) Reload() (changed bool, err error) {
 		s.metrics.ConfigReload(false, "")
 		return false, err
 	}
+	s.publishTeams(sn.cfg) // before the first request that may add to them
 	s.snap.Store(sn)
 	s.metrics.ConfigReload(true, next.Hash)
 	names := make([]string, len(next.Config.Backends))
@@ -156,9 +160,11 @@ func (s *Server) Reload() (changed bool, err error) {
 	s.bus.Publish(telemetry.Event{Type: "reload", Status: http.StatusOK, Detail: next.Hash})
 	s.log.Info("configuration loaded", "hash", next.Hash, "backends", len(next.Config.Backends), "domains", len(next.Config.Domains),
 		"cards", len(next.Config.Cards), "missingSecrets", next.Missing)
-	select {
-	case s.warm <- struct{}{}:
-	default:
+	for _, c := range []chan struct{}{s.warm, s.verifier} {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
 	}
 	return true, nil
 }
@@ -181,6 +187,13 @@ func (s *Server) build(l *config.Loaded) (*snapshot, error) {
 	var emb router.Embedder
 	if b := cfg.EmbeddingBackend(); b != nil {
 		emb = sn.client.Embedder(b)
+	}
+	if o := cfg.Auth.OIDC; o != nil {
+		if cur := s.snap.Load(); cur != nil && cur.verifier != nil && reflect.DeepEqual(cur.cfg.Auth.OIDC, o) {
+			sn.verifier = cur.verifier
+		} else {
+			sn.verifier = auth.New(*o, auth.Options{Log: s.log})
+		}
 	}
 	sn.router = router.New(cfg, emb, s.routing, router.Options{Logger: s.log})
 	if cfg.Endpoints.Batch.Enabled && cfg.Endpoints.Batch.StoreURL != "" {
@@ -211,6 +224,30 @@ func (s *Server) Background(ctx context.Context, watchEvery time.Duration) {
 	wg.Wait()
 }
 
+// keysLoop keeps the keys of the identity provider fresh. Only the data plane needs them.
+func (s *Server) keysLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		v := s.snap.Load().verifier
+		vctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if v != nil {
+				v.Run(vctx)
+			}
+		}()
+		for changed := false; !changed && ctx.Err() == nil; {
+			select {
+			case <-ctx.Done():
+			case <-s.verifier:
+				changed = s.snap.Load().verifier != v
+			}
+		}
+		stop()
+		<-done
+	}
+}
+
 func (s *Server) warmLoop(ctx context.Context) {
 	t := time.NewTicker(warmRetryInterval)
 	defer t.Stop()
@@ -234,6 +271,7 @@ func (s *Server) Serve(ctx context.Context, data, admin net.Listener, watchEvery
 	bg, stop := context.WithCancel(context.Background())
 	defer stop()
 	go s.Background(bg, watchEvery)
+	go s.keysLoop(bg)
 	newServer := func(h http.Handler) *http.Server {
 		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10,
 			ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelDebug)}

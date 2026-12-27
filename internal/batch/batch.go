@@ -61,6 +61,7 @@ const (
 type Task struct {
 	ID       string `json:"id"`
 	Tenant   string `json:"tenant,omitempty"`
+	Team     string `json:"team,omitempty"` // that pays for it
 	Endpoint string `json:"endpoint"`
 	Status   string `json:"status"`
 	// Payload is the redacted request body. Only the executor sees it, no route returns it.

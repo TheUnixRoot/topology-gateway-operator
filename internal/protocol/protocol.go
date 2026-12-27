@@ -54,6 +54,12 @@ type Adapter interface {
 	Native(r *guard.Redactor) Relay
 }
 
+// Restorer is an Adapter of an API whose answers repeat parts of the request. Restore puts those of the client back, still redacted, into
+// a whole native answer, where the backend has the prompts and the cards of the gateway. Native does the same for streams.
+type Restorer interface {
+	Restore(answer map[string]any)
+}
+
 // Event is one server-sent event.
 type Event struct {
 	Name string // the "event:" line

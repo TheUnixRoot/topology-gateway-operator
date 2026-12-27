@@ -44,7 +44,7 @@ func (c *Client) Enqueue(ctx context.Context, t Task) (Task, error) {
 	if err := checkTask(t); err != nil {
 		return Task{}, err
 	}
-	body := oai.Encode(map[string]any{"endpoint": t.Endpoint, "payload": t.Payload, "localOnly": t.LocalOnly, "priority": t.Priority})
+	body := oai.Encode(map[string]any{"team": t.Team, "endpoint": t.Endpoint, "payload": t.Payload, "localOnly": t.LocalOnly, "priority": t.Priority})
 	if len(body) > MaxBody {
 		return Task{}, errTooLarge()
 	}

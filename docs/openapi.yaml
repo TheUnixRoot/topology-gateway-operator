@@ -100,6 +100,9 @@ paths:
             X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
             X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
             X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
           content:
             application/json:
               schema:
@@ -119,6 +122,7 @@ paths:
         '202': {$ref: '#/components/responses/TaskAccepted'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -157,11 +161,15 @@ paths:
             X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
             X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
             X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RoutingPreview'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -181,10 +189,192 @@ paths:
           description: The models.
           headers:
             X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ModelList'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /v1/responses:
+    post:
+      operationId: createResponse
+      tags: [Data plane]
+      summary: Create a response
+      description: |
+        The Responses API of OpenAI, as coding agents such as Codex CLI speak it, streaming included. The request goes through the same
+        guards and the same routing as a chat completion. Backends with the capability `responses` get it as it is; for the others it is
+        translated to chat completions and the answer back. The gateway keeps no conversations: `store` is off and
+        `previous_response_id` is refused, so clients send the whole input every time.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResponsesRequest'}
+            example: {model: topology-auto, instructions: Be brief., input: 'Why does this test fail?', stream: false}
+      responses:
+        '200':
+          description: The response, or its events.
+          headers:
+            X-Topology-Domain: {$ref: '#/components/headers/X-Topology-Domain'}
+            X-Topology-Subdomain: {$ref: '#/components/headers/X-Topology-Subdomain'}
+            X-Topology-Tier: {$ref: '#/components/headers/X-Topology-Tier'}
+            X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
+            X-Topology-LoRA: {$ref: '#/components/headers/X-Topology-LoRA'}
+            X-Topology-Cards: {$ref: '#/components/headers/X-Topology-Cards'}
+            X-Topology-Fallback: {$ref: '#/components/headers/X-Topology-Fallback'}
+            X-Topology-Routing-Mode: {$ref: '#/components/headers/X-Topology-Routing-Mode'}
+            X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+            X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResponsesAnswer'}
+            text/event-stream:
+              schema:
+                type: string
+                description: '`event:` and `data:` lines from `response.created` to `response.completed`, `response.incomplete` or `response.failed`.'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/EndpointDisabled'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/GuardLimit'}
+        '451': {$ref: '#/components/responses/Art9Blocked'}
+        '502': {$ref: '#/components/responses/UpstreamFailed'}
+        '503': {$ref: '#/components/responses/NoBackend'}
+        '504': {$ref: '#/components/responses/UpstreamTimeout'}
+
+  /v1/messages:
+    post:
+      operationId: createMessage
+      tags: [Data plane]
+      summary: Create a message
+      description: |
+        The Messages API of Anthropic, as Claude Code speaks it, streaming included. The request goes through the same guards and the same
+        routing as a chat completion. Backends with `protocol: anthropic` get it as it is; for the others it is translated to chat
+        completions and the answer back. Errors have the format of that API. The credential may also travel in `x-api-key`.
+        `anthropic-version` and `anthropic-beta` are the only client headers that reach a backend, and only an Anthropic one.
+      security: &anthropicSecurity
+        - gatewayKey: []
+        - anthropicKey: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/UpstreamAuthorization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MessagesRequest'}
+            example: {model: topology-auto, max_tokens: 1024, messages: [{role: user, content: 'Why does this test fail?'}]}
+      responses:
+        '200':
+          description: The message, or its events.
+          headers:
+            X-Topology-Domain: {$ref: '#/components/headers/X-Topology-Domain'}
+            X-Topology-Subdomain: {$ref: '#/components/headers/X-Topology-Subdomain'}
+            X-Topology-Tier: {$ref: '#/components/headers/X-Topology-Tier'}
+            X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
+            X-Topology-LoRA: {$ref: '#/components/headers/X-Topology-LoRA'}
+            X-Topology-Cards: {$ref: '#/components/headers/X-Topology-Cards'}
+            X-Topology-Fallback: {$ref: '#/components/headers/X-Topology-Fallback'}
+            X-Topology-Routing-Mode: {$ref: '#/components/headers/X-Topology-Routing-Mode'}
+            X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
+            X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
+            X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessagesAnswer'}
+            text/event-stream:
+              schema:
+                type: string
+                description: '`event:` and `data:` lines from `message_start` to `message_stop`, or `error`.'
+        '400': {$ref: '#/components/responses/AnthropicError'}
+        '401': {$ref: '#/components/responses/AnthropicUnauthorized'}
+        '403': {$ref: '#/components/responses/AnthropicError'}
+        '404': {$ref: '#/components/responses/AnthropicError'}
+        '413': {$ref: '#/components/responses/AnthropicError'}
+        '415': {$ref: '#/components/responses/AnthropicError'}
+        '429': {$ref: '#/components/responses/AnthropicError'}
+        '451': {$ref: '#/components/responses/AnthropicError'}
+        '502': {$ref: '#/components/responses/AnthropicError'}
+        '503': {$ref: '#/components/responses/AnthropicError'}
+        '504': {$ref: '#/components/responses/AnthropicError'}
+
+  /v1/messages/count_tokens:
+    post:
+      operationId: countMessageTokens
+      tags: [Data plane]
+      summary: Estimate the tokens of a message
+      description: A local estimate from the length of the texts. Nothing leaves the gateway and no budget is spent.
+      security: *anthropicSecurity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MessagesRequest'}
+            example: {model: topology-auto, messages: [{role: user, content: Hello}]}
+      responses:
+        '200':
+          description: The estimate.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [input_tokens]
+                properties:
+                  input_tokens: {type: integer, minimum: 0}
+        '400': {$ref: '#/components/responses/AnthropicError'}
+        '401': {$ref: '#/components/responses/AnthropicUnauthorized'}
+        '403': {$ref: '#/components/responses/AnthropicError'}
+        '404': {$ref: '#/components/responses/AnthropicError'}
+        '413': {$ref: '#/components/responses/AnthropicError'}
+        '415': {$ref: '#/components/responses/AnthropicError'}
+        '503': {$ref: '#/components/responses/AnthropicError'}
+
+  /.well-known/topology-auth:
+    get:
+      operationId: getAuthMetadata
+      tags: [Data plane]
+      summary: Where to sign in
+      description: Public settings for `topology login`. It needs no credential and exists only with OIDC authentication.
+      security: [{}]
+      responses:
+        '200':
+          description: The identity provider and the enabled endpoints.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [issuer, audience, endpoints]
+                properties:
+                  issuer: {type: string, format: uri}
+                  audience: {type: string}
+                  endpoints:
+                    type: object
+                    description: Path of every enabled endpoint.
+                    additionalProperties: {type: string}
+              example: {issuer: 'https://idp.example.com/realms/eng', audience: topology-gateway, endpoints: {chat: /v1/chat/completions, messages: /v1/messages, models: /v1/models}}
+        '404':
+          description: The gateway does not use OIDC (`oidc_disabled`).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
 
   /v1/systemone:
     post:
@@ -203,6 +393,7 @@ paths:
         '200': {$ref: '#/components/responses/Decision'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -226,6 +417,7 @@ paths:
         '200': {$ref: '#/components/responses/Decision'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -267,11 +459,15 @@ paths:
             X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
             X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
             X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ImageResponse'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -301,6 +497,7 @@ paths:
         '200': {$ref: '#/components/responses/Batch'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -323,10 +520,14 @@ paths:
           description: The batches.
           headers:
             X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+            X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+            X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+            X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/BatchPage'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
 
   /v1/batches/{id}:
@@ -341,6 +542,7 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Batch'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/BatchNotFound'}
         '502': {$ref: '#/components/responses/UpstreamFailed'}
         '503': {$ref: '#/components/responses/NoBackend'}
@@ -358,6 +560,7 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Batch'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/BatchNotFound'}
         '502': {$ref: '#/components/responses/UpstreamFailed'}
         '503': {$ref: '#/components/responses/NoBackend'}
@@ -389,6 +592,7 @@ paths:
         '202': {$ref: '#/components/responses/TaskAccepted'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '413': {$ref: '#/components/responses/RequestTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
@@ -412,6 +616,7 @@ paths:
               schema: {$ref: '#/components/schemas/TaskPage'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/EndpointDisabled'}
         '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
 
@@ -430,6 +635,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Task'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/TaskNotFound'}
         '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
     delete:
@@ -443,6 +649,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TaskDeleted'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/TaskNotFound'}
         '502': {$ref: '#/components/responses/BatchStoreUnavailable'}
 
@@ -618,6 +825,24 @@ paths:
               schema: {$ref: '#/components/schemas/BatchStats'}
         '401': {$ref: '#/components/responses/Unauthorized'}
 
+  /api/v1/teams:
+    servers: *admin
+    get:
+      operationId: listTeams
+      tags: [Admin]
+      summary: Team policies and their budgets
+      description: |
+        What the operator published in the configuration. The spend is the one of its last look at Prometheus, not a live counter.
+        Subjects may be personal data, so only their number is shown.
+      security: *adminSecurity
+      responses:
+        '200':
+          description: The teams, in the order in which they are matched.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TeamList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
   /api/v1/events/stream:
     servers: *admin
     get:
@@ -692,7 +917,14 @@ components:
     gatewayKey:
       type: http
       scheme: bearer
-      description: A key of the Secret named by `gatewayAuth.apiKeySecretRef`. Not needed when gateway authentication is disabled.
+      description: |
+        A key of the Secret named by `gatewayAuth.apiKeySecretRef` or, with OIDC, a JWT of the identity provider. Not needed when
+        gateway authentication is disabled.
+    anthropicKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: The same credential, in the header that clients of the Anthropic API use. Only for `/v1/messages` and `/v1/models`.
     adminKey:
       type: http
       scheme: bearer
@@ -801,6 +1033,16 @@ components:
       description: Hash of the active configuration. It matches `status.configHash` of the TopologyGateway once the replica reloaded.
       schema: {type: string}
       example: 9f86d081884c7d65
+    X-Topology-Team:
+      description: TeamPolicy that applies to the caller. Absent when there is none.
+      schema: {type: string}
+      example: platform-eng
+    X-Topology-Budget-State:
+      description: State of the budget of the team. Absent without a budget.
+      schema: {$ref: '#/components/schemas/BudgetState'}
+    X-Topology-Effective-Max-Tier:
+      description: Highest tier the caller gets now, from the policy of the team and its budget. Absent when nothing limits it.
+      schema: {$ref: '#/components/schemas/Tier'}
     Retry-After:
       description: Seconds to wait before trying again.
       schema: {type: integer, minimum: 1}
@@ -841,6 +1083,9 @@ components:
         X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
         X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/DecisionResponse'}
@@ -855,6 +1100,9 @@ components:
       headers:
         X-Topology-Backend: {$ref: '#/components/headers/X-Topology-Backend'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Batch'}
@@ -867,6 +1115,9 @@ components:
         X-Topology-PII-Redacted: {$ref: '#/components/headers/X-Topology-PII-Redacted'}
         X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Task'}
@@ -882,7 +1133,9 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
           example: {error: {message: The request body is not a valid JSON object., type: invalid_request_error, param: null, code: invalid_json}}
     Unauthorized:
-      description: The bearer key is missing or wrong (`unauthorized`).
+      description: |
+        The credential is missing or wrong (`unauthorized`). With OIDC `reason` says what is wrong with the token, such as `expired`,
+        `bad_audience` or `unknown_key`.
       headers:
         WWW-Authenticate:
           description: Always the Bearer scheme.
@@ -891,6 +1144,28 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
           example: {error: {message: Missing or invalid API key., type: authentication_error, param: null, code: unauthorized}}
+    Forbidden:
+      description: |
+        The TeamPolicy of the caller does not allow it: no policy applies (`team_required`), or the endpoint (`endpoint_not_allowed`), the
+        domain (`domain_not_allowed`) or every tier that could serve it (`tier_not_allowed`) is outside of what the team may use.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {message: 'Your team "contractors" may not use this endpoint.', type: permission_error, param: null, code: endpoint_not_allowed, team: contractors, endpoint: responses}}
+    AnthropicError:
+      description: The errors and codes of `/v1/chat/completions` for this status, in the format of the Anthropic API.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/AnthropicError'}
+    AnthropicUnauthorized:
+      description: The credential is missing or wrong.
+      headers:
+        WWW-Authenticate:
+          description: Always the Bearer scheme.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/AnthropicError'}
     EndpointDisabled:
       description: The endpoint is disabled on this gateway (`endpoint_disabled`).
       content:
@@ -924,12 +1199,16 @@ components:
     GuardLimit:
       description: |
         A limit of the guard policy: the conversation repeats a tool call (`tool_loop_detected`), the same request came too often
-        (`identical_request_loop`), or the worst-case cost is over the cap (`request_cost_exceeded`). A 429 of the backend is only
+        (`identical_request_loop`), the worst-case cost is over the cap (`request_cost_exceeded`), or the budget of the team is used up
+        (`budget_exceeded`, with `X-Should-Retry: false`). A 429 of the backend is only
         relayed when no other backend could answer.
       headers:
         Retry-After: {$ref: '#/components/headers/Retry-After'}
         X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -940,6 +1219,8 @@ components:
               value: {error: {message: The same request was sent 6 times within the window; the limit is 5., type: topology_policy_violation, param: null, code: identical_request_loop, rule: max_identical_requests, limit: 5, observed: 6, retry_after: 42}}
             cost:
               value: {error: {message: The worst-case cost of $1.2000 is over the limit of $1.0000 per request., type: topology_policy_violation, param: null, code: request_cost_exceeded, rule: max_req_cost_usd, limit_usd: 1, estimated_usd: 1.2}}
+            budget:
+              value: {error: {message: 'The budget of your team "platform-eng" for the last 30d is used up.', type: topology_policy_violation, param: null, code: budget_exceeded, team: platform-eng, window: 30d, limit_usd: 500, state: hard-blocked, reason: limit_reached}}
     Art9Blocked:
       description: |
         The request holds special-category personal data (GDPR Art. 9) and nothing was sent to a backend (`gdpr_art9_blocked`). When the
@@ -947,6 +1228,9 @@ components:
       headers:
         X-Topology-Guard-Action: {$ref: '#/components/headers/X-Topology-Guard-Action'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -955,6 +1239,9 @@ components:
       description: Every candidate failed (`upstream_failed`), or an adapter without fallback could not be used (`lora_adapter_unavailable`).
       headers:
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -970,6 +1257,9 @@ components:
       headers:
         Retry-After: {$ref: '#/components/headers/Retry-After'}
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -984,6 +1274,9 @@ components:
       description: The last candidate did not answer in time (`upstream_timeout`).
       headers:
         X-Topology-Config-Hash: {$ref: '#/components/headers/X-Topology-Config-Hash'}
+        X-Topology-Team: {$ref: '#/components/headers/X-Topology-Team'}
+        X-Topology-Budget-State: {$ref: '#/components/headers/X-Topology-Budget-State'}
+        X-Topology-Effective-Max-Tier: {$ref: '#/components/headers/X-Topology-Effective-Max-Tier'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
@@ -1022,14 +1315,15 @@ components:
                 |---|---|
                 | 400 | `invalid_json` and one code per invalid field |
                 | 401 | `unauthorized` |
+                | 403 | `team_required`, `endpoint_not_allowed`, `domain_not_allowed`, `tier_not_allowed` |
                 | 404 | `endpoint_disabled`, `task_not_found`, `batch_not_found`, `not_found` |
                 | 413 | `request_too_large` |
                 | 415 | `unsupported_encoding`, `unsupported_media_type` |
-                | 429 | `tool_loop_detected`, `identical_request_loop`, `request_cost_exceeded` |
+                | 429 | `tool_loop_detected`, `identical_request_loop`, `request_cost_exceeded`, `budget_exceeded` |
                 | 451 | `gdpr_art9_blocked` |
                 | 500 | `internal_error` |
                 | 502 | `upstream_failed`, `lora_adapter_unavailable`, `batch_store_unavailable` |
-                | 503 | `no_backend_available`, `backends_unavailable`, `gateway_busy`, `event_stream_unavailable` |
+                | 503 | `no_backend_available`, `backends_unavailable`, `gateway_busy`, `identity_provider_unavailable`, `event_stream_unavailable` |
                 | 504 | `upstream_timeout` |
               examples:
                 - invalid_json
@@ -1047,11 +1341,78 @@ components:
                 - upstream_timeout
                 - lora_adapter_unavailable
                 - endpoint_disabled
+                - endpoint_not_allowed
+                - budget_exceeded
                 - task_not_found
                 - batch_store_unavailable
             retry_after:
               type: integer
               description: Seconds to wait, also in the `Retry-After` header.
+
+    AnthropicError:
+      type: object
+      required: [type, error]
+      properties:
+        type: {type: string, const: error}
+        error:
+          type: object
+          description: The code and its details follow the two fields of the Anthropic API.
+          required: [type, message]
+          additionalProperties: true
+          properties:
+            type: {type: string, examples: [invalid_request_error, authentication_error, permission_error, rate_limit_error, api_error, overloaded_error]}
+            message: {type: string}
+    ResponsesRequest:
+      type: object
+      description: The usual fields of the Responses API. Others are passed to backends that speak it.
+      required: [input]
+      additionalProperties: true
+      properties:
+        model: {type: string}
+        instructions: {type: string}
+        input:
+          description: A text or a list of items, such as messages, function calls and their outputs.
+          oneOf:
+            - {type: string}
+            - {type: array, items: {type: object, additionalProperties: true}}
+        tools: {type: array, items: {type: object, additionalProperties: true}}
+        max_output_tokens: {type: integer, minimum: 1}
+        stream: {type: boolean}
+    ResponsesAnswer:
+      type: object
+      required: [id, object, status, output]
+      additionalProperties: true
+      properties:
+        id: {type: string}
+        object: {type: string, const: response}
+        status: {type: string, examples: [completed, incomplete]}
+        output: {type: array, items: {type: object, additionalProperties: true}}
+    MessagesRequest:
+      type: object
+      description: The usual fields of the Messages API. Others are passed to backends that speak it.
+      required: [messages]
+      additionalProperties: true
+      properties:
+        model: {type: string}
+        max_tokens: {type: integer, minimum: 1}
+        system:
+          oneOf:
+            - {type: string}
+            - {type: array, items: {type: object, additionalProperties: true}}
+        messages: {type: array, minItems: 1, items: {type: object, additionalProperties: true}}
+        tools: {type: array, items: {type: object, additionalProperties: true}}
+        stream: {type: boolean}
+    MessagesAnswer:
+      type: object
+      required: [id, type, role, content, stop_reason, usage]
+      additionalProperties: true
+      properties:
+        id: {type: string}
+        type: {type: string, const: message}
+        role: {type: string, const: assistant}
+        content: {type: array, items: {type: object, additionalProperties: true}}
+        stop_reason: {type: [string, 'null']}
+        usage: {type: object, additionalProperties: true}
 
     Tier:
       type: string
@@ -1200,7 +1561,7 @@ components:
         capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
     Capability:
       type: string
-      enum: [chat, vision, diffusion, embeddings, decision, batch]
+      enum: [chat, vision, diffusion, embeddings, decision, batch, responses, messages]
 
     DecisionRequest:
       type: object
@@ -1478,21 +1839,24 @@ components:
             centroidsTotal: {type: integer}
         endpoints:
           type: object
-          required: [chat, systemOne, images, batch, offpeak]
+          required: [chat, responses, messages, systemOne, images, batch, offpeak]
           properties:
             chat: {type: boolean}
+            responses: {type: boolean}
+            messages: {type: boolean}
             systemOne: {type: boolean}
             images: {type: boolean}
             batch: {type: boolean}
             offpeak: {type: boolean}
         counts:
           type: object
-          required: [backends, domains, cards, loras]
+          required: [backends, domains, cards, loras, teams]
           properties:
             backends: {type: integer}
             domains: {type: integer}
             cards: {type: integer}
             loras: {type: integer}
+            teams: {type: integer}
         cache:
           type: object
           description: Routing cache.
@@ -1535,13 +1899,14 @@ components:
           items: {$ref: '#/components/schemas/Backend'}
     Backend:
       type: object
-      required: [name, host, local, tier, priority, auth, capabilities, models, credentialReady, breaker, requests, failures, failoversFrom]
+      required: [name, host, local, tier, priority, protocol, auth, capabilities, models, credentialReady, breaker, requests, failures, failoversFrom]
       properties:
         name: {type: string}
         host: {type: string, description: Host and port of the base URL.}
         local: {type: boolean}
         tier: {$ref: '#/components/schemas/Tier'}
         priority: {type: integer}
+        protocol: {type: string, enum: [openai, anthropic], description: API that the backend speaks.}
         auth: {type: string, enum: [secret, passthrough, none]}
         capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
         models:
@@ -1553,6 +1918,8 @@ components:
             diffusion: {type: string}
             embeddings: {type: string}
             decision: {type: string}
+            responses: {type: string}
+            messages: {type: string}
         credentialReady:
           type: boolean
           description: |
@@ -1569,6 +1936,54 @@ components:
         requests: {type: integer, description: 'Calls to this backend, embeddings included.'}
         failures: {type: integer, description: 'Calls that failed, embeddings included.'}
         failoversFrom: {type: integer, description: Requests that left this backend for another one.}
+
+    BudgetState:
+      type: string
+      description: |
+        `normal`, `soft-degraded` (over the soft limit), `hard-blocked` (the limit is reached) or `metrics-unavailable` (Prometheus does not
+        answer and the policy says what happens then).
+      enum: [normal, soft-degraded, hard-blocked, metrics-unavailable]
+    TeamList:
+      type: object
+      required: [oidc, items]
+      properties:
+        oidc: {type: boolean, description: Whether callers are identified by tokens of an identity provider.}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Team'}
+    Team:
+      type: object
+      required: [name, priority, match, access, budget]
+      properties:
+        name: {type: string}
+        priority: {type: integer, description: The lowest number wins when a user matches several policies.}
+        match:
+          type: object
+          required: [oidcGroups, oidcSubjects, default]
+          properties:
+            oidcGroups: {type: array, items: {type: string}}
+            oidcSubjects: {type: integer, description: Number of users named one by one.}
+            default: {type: boolean, description: Applies to every caller that matches no other policy.}
+        access:
+          type: object
+          required: [maxTier, allowedDomains, allowedEndpoints, maxReqCostUSD]
+          properties:
+            maxTier: {type: string, description: Empty when no tier is excluded.}
+            allowedDomains: {type: array, items: {type: string}, description: Empty means all.}
+            allowedEndpoints: {type: array, items: {type: string}, description: Empty means all.}
+            maxReqCostUSD: {type: [number, 'null'], description: Null means the limit of the guard policy.}
+        budget:
+          description: Null when the team has none.
+          type: [object, 'null']
+          required: [state, action, maxTier, window, limitUSD, spendUSD, utilizationPct]
+          properties:
+            state: {$ref: '#/components/schemas/BudgetState'}
+            action: {type: string, description: 'What the gateway does now: empty for nothing.', examples: [downgrade-to-tier, local-only, alert-only, block-429]}
+            maxTier: {type: string, description: Tier limit while the budget degrades requests.}
+            window: {type: string, examples: [30d]}
+            limitUSD: {type: number}
+            spendUSD: {type: number}
+            utilizationPct: {type: number}
 
     DomainList:
       type: object
@@ -1735,7 +2150,7 @@ components:
         id: {type: integer, minimum: 1}
         time: {type: string, format: date-time}
         type: {type: string, enum: [request, block, failover, breaker, reload]}
-        endpoint: {type: string, examples: [chat, systemone, images, batches, batch_task, routing-preview]}
+        endpoint: {type: string, examples: [chat, responses, messages, systemone, images, batches, batch_task, routing-preview]}
         domain: {type: string}
         subdomain: {type: string}
         tier: {$ref: '#/components/schemas/Tier'}
@@ -1750,6 +2165,7 @@ components:
         piiRedacted: {type: boolean}
         guardAction: {$ref: '#/components/schemas/GuardAction'}
         rule: {type: string}
+        team: {type: string, description: TeamPolicy of the caller.}
         detail: {type: string, description: 'Short code: outcome of a failed attempt, loop reason, how a stream failed or configuration hash.'}
         stream: {type: boolean}
         from: {type: string, description: Backend that was left or previous breaker state.}

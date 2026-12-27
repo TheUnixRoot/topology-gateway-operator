@@ -15,10 +15,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/auth"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/cards"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/protocol"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/router"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/telemetry"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/upstream"
@@ -53,9 +55,19 @@ type turn struct {
 	json       bool // the answer is a JSON document
 	dry        bool // a preview leaves no trace in the state of live traffic
 
+	dialect protocol.Dialect // nil for the endpoints of chat completions and the ones that have no conversation
+	chat    map[string]any   // the redacted request as chat completions: what the router reads. Only with a dialect
+	adapter protocol.Adapter
+
+	id     *auth.Identity // nil without OIDC
+	team   *config.Team   // nil = no policy applies
+	limits limits
+
 	tenant, session string
 	opening         string // id of the first turn of a conversation that is only known by its messages
 	clientAuth      string
+	clientKey       string // x-api-key
+	version, beta   string // of the Anthropic API
 	requested       string // model named by the client
 	tier            string // tier named by the client
 	pin             string // upstream model named by the client
@@ -76,6 +88,7 @@ type turn struct {
 	prompt cards.Prompt
 	lora   string
 
+	addUsage bool     // the gateway asked for the usage of a chat stream, not the client
 	fallback []string // backends that failed, as name=outcome
 	ev       telemetry.Event
 }
@@ -87,15 +100,24 @@ func (s *Server) newTurn(ep guard.Endpoint, capability string) *turn {
 
 // fromHTTP takes what the pipeline needs from the request headers. No client header is ever forwarded upstream.
 func (t *turn) fromHTTP(r *http.Request, body map[string]any) {
-	auth := r.Header.Get("Authorization")
 	t.tenant = tenantOf(t.sn.cfg, r)
 	t.clientAuth = r.Header.Get("X-Upstream-Authorization")
 	if t.clientAuth == "" && !t.sn.cfg.Auth.Required { // the key of the gateway itself must not travel upstream
-		t.clientAuth = auth
+		t.clientAuth = r.Header.Get("Authorization")
+		if t.dialect != nil {
+			t.clientKey = r.Header.Get("X-Api-Key")
+		}
 	}
-	t.session, t.opening = sessionOf(r, body)
+	chat := body
+	if t.dialect != nil {
+		chat, _ = t.dialect.ChatRequest(body)
+		t.fromDialect(r, body)
+	}
+	if t.session == "" {
+		t.session, t.opening = sessionOf(r, chat)
+	}
 	t.stream = body["stream"] == true
-	format, _ := body["response_format"].(map[string]any)
+	format, _ := chat["response_format"].(map[string]any)
 	kind, _ := format["type"].(string)
 	t.json = strings.HasPrefix(kind, "json")
 	t.mem, _ = r.Body.(*meteredBody)
@@ -106,10 +128,13 @@ func (t *turn) fromHTTP(r *http.Request, body map[string]any) {
 // header only divides the holder of a key, who could name anybody there. The id is keyed with the gateway because the task store
 // keeps it: a plain hash of a credential could be looked up, and compared between installations.
 func tenantOf(cfg *config.GatewayConfig, r *http.Request) string {
+	user := identityOf(r.Context())
 	id, name, credential := "anonymous", r.Header.Get("X-Tenant-Id"), r.Header.Get("Authorization")
 	switch {
+	case user != nil: // the token itself changes every few minutes
+		id = "u:" + user.Subject + "\x00t:" + name
 	case cfg.Auth.Required:
-		key, _ := bearerToken(r)
+		key, _ := clientToken(r)
 		id = "k:" + key + "\x00t:" + name
 	case name != "":
 		id = "t:" + name
@@ -185,7 +210,7 @@ func (t *turn) model(body map[string]any) {
 	}
 	for i := range t.sn.cfg.Backends {
 		b := &t.sn.cfg.Backends[i]
-		if t.requested != "" && b.Has(t.capability) && b.Model(t.capability) == t.requested {
+		if _, ok := b.Wire(t.dialectName(), t.capability); ok && t.requested != "" && b.ModelFor(t.dialectName(), t.capability) == t.requested {
 			t.pin = t.requested
 			return
 		}
@@ -237,6 +262,9 @@ func (t *turn) guardRequest(body map[string]any, checkLoops bool) *oai.Error {
 	if !pol.PII.SkipForLocalBackends {
 		t.insp.Original = nil // nobody gets it, and it may be large
 	}
+	if t.dialect != nil {
+		t.chat, _ = t.dialect.ChatRequest(t.insp.Redacted)
+	}
 	return t.costGuard()
 }
 
@@ -262,12 +290,15 @@ func (t *turn) note(action, rule string) {
 // costGuard refuses a request that no candidate can serve under the cap. Dearer candidates are filtered out later, so the cap
 // holds whatever the router and the failover decide. It runs again after the routing, which may have added prompts and cards.
 func (t *turn) costGuard() *oai.Error {
-	limit := t.sn.cfg.Policy.FinOps.MaxReqCostUSD
+	if e := t.unreachable(); e != nil {
+		return e
+	}
+	limit := t.maxCost()
 	if limit <= 0 {
 		return nil
 	}
 	r := t.requirement()
-	r.Allow = t.allow
+	r.Allow = func(b *config.Backend) bool { return t.permits(b) && (t.allow == nil || t.allow(b)) }
 	cs := t.sn.client.Candidates(r)
 	if len(cs) == 0 {
 		return nil // reported as a missing backend later
@@ -304,12 +335,12 @@ func (t *turn) worstCase(b *config.Backend) float64 {
 
 // requirement describes the backends this turn may use.
 func (t *turn) requirement() upstream.Requirement {
-	return upstream.Requirement{Capability: t.capability, Tier: t.vsr.Tier, LocalOnly: t.localOnly, LoRA: t.lora, PinModel: t.pin, BatchMode: t.batchMode, Prefer: t.prefer,
+	return upstream.Requirement{Capability: t.capability, Dialect: t.dialectName(), Tier: t.vsr.Tier, LocalOnly: t.localOnly || t.limits.localOnly, LoRA: t.lora, PinModel: t.pin, BatchMode: t.batchMode, Prefer: t.prefer,
 		Allow: func(b *config.Backend) bool {
-			if t.allow != nil && !t.allow(b) {
+			if !t.permits(b) || t.allow != nil && !t.allow(b) {
 				return false
 			}
-			limit := t.sn.cfg.Policy.FinOps.MaxReqCostUSD
+			limit := t.maxCost()
 			return limit <= 0 || t.insp == nil || t.sn.cfg.Policy.FailMode == "audit" || t.worstCase(b) <= limit
 		}}
 }
@@ -318,10 +349,17 @@ func (t *turn) candidates() []*config.Backend { return t.sn.client.Candidates(t.
 
 // routeRequest is step 4: domain, tier, cards and adapter, all decided in process on redacted text. The only call it may make is
 // to the embeddings backend, never to a language model.
-func (t *turn) routeRequest(ctx context.Context) {
-	cfg, body := t.sn.cfg, t.insp.Redacted
-	text := routingText(t.ep, body)
+func (t *turn) routeRequest(ctx context.Context) *oai.Error {
+	cfg, body, talk := t.sn.cfg, t.insp.Redacted, t.ep == guard.EndpointChat || t.dialect != nil
+	ep := t.ep
+	if t.dialect != nil {
+		body, ep = t.chat, guard.EndpointChat
+	}
+	text := routingText(ep, body)
 	t.route = t.sn.router.Route(ctx, router.Query{TenantID: t.tenant, ConversationKey: t.session, OpeningKey: t.opening, Text: text, LocalOnly: t.localOnly, DryRun: t.dry})
+	if e := t.checkDomain(); e != nil {
+		return e
+	}
 	d := cfg.Domain(t.route.Domain)
 	sub := d.Subdomain(t.route.Subdomain)
 	if d != nil {
@@ -330,12 +368,15 @@ func (t *turn) routeRequest(ctx context.Context) {
 			t.lora = sub.LoRA
 		}
 		// An adapter only applies to what its backend serves: a chat adapter must not take System 1 or image calls down with it.
-		if l := cfg.LoRA(t.lora); l == nil || !cfg.Backend(l.Backend).Has(t.capability) {
+		if l := cfg.LoRA(t.lora); l != nil {
+			if _, ok := cfg.Backend(l.Backend).Wire(t.dialectName(), t.capability); !ok {
+				t.lora = ""
+			}
+		} else {
 			t.lora = ""
 		}
 	}
-	switch t.ep {
-	case guard.EndpointChat:
+	if talk {
 		in := vsr.Input{Body: body, RequestedTier: t.tier, Domain: t.route.Domain, Margin: t.route.Margin, Matched: t.route.Matched, Enabled: cfg.Routing.VSREnabled}
 		if d != nil {
 			in.DomainTier = d.PreferredTier
@@ -357,10 +398,10 @@ func (t *turn) routeRequest(ctx context.Context) {
 			t.srv.sticky.Put(key, t.vsr.Tier)
 		}
 		t.followLoRA()
-	default:
+	} else {
 		t.vsr = vsr.Decision{Tier: t.tier, Reason: "not_applicable"}
 	}
-	if t.ep == guard.EndpointChat || t.ep == guard.EndpointSystemOne {
+	if talk || t.ep == guard.EndpointSystemOne {
 		c := cards.Context{Domain: t.route.Domain, Secondary: t.route.Secondary, Subdomain: t.route.Subdomain, Tier: t.cardTier(), Mode: t.mode, Text: text}
 		if v := t.route.Vector; v != nil {
 			c.Score = func(card string) (float64, bool) { return t.sn.router.CardScore(v, card) }
@@ -372,7 +413,7 @@ func (t *turn) routeRequest(ctx context.Context) {
 			}
 		}
 	}
-	if t.ep == guard.EndpointChat {
+	if talk {
 		var parts []string
 		add := func(p string) {
 			if p = strings.TrimSpace(p); p != "" {
@@ -393,6 +434,7 @@ func (t *turn) routeRequest(ctx context.Context) {
 		t.prompt = cards.Prompt{Identity: cfg.Routing.SystemIdentityPrompt, Domain: strings.Join(parts, "\n\n")}
 	}
 	t.ev.Domain, t.ev.Subdomain, t.ev.Tier, t.ev.RoutingMode, t.ev.Cards = t.route.Domain, t.route.Subdomain, t.vsr.Tier, t.route.Mode, t.sel.Names()
+	return nil
 }
 
 // followBackend takes the tier of the backend that will answer when the client named its model, or when no backend has the tier
@@ -403,7 +445,7 @@ func (t *turn) followBackend() {
 		return
 	}
 	t.vsr.Tier, t.vsr.Reason = cs[0].Tier, t.vsr.Reason+"_nearest"
-	if t.pin != "" && cs[0].Model(t.capability) == t.pin {
+	if t.pin != "" && cs[0].ModelFor(t.dialectName(), t.capability) == t.pin {
 		t.vsr.Reason = "pinned_model"
 	}
 }
@@ -446,10 +488,14 @@ func (t *turn) build(b *config.Backend, _ string) (map[string]any, error) {
 	if b.Local && t.sn.cfg.Policy.PII.SkipForLocalBackends {
 		src = t.insp.Original
 	}
+	if t.dialect != nil {
+		return t.buildDialect(b, src), nil
+	}
 	body := oai.Clone(src).(map[string]any)
 	switch t.ep {
 	case guard.EndpointChat:
 		cards.Compose(body, t.prompt, t.sel)
+		t.askUsage(body)
 	case guard.EndpointSystemOne:
 		addFacts(body, t.sel)
 	case guard.EndpointBatches:
@@ -486,7 +532,8 @@ func (t *turn) call(ctx context.Context) (*upstream.Result, *oai.Error) {
 	if e := t.costGuard(); e != nil {
 		return nil, e
 	}
-	res, err := t.sn.client.Do(t.mem.untilSent(ctx), upstream.Call{Requirement: t.requirement(), Build: t.build, Stream: t.stream, ClientAuth: t.clientAuth})
+	res, err := t.sn.client.Do(t.mem.untilSent(ctx), upstream.Call{Requirement: t.requirement(), Build: t.build, Stream: t.stream,
+		ClientAuth: t.clientAuth, ClientKey: t.clientKey, Version: t.version, Beta: t.beta})
 	t.failovers(res)
 	if err != nil {
 		var e *oai.Error
@@ -550,6 +597,13 @@ func (t *turn) headers(h http.Header, res *upstream.Result) {
 	set("X-Topology-Routing-Mode", t.route.Mode)
 	set("X-Topology-Cards", strings.Join(t.sel.Names(), ","))
 	set("X-Topology-Fallback", strings.Join(t.fallback, ","))
+	if t.team != nil {
+		set("X-Topology-Team", t.team.Name)
+		set("X-Topology-Effective-Max-Tier", t.limits.maxTier)
+		if t.team.Budget != nil {
+			set("X-Topology-Budget-State", t.team.Budget.State)
+		}
+	}
 	if res == nil {
 		return
 	}
@@ -572,11 +626,19 @@ func (t *turn) fail(w http.ResponseWriter, e *oai.Error) {
 	t.finish(e.Status)
 }
 
+// writeError answers in the format of the API that the client called.
 func writeError(w http.ResponseWriter, e *oai.Error) {
 	if v, ok := e.Extra["retry_after"]; ok {
 		if n, ok := oai.Int(v); ok && n > 0 {
 			w.Header().Set("Retry-After", strconv.FormatInt(n, 10))
 		}
+	}
+	if e.Code == "budget_exceeded" {
+		w.Header().Set("X-Should-Retry", "false") // the SDKs of both APIs would try a 429 again and again
+	}
+	if b, ok := w.(*boundedWriter); ok && b.dialect != nil {
+		oai.WriteJSON(w, e.Status, b.dialect.ErrorBody(e))
+		return
 	}
 	oai.WriteError(w, e)
 }

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 )
 
 // gather renders the series of a registry as `name{label="value",...}` => value (the sample count for histograms).
@@ -83,10 +85,11 @@ func TestMetricsSeries(t *testing.T) {
 	m.Failover("cloud", "http_5xx")
 	m.Tokens("cloud", 100, 20, 60)
 	m.Tokens("cloud", -1, -1, -1)
-	m.CostUSD("cloud", 0.25)
-	m.CostUSD("cloud", -1)
-	m.CostUSD("cloud", math.NaN())
-	m.CostUSD("cloud", math.Inf(1))
+	cloud := Cost{Gateway: "gw", Namespace: "ns", Team: "core", Tier: "xl", Backend: "cloud", User: "ana"}
+	m.CostUSD(cloud, 0.25)
+	m.CostUSD(cloud, -1)
+	m.CostUSD(cloud, math.NaN())
+	m.CostUSD(cloud, math.Inf(1))
 	m.StreamLoop("sentence_cycle")
 
 	got := gather(t, m)
@@ -111,7 +114,7 @@ func TestMetricsSeries(t *testing.T) {
 		`tokens_total{backend="cloud",kind="input"}`:                                                 100,
 		`tokens_total{backend="cloud",kind="output"}`:                                                20,
 		`tokens_total{backend="cloud",kind="cached"}`:                                                60,
-		`cost_usd_total{backend="cloud"}`:                                                            0.25,
+		`cost_usd_total{backend="cloud",gateway="gw",namespace="ns",team="core",tier="xl"}`:          0.25,
 		`stream_loops_total{reason="sentence_cycle"}`:                                                1,
 	})
 	if _, ok := got["go_goroutines{}"]; !ok {
@@ -344,5 +347,44 @@ func TestMetricsConcurrency(t *testing.T) {
 	}
 	if infos != 1 {
 		t.Errorf("%d config_info series", infos)
+	}
+}
+
+func TestCostByUser(t *testing.T) {
+	m := NewMetrics()
+	c := Cost{Gateway: "gw", Namespace: "ns", Team: "core", Tier: "xl", Backend: "cloud"}
+	m.CostUSD(c, 1)
+	m.UserLabel(true)
+	for u, usd := range map[string]float64{"ana@example.com": 1, "": 2, "a\nb": 3, strings.Repeat("x", 300): 4} {
+		c.User = u
+		m.CostUSD(c, usd)
+	}
+	const l = `cost_usd_total{backend="cloud",gateway="gw",namespace="ns",team="core",tier="xl"`
+	want(t, gather(t, m), map[string]float64{l + `,user="ana@example.com"}`: 1, l + `,user=""}`: 2, l + `,user="other"}`: 7})
+	m.UserLabel(true)
+	m.UserLabel(false)
+	m.CostUSD(c, 0)
+	want(t, gather(t, m), map[string]float64{l + `}`: 0})
+}
+
+func TestTeamBudgets(t *testing.T) {
+	m := NewMetrics()
+	m.Teams([]config.Team{{Name: "gone", Budget: &config.TeamBudget{State: config.BudgetHard}}})
+	m.Teams([]config.Team{{Name: "core", Budget: &config.TeamBudget{State: config.BudgetSoft, UtilizationPct: 85}}, {Name: "free"}})
+	m.Budget("core", config.ActionBlock)
+	m.OIDC("expired")
+	got := gather(t, m)
+	want(t, got, map[string]float64{
+		`team_budget_utilization_ratio{team="core"}`:           0.85,
+		`team_budget_state{state="soft-degraded",team="core"}`: 1,
+		`team_budget_state{state="normal",team="core"}`:        0,
+		`team_budget_state{state="hard-blocked",team="core"}`:  0,
+		`budget_blocks_total{action="block-429",team="core"}`:  1,
+		`oidc_auth_total{result="expired"}`:                    1,
+	})
+	for k := range got {
+		if strings.Contains(k, `"gone"`) || strings.Contains(k, `"free"`) {
+			t.Errorf("stale series %s", k)
+		}
 	}
 }

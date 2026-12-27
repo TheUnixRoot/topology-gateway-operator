@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/oai"
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/protocol"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/upstream"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/vsr"
 )
@@ -37,10 +39,14 @@ func (s *Server) DataHandler() http.Handler {
 	chat := func(e config.Endpoints) bool { return e.Chat }
 	one := func(e config.Endpoints) bool { return e.SystemOne }
 	images := func(e config.Endpoints) bool { return e.Images }
+	msgs := func(e config.Endpoints) bool { return e.Messages }
 	batches := func(e config.Endpoints) bool { return e.Batch.Enabled }
 	tasks := func(e config.Endpoints) bool { return e.Batch.Enabled && e.Batch.StoreURL != "" }
 	on("POST /v1/chat/completions", chat, s.handleChat)
 	on("POST /v1/chat/routing-preview", chat, s.handlePreview)
+	on("POST /v1/responses", func(e config.Endpoints) bool { return e.Responses }, s.handleResponses)
+	on("POST /v1/messages", msgs, s.handleMessages)
+	on("POST /v1/messages/count_tokens", msgs, s.handleCountTokens)
 	on("POST /v1/systemone", one, s.handleSystemOne)
 	on("POST /v1/decisions", one, s.handleSystemOne)
 	on("POST /v1/images/generations", images, s.handleImages)
@@ -56,13 +62,14 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "not_found", Message: "Unknown endpoint or method."})
 	})
-	return s.recovered(s.authenticated(oai.CleanPaths(mux)))
+	return s.recovered(s.discoverable(s.authenticated(oai.CleanPaths(mux))))
 }
 
 // boundedWriter gives the client a limited time to read an answer. Streams set a deadline of their own before every event.
 type boundedWriter struct {
 	http.ResponseWriter
 	started bool
+	dialect protocol.Dialect // of the errors, nil for the usual envelope
 }
 
 func (w *boundedWriter) start() {
@@ -87,7 +94,7 @@ func (w *boundedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // recovered wraps both ports: it turns a panic into a 500 and bounds how long a client may take to send and to read.
 func (s *Server) recovered(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w = &boundedWriter{ResponseWriter: w}
+		w = &boundedWriter{ResponseWriter: w, dialect: dialectFor(r.URL.Path)}
 		if r.ContentLength != 0 {
 			// net/http waits for a body that the handler did not read before it sends the answer. readBody clears the deadline. The
 			// ReadTimeout of the server would not do: it also ends the event stream.
@@ -109,17 +116,54 @@ func (s *Server) recovered(h http.Handler) http.Handler {
 
 func (s *Server) authenticated(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sn := s.snap.Load()
-		if sn.cfg.Auth.Required && !validBearer(r, sn.loaded.GatewayKeys) {
-			unauthorized(w)
+		id, e := s.authenticate(s.snap.Load(), r)
+		if e != nil {
+			dropBody(r)
+			if e.Status == http.StatusUnauthorized {
+				w.Header().Set("WWW-Authenticate", challenge)
+			}
+			writeError(w, e)
 			return
+		}
+		if id != nil {
+			r = r.WithContext(context.WithValue(r.Context(), identityKey{}, id))
 		}
 		h.ServeHTTP(w, r)
 	})
 }
 
+// discoverable serves the one public document: where to sign in. It holds nothing but settings that every token shows anyway.
+func (s *Server) discoverable(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/topology-auth" || r.Method != http.MethodGet {
+			h.ServeHTTP(w, r)
+			return
+		}
+		cfg := s.snap.Load().cfg
+		o := cfg.Auth.OIDC
+		if o == nil {
+			writeError(w, &oai.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "oidc_disabled", Message: "This gateway does not use single sign-on."})
+			return
+		}
+		paths := map[string]string{"models": "/v1/models"}
+		for _, x := range []struct {
+			on         bool
+			name, path string
+		}{{cfg.Endpoints.Chat, "chat", "/v1/chat/completions"}, {cfg.Endpoints.Responses, "responses", "/v1/responses"}, {cfg.Endpoints.Messages, "messages", messagesPath},
+			{cfg.Endpoints.SystemOne, "systemOne", "/v1/systemone"}, {cfg.Endpoints.Images, "images", "/v1/images/generations"}, {cfg.Endpoints.Batch.Enabled, "batch", "/v1/batches"}} {
+			if x.on {
+				paths[x.name] = x.path
+			}
+		}
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		oai.WriteJSON(w, http.StatusOK, map[string]any{"issuer": o.IssuerURL, "audience": o.Audience, "endpoints": paths})
+	})
+}
+
+const challenge = `Bearer realm="topology-gateway"`
+
 func unauthorized(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", `Bearer realm="topology-gateway"`)
+	w.Header().Set("WWW-Authenticate", challenge)
 	writeError(w, &oai.Error{Status: http.StatusUnauthorized, Type: "authentication_error", Code: "unauthorized", Message: "Missing or invalid API key."})
 }
 
@@ -131,9 +175,10 @@ func bearerToken(r *http.Request) (token string, ok bool) {
 // validBearer compares in constant time. No keys means that nobody gets in.
 func validBearer(r *http.Request, keys []string) bool {
 	tok, bearer := bearerToken(r)
-	if !bearer {
-		return false
-	}
+	return bearer && validKey(tok, keys)
+}
+
+func validKey(tok string, keys []string) bool {
 	got, ok := sha256.Sum256([]byte(tok)), 0
 	for _, k := range keys {
 		want := sha256.Sum256([]byte(k))
@@ -144,7 +189,7 @@ func validBearer(r *http.Request, keys []string) bool {
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	dry := strings.EqualFold(r.Header.Get("X-Dry-Run"), "true")
-	t, body, ok := s.chatTurn(w, r)
+	t, body, ok := s.chatTurn(w, r, dry)
 	if !ok {
 		return
 	}
@@ -164,9 +209,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 }
 
 // chatTurn reads and validates a chat body.
-func (s *Server) chatTurn(w http.ResponseWriter, r *http.Request) (*turn, map[string]any, bool) {
-	t := s.newTurn(guard.EndpointChat, config.CapChat)
-	body, e := readBody(w, r)
+func (s *Server) chatTurn(w http.ResponseWriter, r *http.Request, dry bool) (*turn, map[string]any, bool) {
+	t, e := s.begin(r, guard.EndpointChat, config.CapChat, !dry)
+	var body map[string]any
+	if e == nil {
+		body, e = readBody(w, r)
+	}
 	if e == nil {
 		e = validateChat(body)
 	}
@@ -219,8 +267,11 @@ func asError(err error) *oai.Error {
 
 // simple serves the endpoints that answer with one JSON document.
 func (s *Server) simple(w http.ResponseWriter, r *http.Request, ep guard.Endpoint, capability string, validate func(map[string]any) *oai.Error) {
-	t := s.newTurn(ep, capability)
-	body, e := readBody(w, r)
+	t, e := s.begin(r, ep, capability, true)
+	var body map[string]any
+	if e == nil {
+		body, e = readBody(w, r)
+	}
 	if e == nil {
 		e = validate(body)
 	}
@@ -240,8 +291,11 @@ func (s *Server) simple(w http.ResponseWriter, r *http.Request, ep guard.Endpoin
 
 // answer runs steps 4 to 7 for a request that passed the guard.
 func (s *Server) answer(w http.ResponseWriter, r *http.Request, t *turn) {
-	t.routeRequest(r.Context())
-	res, e := t.call(r.Context())
+	var res *upstream.Result
+	e := t.routeRequest(r.Context())
+	if e == nil {
+		res, e = t.call(r.Context())
+	}
 	if e != nil {
 		if r.Context().Err() != nil {
 			t.finish(499) // the client left; nobody reads an answer
@@ -250,14 +304,27 @@ func (s *Server) answer(w http.ResponseWriter, r *http.Request, t *turn) {
 		t.fail(w, e)
 		return
 	}
-	t.insp.Original, t.insp.Redacted = nil, nil // a stream may last for minutes, and there is no failover any more
-	t.mem.keep(t.mem.size)                      // the transport has the encoded request until the answer ends
+	if t.dialect != nil {
+		t.adapter = t.dialect.Adapter(t.insp.Redacted)
+	}
+	t.insp.Original, t.insp.Redacted, t.chat = nil, nil, nil // a stream may last for minutes, and there is no failover any more
+	t.mem.keep(t.mem.size)                                   // the transport has the encoded request until the answer ends
 	t.headers(w.Header(), res)
 	if res.Stream != nil {
+		if t.dialect != nil {
+			s.streamDialect(w, r, t, res)
+			return
+		}
 		s.streamAnswer(w, r, t, res)
 		return
 	}
-	out, usage := t.rehydrate(res.Status, res.Body)
+	var out []byte
+	var usage map[string]any
+	if t.dialect != nil {
+		out, usage = t.answerDialect(res)
+	} else {
+		out, usage = t.rehydrate(res.Status, res.Body)
+	}
 	if res.Status < 400 { // a rejected call is not charged
 		t.account(res.Backend, usage)
 	}
@@ -319,7 +386,7 @@ func (t *turn) account(b *config.Backend, u map[string]any) {
 	}
 	usd += float64(cached) * cachedPrice / 1e6 * discount
 	if usd > 0 {
-		t.srv.metrics.CostUSD(b.Name, usd)
+		t.srv.metrics.CostUSD(t.cost(b), usd)
 	}
 }
 
@@ -387,8 +454,9 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 		}
 		return nil
 	}
+	var sent streamed
 	end := func(status int) {
-		t.account(res.Backend, usage)
+		t.accountStream(res.Backend, usage, sent, status)
 		t.finish(status)
 	}
 	for {
@@ -446,6 +514,16 @@ func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, t *turn, r
 		}
 		if u, ok := chunk["usage"].(map[string]any); ok {
 			usage = u
+		}
+		sent.add(chunk)
+		if t.addUsage {
+			if onlyUsage(chunk) {
+				continue
+			}
+			if _, ok := chunk["usage"]; ok { // some servers put it, or null, in every chunk
+				delete(chunk, "usage")
+				data = oai.Encode(chunk)
+			}
 		}
 		track(open, chunk)
 		reason := ""
@@ -523,17 +601,21 @@ func textLoop(loops map[string]*vsr.TextLoop, chunk map[string]any, fields []str
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	sn := s.snap.Load()
 	e := sn.cfg.Endpoints
-	off := map[string]bool{config.CapChat: !e.Chat, config.CapVision: !e.Chat, config.CapDecision: !e.SystemOne, config.CapDiffusion: !e.Images, config.CapBatch: !e.Batch.Enabled}
+	t, _ := s.begin(r, guard.EndpointChat, config.CapChat, false) // a team without chat may still use the others
+	off := map[string]bool{config.CapResponses: !e.Responses, config.CapMessages: !e.Messages, config.CapChat: !e.Chat, config.CapVision: !e.Chat, config.CapDecision: !e.SystemOne, config.CapDiffusion: !e.Images, config.CapBatch: !e.Batch.Enabled}
 	caps := map[string]bool{}
 	tiers := map[string]map[string]bool{}
 	for i := range sn.cfg.Backends {
 		b := &sn.cfg.Backends[i]
+		if !t.permits(b) {
+			continue
+		}
 		for _, c := range b.Capabilities {
 			if off[c] {
 				continue
 			}
 			caps[c] = true
-			if c == config.CapChat || c == config.CapVision {
+			if c == config.CapChat || c == config.CapVision || c == config.CapResponses || c == config.CapMessages {
 				if tiers[b.Tier] == nil {
 					tiers[b.Tier] = map[string]bool{}
 				}
@@ -568,7 +650,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
-	if t, body, ok := s.chatTurn(w, r); ok {
+	if t, body, ok := s.chatTurn(w, r, true); ok {
 		s.preview(w, r, t, body)
 	}
 }
@@ -581,8 +663,11 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, t *turn, body m
 		t.fail(w, e)
 		return
 	}
-	t.routeRequest(r.Context())
-	if e := t.costGuard(); e != nil {
+	e := t.routeRequest(r.Context())
+	if e == nil {
+		e = t.costGuard()
+	}
+	if e != nil {
 		t.fail(w, e)
 		return
 	}

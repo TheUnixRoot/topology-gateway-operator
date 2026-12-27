@@ -29,7 +29,7 @@ type Inspection struct {
 
 // structural keys hold ids and enums. Their value is left alone as long as it looks like one.
 var structural = map[string]bool{
-	"model": true, "role": true, "type": true, "id": true, "tool_call_id": true, "call_id": true, "object": true, "detail": true,
+	"model": true, "role": true, "type": true, "id": true, "tool_call_id": true, "tool_use_id": true, "item_id": true, "call_id": true, "object": true, "detail": true,
 	"tool_choice": true, "encoding_format": true, "reasoning_effort": true, "service_tier": true, "format": true, "mime_type": true, "media_type": true,
 }
 
@@ -37,6 +37,9 @@ var structural = map[string]bool{
 var systemKeys = map[string]bool{"instructions": true, "system": true, "tools": true, "functions": true, "response_format": true}
 
 var mediaKeys = map[string]bool{"data": true, "b64_json": true, "file_data": true, "image": true}
+
+// opaqueKeys hold what a provider encrypted or signed. It comes back unchanged or the provider refuses it, and its letters are no words.
+var opaqueKeys = map[string]bool{"signature": true, "encrypted_content": true}
 
 // numericParams are the numbers of a batch request that are settings, not data.
 var numericParams = map[string]bool{
@@ -341,7 +344,7 @@ func (w *walker) text(s, key string, c scope) string {
 		if out, ok := w.payload(s, p, textual(mime), c); ok {
 			return out
 		}
-	} else if mediaKeys[key] {
+	} else if mediaKeys[key] || opaqueKeys[key] {
 		if out, ok := w.payload(s, s, false, c); ok {
 			return out
 		}

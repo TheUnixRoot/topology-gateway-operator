@@ -393,3 +393,34 @@ func TestConcurrentWriters(t *testing.T) {
 		t.Fatalf("%+v %v", st, err)
 	}
 }
+
+// A file of 0.1.0 has no teams. It goes on working after the upgrade, and again after a rollback.
+func TestTeamOfATask(t *testing.T) {
+	path, c := filepath.Join(t.TempDir(), "tasks.db"), newClock()
+	s := openStore(t, path, c.Now)
+	old := put(t, s, chat("a", "x", 0))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ALTER TABLE tasks DROP COLUMN team`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	s = openStore(t, path, c.Now)
+	if got := get(t, s, "a", old.ID); got.Team != "" || got.Tenant != "a" {
+		t.Errorf("%+v", got)
+	}
+	task := chat("a", "y", -1)
+	task.Team = "platform-eng"
+	if got := put(t, s, task); got.Team != "platform-eng" || get(t, s, "a", got.ID).Team != "platform-eng" {
+		t.Errorf("%+v", got)
+	}
+	if got := claim(t, s); got.Team != "platform-eng" || got.Endpoint != EndpointChat {
+		t.Errorf("claimed %+v", got.Task)
+	}
+}

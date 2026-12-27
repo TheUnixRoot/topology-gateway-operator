@@ -33,6 +33,7 @@ type Event struct {
 	Time        time.Time `json:"time"`
 	Type        string    `json:"type"` // request|block|failover|breaker|reload
 	Endpoint    string    `json:"endpoint,omitempty"`
+	Team        string    `json:"team,omitempty"`
 	Domain      string    `json:"domain,omitempty"`
 	Subdomain   string    `json:"subdomain,omitempty"`
 	Tier        string    `json:"tier,omitempty"`
@@ -58,7 +59,7 @@ func (e *Event) bound() {
 	if !wellFormed(e.Type, false) {
 		e.Type = labelOther // it is written verbatim in the "event:" line
 	}
-	for _, s := range []*string{&e.Type, &e.Endpoint, &e.Domain, &e.Subdomain, &e.Tier, &e.Backend, &e.RoutingMode, &e.Mode, &e.LoRA,
+	for _, s := range []*string{&e.Type, &e.Endpoint, &e.Team, &e.Domain, &e.Subdomain, &e.Tier, &e.Backend, &e.RoutingMode, &e.Mode, &e.LoRA,
 		&e.GuardAction, &e.Rule, &e.Detail, &e.From, &e.To} {
 		*s = cut(*s)
 	}
