@@ -453,8 +453,9 @@ Measured on 2026-12-27 on one Linux amd64 machine with 4 shared cores: Go 1.27.5
 limits. LiteLLM was not measured: its image could not be downloaded there. `bench/run-vs-litellm.sh` compares both on your machine.
 
 The providers, the identity provider and Prometheus of these tests are mocks. Codex, Claude Code and the Python SDKs of OpenAI and
-Anthropic were run against mock providers. Not tested: live providers, a real identity provider or Prometheus server, cert-manager, a real
-autoscaler, the arm64 images, and the `topology` command on macOS and Windows.
+Anthropic were run against mock providers. CI runs the tests of the `topology` command on macOS and Windows too. Not tested: live
+providers, a real identity provider or Prometheus server, cert-manager, a real autoscaler, the arm64 images, and a real sign-in or a
+coding agent on macOS and Windows.
 
 ## License
 

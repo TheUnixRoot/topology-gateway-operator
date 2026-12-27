@@ -65,8 +65,8 @@ has `oidc` is open to everybody.
 - The savings in the benchmark are a model with example prices, not an invoice.
 - The Art. 9 detector knows some 400 given names. With other names, a statement needs another sign that it is about a person.
 - Budgets follow Prometheus: a team can go over its limit until the next scrape and evaluation.
-- Not tested: live providers, a real identity provider or Prometheus server, cert-manager, a real autoscaler, the arm64 images, and
-  `topology` on macOS and Windows.
+- Not tested: live providers, a real identity provider or Prometheus server, cert-manager, a real autoscaler, the arm64 images, and a
+  real sign-in with `topology` on macOS and Windows, where CI runs its tests.
 
 ## [0.1.0] - 2026-12-26
 
