@@ -192,7 +192,11 @@ func (s *Server) build(l *config.Loaded) (*snapshot, error) {
 		if cur := s.snap.Load(); cur != nil && cur.verifier != nil && reflect.DeepEqual(cur.cfg.Auth.OIDC, o) {
 			sn.verifier = cur.verifier
 		} else {
-			sn.verifier = auth.New(*o, auth.Options{Log: s.log})
+			opts := auth.Options{Log: s.log}
+			if cur != nil {
+				opts.Previous = cur.verifier
+			}
+			sn.verifier = auth.New(*o, opts)
 		}
 	}
 	sn.router = router.New(cfg, emb, s.routing, router.Options{Logger: s.log})

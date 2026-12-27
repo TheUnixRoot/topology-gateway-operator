@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -105,6 +106,10 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 		t.fail(w, e)
 		return
 	}
+	if e := t.teamBatch(body); e != nil {
+		t.fail(w, e)
+		return
+	}
 	if id, _ := body["input_file_id"].(string); id != "" && t.action == guard.Allow {
 		t.action = actionUninspected // the file went straight to the provider, the gateway never saw it
 	}
@@ -121,6 +126,59 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	t.headers(w.Header(), res)
 	s.relayBatch(w, t, res)
+}
+
+// teamBatch refuses the batches that would take a team past its limits: their requests are not routed one by one, and nobody can see
+// what an uploaded file holds.
+func (t *turn) teamBatch(body map[string]any) *oai.Error {
+	switch {
+	case t.team == nil:
+	case len(t.team.AllowedDomains) > 0:
+		return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "domain_not_allowed",
+			Message: fmt.Sprintf("The requests of a provider batch are not routed, and your team %q is limited to some domains. Use /v1/batch/tasks instead.", t.team.Name),
+			Extra:   map[string]any{"team": t.team.Name}}
+	case body["input_file_id"] == nil || t.limits.maxTier == "":
+	case t.limits.degraded:
+		return t.overBudget("no_backend_within_budget")
+	default:
+		return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "tier_not_allowed",
+			Message: fmt.Sprintf("The gateway cannot see which models an uploaded file names, and your team %q is limited to tier %q. Send the requests inline.", t.team.Name, t.limits.maxTier),
+			Extra:   map[string]any{"team": t.team.Name, "max_tier": t.limits.maxTier}}
+	}
+	return nil
+}
+
+// setBatchModels replaces the models that the requests of a batch name, as the gateway does with live ones.
+func setBatchModels(body map[string]any, b *config.Backend) {
+	l, _ := body["requests"].([]any)
+	for _, x := range l {
+		item, _ := x.(map[string]any)
+		path, _ := item["url"].(string)
+		m := b.ModelFor("", config.CapChat)
+		switch {
+		case strings.HasSuffix(path, "/embeddings"):
+			m = b.Models.Embeddings
+		case strings.HasSuffix(path, "/images/generations"):
+			m = b.Models.Diffusion
+		case strings.HasSuffix(path, "/responses"):
+			m = b.ModelFor(config.DialectResponses, config.CapChat)
+		case strings.HasSuffix(path, "/messages"):
+			m = b.ModelFor(config.DialectMessages, config.CapChat)
+		}
+		for _, k := range []string{"body", "params"} {
+			if req, ok := item[k].(map[string]any); ok {
+				dropModelLists(req)
+				req["model"] = m
+			}
+		}
+	}
+}
+
+// dropModelLists removes the models that some providers try after the first one: they would take the choice, and the price, out of the
+// hands of the gateway.
+func dropModelLists(body map[string]any) {
+	delete(body, "models")
+	delete(body, "fallbacks")
 }
 
 // relayBatch answers with a batch object of the provider.
@@ -432,8 +490,21 @@ func taskView(t batch.Task) map[string]any {
 	return m
 }
 
+// taskSnapshot returns the configuration for a call about stored tasks, or nil when it has answered that there is no access.
+func (s *Server) taskSnapshot(w http.ResponseWriter, r *http.Request) *snapshot {
+	t, e := s.begin(r, guard.EndpointBatchTask, config.CapChat, false)
+	if e != nil {
+		writeError(w, e)
+		return nil
+	}
+	return t.sn
+}
+
 func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
-	sn := s.snap.Load()
+	sn := s.taskSnapshot(w, r)
+	if sn == nil {
+		return
+	}
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return
@@ -453,7 +524,10 @@ func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
-	sn := s.snap.Load()
+	sn := s.taskSnapshot(w, r)
+	if sn == nil {
+		return
+	}
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return
@@ -467,7 +541,10 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
-	sn, id := s.snap.Load(), r.PathValue("id")
+	sn, id := s.taskSnapshot(w, r), r.PathValue("id")
+	if sn == nil {
+		return
+	}
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return

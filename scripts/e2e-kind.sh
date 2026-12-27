@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end test: builds the images, starts an ephemeral kind cluster, installs the chart, applies both samples against two
-# mock upstreams and checks the behaviour with real HTTP requests. Prints one PASS or FAIL line per check.
+# End-to-end test: builds the images, starts an ephemeral kind cluster, installs the chart, applies the three samples against mock
+# upstreams, a mock identity provider and a mock Prometheus, and checks the behaviour with real HTTP requests. Prints one PASS or FAIL line per check.
 #
 #   KEEP_CLUSTER=1     keep the cluster, for debugging
 #   SKIP_BUILD=1       use images that already exist locally
@@ -25,6 +25,7 @@ SYSTEM_NS=topology-system
 MOCK_NS=mocks
 QUICK_NS=quickstart
 FULL_NS=full-system
+SSO_NS=enterprise
 
 WORK=$(mktemp -d)
 export KUBECONFIG="$WORK/kubeconfig" # never touches the kubeconfig of the user
@@ -47,7 +48,7 @@ diagnostics() {
   kubectl get topologygateways -A -o json | jq '.items[] | {name: .metadata.name, status}' || true
   kubectl get events -A --sort-by=.lastTimestamp | tail -n 60 || true
   local ns pod
-  for ns in "$SYSTEM_NS" "$QUICK_NS" "$FULL_NS"; do
+  for ns in "$SYSTEM_NS" "$QUICK_NS" "$FULL_NS" "$SSO_NS"; do
     for pod in $(kubectl -n "$ns" get pods -o name 2>/dev/null); do
       printf -- '--- logs %s %s\n' "$ns" "$pod"
       kubectl -n "$ns" logs "$pod" --all-containers --tail=60 || true
@@ -157,6 +158,7 @@ sse_text() { sed -n 's/^data: //p' "$BODY" | tr -d '\r' | grep -v '^\[DONE\]' | 
 mock() {
   local port=$LOCAL_MOCK_PORT
   if [[ $1 == frontier ]]; then port=$FRONTIER_MOCK_PORT; fi
+  if [[ $1 == corp ]]; then port=$CORP_MOCK_PORT; fi
   poll 90 curl --silent --fail --noproxy '*' --max-time 20 --request "$2" --output "$WORK/mock" "http://127.0.0.1:$port$3"
 }
 reset_mocks() { mock local DELETE /__log && mock frontier DELETE /__log; }
@@ -246,14 +248,17 @@ kubectl create namespace "$SYSTEM_NS"
 kubectl create namespace "$MOCK_NS"
 kubectl create namespace "$QUICK_NS"
 kubectl create namespace "$FULL_NS"
+kubectl create namespace "$SSO_NS"
 # Everything the project runs must satisfy the strictest Pod Security level.
-kubectl label namespace "$SYSTEM_NS" "$MOCK_NS" "$QUICK_NS" "$FULL_NS" pod-security.kubernetes.io/enforce=restricted >/dev/null
+kubectl label namespace "$SYSTEM_NS" "$MOCK_NS" "$QUICK_NS" "$FULL_NS" "$SSO_NS" pod-security.kubernetes.io/enforce=restricted >/dev/null
 helm upgrade --install tgo "$ROOT/charts/topology-gateway-operator" --namespace "$SYSTEM_NS" --wait --timeout 180s \
   --set "image.repository=${OPERATOR_IMG%:*},image.tag=${OPERATOR_IMG##*:}" \
   --set "gatewayImage.repository=${GATEWAY_IMG%:*},gatewayImage.tag=${GATEWAY_IMG##*:}"
 
-log "deploying the mock upstreams"
-for name in mock-local mock-frontier; do
+log "deploying the mocks"
+CORP_URL=http://mock-corp.$MOCK_NS.svc.cluster.local:8080 # identity provider and Prometheus
+ISSUER_URL=$CORP_URL/idp
+for name in mock-local mock-frontier mock-corp; do
   kubectl -n "$MOCK_NS" apply -f - <<YAML
 apiVersion: apps/v1
 kind: Deployment
@@ -277,6 +282,7 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: MOCK_NAME, value: $name}
+            - {name: MOCK_ISSUER, value: "$ISSUER_URL"}
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
@@ -297,10 +303,11 @@ spec:
     - {name: http, port: 8080, targetPort: http}
 YAML
 done
-kubectl -n "$MOCK_NS" rollout status deployment/mock-local deployment/mock-frontier --timeout=120s
-LOCAL_MOCK_PORT=$PORT_BASE FRONTIER_MOCK_PORT=$((PORT_BASE + 1))
+kubectl -n "$MOCK_NS" rollout status deployment/mock-local deployment/mock-frontier deployment/mock-corp --timeout=120s
+LOCAL_MOCK_PORT=$PORT_BASE FRONTIER_MOCK_PORT=$((PORT_BASE + 1)) CORP_MOCK_PORT=$((PORT_BASE + 6))
 forward "$MOCK_NS" mock-local "$LOCAL_MOCK_PORT" 8080
 forward "$MOCK_NS" mock-frontier "$FRONTIER_MOCK_PORT" 8080
+forward "$MOCK_NS" mock-corp "$CORP_MOCK_PORT" 8080
 LOCAL_URL=http://mock-local.$MOCK_NS.svc.cluster.local:8080/v1
 FRONTIER_URL=http://mock-frontier.$MOCK_NS.svc.cluster.local:8080/v1
 
@@ -308,6 +315,7 @@ FRONTIER_URL=http://mock-frontier.$MOCK_NS.svc.cluster.local:8080/v1
 TOKEN_OLD=tok-$(random_token) TOKEN_NEW=tok-$(random_token)
 FRONTIER_TOKEN=tok-$(random_token) IMAGES_TOKEN=tok-$(random_token) DECISIONS_TOKEN=tok-$(random_token)
 CLIENT_KEY=key-$(random_token) ADMIN_KEY=key-$(random_token)
+ANTHROPIC_TOKEN=tok-$(random_token) OPENAI_TOKEN=tok-$(random_token)
 
 DNI=12345678Z
 IBAN="ES91 2100 0418 4502 0005 1332"
@@ -508,16 +516,120 @@ recovered() {
 }
 check "failover: traffic returns to the primary" poll 150 recovered
 
+# ---------------------------------------------------------------- sample 03: single sign-on, teams and budgets
+
+log "sample 03: single sign-on, teams and budgets"
+sed -e "s#https://anthropic.example.com/v1#$FRONTIER_URL#" -e "s#https://openai.example.com/v1#$LOCAL_URL#" \
+  -e "s/replace-me-anthropic-token/$ANTHROPIC_TOKEN/" -e "s/replace-me-openai-token/$OPENAI_TOKEN/" \
+  -e "s#issuerURL: .*#issuerURL: $ISSUER_URL#" -e "s#prometheusURL: .*#prometheusURL: $CORP_URL#" \
+  -e 's/evaluationIntervalSeconds: .*/evaluationIntervalSeconds: 10/' \
+  "$ROOT/config/samples/03-enterprise-sso-teams-budgets.yaml" >"$WORK/sso.yaml"
+if grep -qE 'replace-me|example\.com/v1' "$WORK/sso.yaml"; then die "sample 03 has placeholders this script does not know"; fi
+mock corp POST "/__spend?team=backend-team&usd=10"
+kubectl -n "$SSO_NS" apply -f "$WORK/sso.yaml"
+check "sso: gateway is Ready" gateway_ready "$SSO_NS" enterprise
+SSO_PORT=$((PORT_BASE + 7)) SSO_ADMIN_PORT=$((PORT_BASE + 8))
+read -r service port < <(endpoint "$SSO_NS" enterprise endpoint)
+forward "$SSO_NS" "$service" "$SSO_PORT" "$port"
+read -r service port < <(endpoint "$SSO_NS" enterprise adminEndpoint)
+forward "$SSO_NS" "$service" "$SSO_ADMIN_PORT" "$port"
+# token QUERY prints a JWT of the mock identity provider.
+token() { mock corp GET "/__token?$1" && cat "$WORK/mock"; }
+JWT=$(token 'sub=ana&groups=eng-backend') JWT_OTHER=$(token 'sub=bo&groups=sales') JWT_OLD=$(token 'sub=ana&groups=eng-backend&ttl=-3600')
+sso() { http "$1" "http://127.0.0.1:$SSO_PORT$2" "${3:-}" --header "Authorization: Bearer ${4:-$JWT}"; }
+messages() { chat "$1" "${2:-false}" "${3:-topology-xl}" | jq -c '.max_tokens = 1000'; }
+responses() { jq -nc --arg text "$1" --argjson stream "${2:-false}" '{model: "auto", input: $text, $stream}'; }
+# deltas FILTER joins what a filter finds in the events of the stream in $BODY.
+deltas() { sed -n 's/^data: //p' "$BODY" | tr -d '\r' | jq -rj "$1"; }
+
+http GET "http://127.0.0.1:$SSO_PORT/.well-known/topology-auth"
+check "sso: the gateway says where to sign in" json --arg issuer "$ISSUER_URL" '.issuer == $issuer and .audience == "topology-gateway" and .endpoints.messages == "/v1/messages"'
+reset_mocks
+http POST "http://127.0.0.1:$SSO_PORT/v1/chat/completions" "$(chat hello)"
+check "sso: a request without JWT gets 401" status_is 401
+sso POST /v1/chat/completions "$(chat hello)" "$JWT_OLD"
+check "sso: an expired JWT gets 401" status_is 401
+sso POST /v1/chat/completions "$(chat hello)"
+check "sso: a valid JWT gets 200" status_is 200
+check "sso: X-Topology-Team" header_is X-Topology-Team backend-team
+sso POST /v1/messages "$(messages hello)" "$JWT_OTHER"
+check "sso: the default team may not use /v1/messages" status_is 403
+check "sso: refused requests cause no call" upstream frontier 'length == 0'
+
+reset_mocks
+sso POST /v1/messages "$(messages "$PII_TEXT" true)"
+check "messages: SSE answers 200 from the native backend" header_is X-Topology-Backend anthropic-frontier
+restored() { [[ $(deltas "$1") == "$PII_TEXT" ]]; }
+restored_input() { [[ $(deltas '.delta.partial_json? // empty' | jq -r .note) == "$PII_TEXT" ]]; }
+check "messages: the client reads the original PII in the text" restored '.delta.text? // empty'
+check "messages: and in the input of the tool" restored_input
+check "messages: the stream ends with message_stop" grep -q '"type":"message_stop"' "$BODY"
+check "messages: the upstream only saw markers and its own key" upstream frontier --arg dni "$DNI" --arg email "$EMAIL" --arg sha "$(sha "$ANTHROPIC_TOKEN")" \
+  'length == 1 and .[0].path == "/v1/messages" and .[0].apiKeySHA256 == $sha and (.[0].authorizationSent | not)
+    and (.[0].body | contains("[PII:ES_DNI_") and (contains($dni) or contains($email) | not))'
+
+reset_mocks
+sso POST /v1/responses "$(responses "$PII_TEXT" true)"
+check "responses: SSE answers 200 from the OpenAI backend" header_is X-Topology-Backend openai-base
+check "responses: the client reads the original PII" restored 'select(.type == "response.output_text.delta") | .delta'
+check "responses: the stream ends with response.completed" grep -q '"type":"response.completed"' "$BODY"
+check "responses: the upstream only saw markers" upstream local --arg dni "$DNI" --arg email "$EMAIL" \
+  'length == 1 and (.[0].body | contains("[PII:ES_DNI_") and (contains($dni) or contains($email) | not))'
+
+reset_mocks
+sso POST /v1/messages "$(messages "$ART9_TEXT" true)"
+check "messages: Art. 9 data is refused with 451" status_is 451
+sso POST /v1/responses "$(responses "$ART9_TEXT" true)"
+check "responses: Art. 9 data is refused with 451" status_is 451
+no_calls_at_all() { upstream local 'length == 0' && upstream frontier 'length == 0'; }
+check "agents: Art. 9 data caused no upstream call" no_calls_at_all
+
+log "budgets"
+state_is() { [[ $(field "$SSO_NS" teampolicy/backend-team '{.status.enforcementState}') == "$1" ]]; }
+# budget_header STATE asks for the highest tier and looks at the state in the answer. A new annotation makes the kubelet update the
+# mounted ConfigMap at once instead of within 90 seconds, which "reload" above has already waited for.
+budget_header() {
+  kubectl -n "$SSO_NS" annotate pods --all --overwrite "e2e=$RANDOM" >/dev/null
+  sso POST /v1/messages "$(messages "What next?")"
+  header_is X-Topology-Budget-State "$1"
+}
+pods "$SSO_NS" enterprise >"$WORK/pods.before"
+same_sso_pods() { pods "$SSO_NS" enterprise | cmp -s - "$WORK/pods.before"; }
+check "budget: 20 % is normal" poll 60 state_is normal
+check "budget: the pods know it" poll 150 budget_header normal
+mock corp POST "/__spend?team=backend-team&usd=42.5"
+check "budget: 85 % is soft-degraded" poll 60 state_is soft-degraded
+check "budget: the pods pick it up" poll 150 budget_header soft-degraded
+check "budget: the highest tier is now base" header_is X-Topology-Effective-Max-Tier base
+check "budget: and the base backend answers" header_is X-Topology-Backend openai-base
+mock corp POST "/__spend?team=backend-team&usd=52.5"
+check "budget: 105 % is hard-blocked" poll 60 state_is hard-blocked
+check "budget: the pods refuse the team" poll 150 budget_header hard-blocked
+check "budget: with 429" status_is 429
+check "budget: and the code budget_exceeded" json '.type == "error" and .error.code == "budget_exceeded"'
+sso POST /v1/chat/completions "$(chat hello)" "$JWT_OTHER"
+check "budget: other teams go on" status_is 200
+mock corp POST "/__spend?down=true"
+check "budget: Prometheus is down, and the policy says so" poll 60 condition_is "$SSO_NS" teampolicy/backend-team BudgetEvaluated False
+sso POST /v1/messages "$(messages hello)"
+check "budget: the last decision stays (keep-last)" status_is 429
+http GET "http://127.0.0.1:$SSO_ADMIN_PORT/api/v1/teams"
+check "budget: the admin API shows the team" json '.items[] | select(.name == "backend-team") | .budget.state == "hard-blocked" and .budget.limitUSD == 50'
+mock corp POST "/__spend?team=backend-team&usd=10"
+check "budget: it recovers" poll 150 budget_header normal
+check "budget: no pod was replaced" same_sso_pods
+
 # ---------------------------------------------------------------- leaks
 
 log "leaks"
-printf '%s\n' "$TOKEN_OLD" "$TOKEN_NEW" "$FRONTIER_TOKEN" "$IMAGES_TOKEN" "$DECISIONS_TOKEN" "$CLIENT_KEY" "$ADMIN_KEY" >"$WORK/tokens"
+printf '%s\n' "$TOKEN_OLD" "$TOKEN_NEW" "$FRONTIER_TOKEN" "$IMAGES_TOKEN" "$DECISIONS_TOKEN" "$CLIENT_KEY" "$ADMIN_KEY" \
+  "$ANTHROPIC_TOKEN" "$OPENAI_TOKEN" "$JWT" "$JWT_OTHER" >"$WORK/tokens"
 while read -r token; do printf '%s' "$token" | base64 -w0; echo; done <"$WORK/tokens" >"$WORK/tokens.b64"
 cat "$WORK/tokens.b64" >>"$WORK/tokens"
 printf '%s\n' "$DNI" "$IBAN" "$EMAIL" "$ART9_TEXT" >"$WORK/texts"
 logs() {
   local ns pod
-  for ns in "$SYSTEM_NS" "$QUICK_NS" "$FULL_NS"; do
+  for ns in "$SYSTEM_NS" "$QUICK_NS" "$FULL_NS" "$SSO_NS"; do
     for pod in $(kubectl -n "$ns" get pods -o name); do kubectl -n "$ns" logs "$pod" --all-containers --tail=-1 || return 1; done
   done
 }
@@ -527,7 +639,7 @@ clean() {
   shift
   "$@" >"$WORK/dump" 2>/dev/null && [[ -s $WORK/dump ]] && ! grep -qFf "$patterns" "$WORK/dump"
 }
-RESOURCES=domains,factualcards,guardpolicies,inferencebackends,loraadapters,topologygateways
+RESOURCES=domains,factualcards,guardpolicies,inferencebackends,loraadapters,teampolicies,topologygateways
 check "leaks: no token in a ConfigMap" clean "$WORK/tokens" kubectl get configmaps -A -o yaml
 check "leaks: no token in a resource or its status" clean "$WORK/tokens" kubectl get "$RESOURCES" -A -o yaml
 check "leaks: no token in a workload" clean "$WORK/tokens" kubectl get deployments,replicasets,pods,cronjobs,jobs -A -o yaml
@@ -540,6 +652,7 @@ check "leaks: no token in the admin API" clean_body
 # The controller must settle: no error left in the conditions after all of the above.
 check "final: the quickstart is Ready" gateway_ready "$QUICK_NS" quickstart 60s
 check "final: the full system is Ready" gateway_ready "$FULL_NS" full-system 60s
+check "final: the enterprise gateway is Ready" gateway_ready "$SSO_NS" enterprise 60s
 
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 ((FAILED == 0))

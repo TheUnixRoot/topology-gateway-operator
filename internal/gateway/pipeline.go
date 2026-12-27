@@ -69,7 +69,8 @@ type turn struct {
 	clientKey       string // x-api-key
 	version, beta   string // of the Anthropic API
 	requested       string // model named by the client
-	tier            string // tier named by the client
+	tier            string // tier named by the client, or the highest one of its team
+	lowered         bool   // because of the team
 	pin             string // upstream model named by the client
 
 	mem       *meteredBody // nil for a stored task
@@ -138,7 +139,11 @@ func tenantOf(cfg *config.GatewayConfig, r *http.Request) string {
 		id = "k:" + key + "\x00t:" + name
 	case name != "":
 		id = "t:" + name
-	case credential != "":
+	case credential == "": // clients of the Anthropic API have theirs in another header
+		if key, ok := clientToken(r); ok {
+			id = "k:" + key
+		}
+	default:
 		id = "k:" + credential
 	}
 	h := hmac.New(sha256.New, []byte(cfg.Namespace+"/"+cfg.Name))
@@ -205,6 +210,9 @@ func (t *turn) model(body map[string]any) {
 	if tier, ok := strings.CutPrefix(m, "topology-"); ok {
 		if config.TierRank(tier) >= 0 {
 			t.tier = tier
+		}
+		if m := t.limits.maxTier; m != "" && config.TierRank(t.tier) > config.TierRank(m) {
+			t.tier, t.lowered = m, true
 		}
 		return
 	}
@@ -356,7 +364,7 @@ func (t *turn) routeRequest(ctx context.Context) *oai.Error {
 		body, ep = t.chat, guard.EndpointChat
 	}
 	text := routingText(ep, body)
-	t.route = t.sn.router.Route(ctx, router.Query{TenantID: t.tenant, ConversationKey: t.session, OpeningKey: t.opening, Text: text, LocalOnly: t.localOnly, DryRun: t.dry})
+	t.route = t.sn.router.Route(ctx, router.Query{TenantID: t.tenant, ConversationKey: t.session, OpeningKey: t.opening, Text: text, LocalOnly: t.localOnly, DryRun: t.dry, Allowed: t.allowedDomains()})
 	if e := t.checkDomain(); e != nil {
 		return e
 	}
@@ -441,7 +449,7 @@ func (t *turn) routeRequest(ctx context.Context) *oai.Error {
 // that was decided. Otherwise cards, failover and telemetry would work with a tier that nobody serves.
 func (t *turn) followBackend() {
 	cs := t.candidates()
-	if t.tier != "" || len(cs) == 0 || cs[0].Tier == t.vsr.Tier {
+	if t.tier != "" && !t.lowered || len(cs) == 0 || cs[0].Tier == t.vsr.Tier {
 		return
 	}
 	t.vsr.Tier, t.vsr.Reason = cs[0].Tier, t.vsr.Reason+"_nearest"
@@ -488,10 +496,18 @@ func (t *turn) build(b *config.Backend, _ string) (map[string]any, error) {
 	if b.Local && t.sn.cfg.Policy.PII.SkipForLocalBackends {
 		src = t.insp.Original
 	}
+	var body map[string]any
 	if t.dialect != nil {
-		return t.buildDialect(b, src), nil
+		body = t.buildDialect(b, src)
+	} else {
+		body = oai.Clone(src).(map[string]any)
 	}
-	body := oai.Clone(src).(map[string]any)
+	if t.team != nil {
+		dropModelLists(body)
+	}
+	if t.dialect != nil {
+		return body, nil
+	}
 	switch t.ep {
 	case guard.EndpointChat:
 		cards.Compose(body, t.prompt, t.sel)
@@ -499,6 +515,9 @@ func (t *turn) build(b *config.Backend, _ string) (map[string]any, error) {
 	case guard.EndpointSystemOne:
 		addFacts(body, t.sel)
 	case guard.EndpointBatches:
+		if t.team != nil {
+			setBatchModels(body, b)
+		}
 		t.tagBatch(body, b)
 	}
 	return body, nil // the client sets the model

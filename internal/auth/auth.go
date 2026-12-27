@@ -70,6 +70,9 @@ type Options struct {
 	Client *http.Client     // for the provider; its timeout and redirect policy are replaced
 	Now    func() time.Time // for the claims and for the cooldown of the key set
 	Log    *slog.Logger
+	// Previous verifier. The new one starts with its keys when both read them from the same place, so that a change of another
+	// setting does not lock everybody out while the provider is away.
+	Previous *Verifier
 }
 
 // Verifier checks the tokens of one provider. It is safe for concurrent use.
@@ -120,6 +123,12 @@ func New(o config.OIDC, opts Options) *Verifier {
 	v.parser = jwt.NewParser(jwt.WithValidMethods(methods), jwt.WithIssuer(o.IssuerURL), jwt.WithAudience(o.Audience),
 		jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(time.Duration(o.ClockSkewSeconds)*time.Second),
 		jwt.WithTimeFunc(v.now), jwt.WithStrictDecoding())
+	if p := opts.Previous; p != nil && p.o.IssuerURL == o.IssuerURL && p.o.JWKSURL == o.JWKSURL {
+		p.mu.Lock()
+		v.lastGood = p.lastGood
+		v.keys.Store(p.keys.Load())
+		p.mu.Unlock()
+	}
 	return v
 }
 
@@ -134,12 +143,23 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	case len(token) > maxTokenBytes:
 		return nil, refuse(ResultMalformed, "the token is too large")
 	}
-	claims := jwt.MapClaims{}
+	var claims jwt.MapClaims
 	looked := false
-	_, err := v.parser.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
-		looked = true
-		return v.candidates(ctx, t)
-	})
+	parse := func() error {
+		claims = jwt.MapClaims{}
+		_, err := v.parser.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
+			looked = true
+			return v.candidates(ctx, t)
+		})
+		return err
+	}
+	keys := v.keys.Load()
+	err := parse()
+	if errors.Is(err, jwt.ErrTokenSignatureInvalid) { // some providers change a key without a new id
+		if v.refresh(ctx, true); v.keys.Load() != keys {
+			err = parse()
+		}
+	}
 	var own *Error
 	switch {
 	case err == nil:
@@ -170,6 +190,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	sub, _ := claims["sub"].(string)
 	if !usableName(sub) {
 		return nil, refuse(ResultBadClaims, "the token has no usable subject")
+	}
+	if groupsElsewhere(claims, v.o.GroupsClaim) {
+		return nil, refuse(ResultBadClaims, "the token does not hold the groups of the user, because there are too many: the identity provider must be told to write only those that matter")
 	}
 	exp, _ := claims.GetExpirationTime()
 	return &Identity{Subject: sub, User: user(claims, v.o.UsernameClaim, sub), Groups: groups(claims, v.o.GroupsClaim), Expires: exp.Time}, nil
@@ -268,6 +291,19 @@ func groups(c jwt.MapClaims, claim string) []string {
 		}
 	}
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+}
+
+// groupsElsewhere reports a token that only refers to its groups: a distributed claim (OpenID Connect Core 5.6.2), which Entra ID uses
+// for users of many groups. Without this check they would lose the restrictions of their team, and nobody would notice.
+func groupsElsewhere(c jwt.MapClaims, claim string) bool {
+	if names, ok := c["_claim_names"].(map[string]any); ok {
+		first, _, _ := strings.Cut(claim, ".")
+		if names[claim] != nil || names[first] != nil {
+			return true
+		}
+	}
+	has := c["hasgroups"]
+	return claim == "groups" && c[claim] == nil && (has == true || has == "true")
 }
 
 // TeamFor returns the team of a caller; teams are in the order of the configuration, by priority and name. An identity takes the

@@ -210,6 +210,13 @@ func (t *turn) within(l limits) []*config.Backend {
 	return t.sn.client.Candidates(r)
 }
 
+func (t *turn) allowedDomains() []string {
+	if t.team == nil {
+		return nil
+	}
+	return t.team.AllowedDomains
+}
+
 // checkDomain refuses the domains that the team may not use. A second domain only lends its prompt and cards, so it is left out.
 func (t *turn) checkDomain() *oai.Error {
 	if t.team == nil || len(t.team.AllowedDomains) == 0 {

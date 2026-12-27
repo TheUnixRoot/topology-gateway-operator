@@ -490,3 +490,36 @@ func TestRefreshInterval(t *testing.T) {
 		}
 	}
 }
+
+// A provider may change its only key without a new id, or without any id at all.
+func TestRotationWithoutANewID(t *testing.T) {
+	for _, kid := range []string{"", "default"} {
+		jwk := func(k *ecdsa.PrivateKey) obj {
+			m := authtest.JWK(k.Public())
+			delete(m, "kid")
+			if kid != "" {
+				m["kid"] = kid
+			}
+			return m
+		}
+		newKey := func() *ecdsa.PrivateKey {
+			k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return k
+		}
+		header := obj{}
+		if kid != "" {
+			header["kid"] = kid
+		}
+		first, second := newKey(), newKey()
+		s := serveKeys(t, jwk(first))
+		c := newClock()
+		v := newVerifier(s.o, c)
+		expect(t, v, authtest.Sign(t, "ES256", first, header, s.claims()), ResultOK)
+		s.set(keySet(jwk(second)))
+		expect(t, v, authtest.Sign(t, "ES256", second, header, s.claims()), ResultOK)
+		expect(t, v, authtest.Sign(t, "ES256", first, header, s.claims()), ResultBadSignature)
+	}
+}

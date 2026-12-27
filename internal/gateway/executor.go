@@ -221,9 +221,19 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 	t.tenant = task.Tenant
 	team := t.sn.cfg.Team(task.Team)
 	if team == nil {
-		team, _ = auth.TeamFor(t.sn.cfg.Teams, nil) // the policy went away
+		team, ok = auth.TeamFor(t.sn.cfg.Teams, nil) // the policy went away
+		if task.Team != "" && team == nil && len(t.sn.cfg.Teams) > 0 {
+			e := errNoTeam() // what the user gets for a new request
+			return batch.Outcome{Status: e.Status, Body: json.RawMessage(oai.Encode(e.Body())), Error: e.Code}, nil
+		}
 	}
-	if t.join(team); team != nil && team.Budget != nil && team.Budget.Action == config.ActionBlock {
+	t.join(team)
+	for _, ep := range []guard.Endpoint{t.ep, guard.EndpointBatchTask} {
+		if e := t.mayUse(ep); e != nil {
+			return batch.Outcome{Status: e.Status, Body: json.RawMessage(oai.Encode(e.Body())), Error: e.Code}, nil
+		}
+	}
+	if team != nil && team.Budget != nil && team.Budget.Action == config.ActionBlock {
 		return batch.Outcome{NotBefore: time.Now().Add(teamRetry)}, nil // it keeps its attempts until there is budget again
 	}
 	t.model(body)
