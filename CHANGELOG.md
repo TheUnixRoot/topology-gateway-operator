@@ -35,7 +35,7 @@ Single sign-on, teams with budgets, and the APIs of coding agents. Still no data
 - Personal data passed unredacted in base64 text with blanks or extra padding, and tool results that are JSON objects were not read
   completely.
 - The Art. 9 detector missed plain sentences about a named person ("David is HIV positive") and members of "a trade union". It no longer
-  refuses common words of developers, such as "framework-agnostic" or "converting to int".
+  refuses a closed list of technical phrases, such as "framework-agnostic" or "converting to int", nor names of authors in mail headers.
 - Generated images and images in the results of MCP tools were read as text.
 - The status of a gateway could be rewritten without end when a cache returned its objects in another order.
 

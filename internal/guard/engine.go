@@ -59,14 +59,14 @@ func NewEngine(p config.Policy) (*Engine, error) {
 			return nil, fmt.Errorf("policy.art9.disabledCategories: unknown category %q", c)
 		}
 	}
-	tech := lx.technicals()
+	lx.addTechnical()
 	for i, c := range lx.cats {
 		if slices.Contains(p.Art9.DisabledCategories, c) {
 			continue
 		}
 		for kind, l := range [][]string{kStrong: lx.rules.Strong[c], kWeak: lx.rules.Weak[c], kSelf: lx.rules.Self[c]} {
 			for _, t := range l {
-				lx.add(t, term{termKind(kind), i, lx.rules.Weights["strong_personal"], tech[t]})
+				lx.add(t, term{termKind(kind), i, lx.rules.Weights["strong_personal"], nil})
 			}
 		}
 	}

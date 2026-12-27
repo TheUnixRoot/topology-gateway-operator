@@ -250,9 +250,10 @@ straight to a provider with `input_file_id` of `/v1/batches`. Such requests say 
 live in each replica. Special-category data counts when the text is about somebody: "my son", "she has", an e-mail address or an id, or
 one of about 400 common given names in front of a verb ("Marta tiene ..."). A name that the list does not know is no such context, nor is
 one without its capital letter, so "Nerys has diabetes" passes. Racial or ethnic origin has no category of its own; `art9.extraRules`
-can add terms for it under one of the six. Some words have a technical meaning as well (`framework-agnostic`, the fingerprint of a
-key, a member of a C union): next to a technical word they are let through, unless the sentence is about somebody, and elsewhere they
-can still be refused. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
+can add terms for it under one of the six. Some 270 whole phrases with a technical meaning are let through, such as
+`framework-agnostic`, `converting to int` or `sha256 fingerprint` (`technical` in [rules.json](internal/guard/rules.json)). Every other
+use of such a word is judged as if it were about a person, so "the fingerprint of the certificate" is refused in a text with an e-mail
+address. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
 
 ## HTTP API
 
