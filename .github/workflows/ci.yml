@@ -42,6 +42,32 @@ jobs:
       - run: make helm
       - run: make test
 
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make cover
+
+  # The load generator and the mock upstream must build, and a short run must work.
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make bench-build
+      - run: go test ./bench/...
+
   helm:
     runs-on: ubuntu-latest
     timeout-minutes: 10

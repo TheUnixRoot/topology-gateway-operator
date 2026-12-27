@@ -1,0 +1,20 @@
+# LiteLLM proxy for run-vs-litellm.sh. Same upstream and same duties as topology-config.yaml in the passthrough scenario: no keys, no
+# database, one model name. Retries, callbacks and message logging are off, which only makes LiteLLM faster.
+model_list:
+  - model_name: topology-auto
+    litellm_params:
+      model: openai/mock-base
+      api_base: http://127.0.0.1:18181/v1
+      api_key: none # the mock takes any
+      input_cost_per_token: 0.0000005
+      output_cost_per_token: 0.000002
+litellm_settings:
+  num_retries: 0
+  request_timeout: 60
+  telemetry: false
+router_settings:
+  num_retries: 0
+  disable_cooldowns: true
+general_settings:
+  dangerously_permit_weak_or_unset_master_key: true # loopback only; the gateway under test asks for no key either
+  disable_spend_logs: true
