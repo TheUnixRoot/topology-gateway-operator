@@ -228,7 +228,8 @@ func TestNetworkErrorsAreCleaned(t *testing.T) {
 		})
 	}
 
-	// The host names of a certificate are compared, and quoted in the error, before anybody asks who signed it.
+	// The host names of a certificate are compared, and quoted in the error, before anybody asks who signed it. With roots of its own Go
+	// does that itself on every system; macOS and Windows refuse such a certificate in words of their own.
 	home(t)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	must(t, err)
@@ -241,7 +242,9 @@ func TestNetworkErrorsAreCleaned(t *testing.T) {
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 	srv.StartTLS()
 	defer srv.Close()
-	r := newIDP(t).run("login", "--gateway", strings.Replace(srv.URL, "127.0.0.1", "localhost", 1))
+	r := newIDP(t).command(t.Context(), func(a *app) {
+		a.http.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()}}
+	}, "login", "--gateway", strings.Replace(srv.URL, "127.0.0.1", "localhost", 1))
 	if r.code != exitError || !strings.Contains(r.errOut, "evil.example") {
 		t.Errorf("the certificate was not looked at: %+v", r)
 	}

@@ -311,7 +311,9 @@ func TestConfigureAndOddFiles(t *testing.T) {
 	must(t, os.WriteFile(target, []byte("{}"), 0o600))
 	must(t, os.Symlink(target, file))
 	r := write()
-	if has(t, r.errOut, "symbolic link to "+target); r.code != exitError {
+	real, err := filepath.EvalSymlinks(target) // the temporary directory of macOS is behind a link too
+	must(t, err)
+	if has(t, r.errOut, "symbolic link to "+real); r.code != exitError {
 		t.Errorf("%+v", r)
 	}
 	if b, _ := os.ReadFile(target); string(b) != "{}" {
@@ -361,9 +363,13 @@ func TestShellForms(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	dir := filepath.Join(t.TempDir(), "it's $(here) & \"there\"")
+	name := `it's $(here) & "there"`
+	if runtime.GOOS == "windows" {
+		name = strings.ReplaceAll(name, `"`, "") // not allowed in a file name
+	}
+	dir := filepath.Join(t.TempDir(), name)
 	must(t, os.Mkdir(dir, 0o700))
-	fake := filepath.Join(dir, "topology")
+	fake := filepath.ToSlash(filepath.Join(dir, "topology")) // as the sh of Git for Windows wants it
 	must(t, os.WriteFile(fake, []byte("#!/bin/sh\nprintf '%s' \"$1|$2|$3\"\n"), 0o700))
 	a := newApp(os.Stdout, os.Stderr, "test")
 	a.goos, a.self = "linux", func() string { return fake }
@@ -392,7 +398,10 @@ func TestShellForms(t *testing.T) {
 	d = &document{}
 	p.edit(d)
 	must(t, os.WriteFile(p.path, d.src, 0o600))
-	got := run("COPILOT_PROVIDER_API_KEY=foreign\nexport COPILOT_PROVIDER_API_KEY\n" + p.notes[1] + "\nprintf '%s\\n%s\\n' \"${COPILOT_PROVIDER_API_KEY-gone}\" \"$COPILOT_PROVIDER_BASE_URL\"; eval \"$COPILOT_PROVIDER_API_KEY_COMMAND\"")
+	if want := "  . " + a.quote(p.path); p.notes[1] != want {
+		t.Errorf("note: %s, want %s", p.notes[1], want)
+	}
+	got := run("COPILOT_PROVIDER_API_KEY=foreign\nexport COPILOT_PROVIDER_API_KEY\n. " + a.quote(filepath.ToSlash(p.path)) + "\nprintf '%s\\n%s\\n' \"${COPILOT_PROVIDER_API_KEY-gone}\" \"$COPILOT_PROVIDER_BASE_URL\"; eval \"$COPILOT_PROVIDER_API_KEY_COMMAND\"")
 	if got != "gone\n"+odd+"/v1\n"+want {
 		t.Errorf("script: %s", got)
 	}
