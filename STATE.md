@@ -10,7 +10,7 @@
 | V2-H1 OIDC/JWT and TeamPolicy in the data plane | done |
 | V2-H2 `POST /v1/responses` and `POST /v1/messages` | done |
 | V2-H3 `TeamPolicy` CRD, budgets from Prometheus | pending |
-| V2-H4 `topology` CLI | pending |
+| V2-H4 `topology` CLI | done |
 | V2-H5 `bench/` against LiteLLM | pending |
 | V2-H6 kind e2e, CI, two adversarial rounds | pending |
 | V2-H7 Verification, documents, `DONE_V2.flag` | pending |

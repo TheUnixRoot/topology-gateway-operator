@@ -92,9 +92,22 @@ verify: check-fmt vet check-drift check-leaks helm-lint test ## Run every local 
 
 ##@ Build
 .PHONY: build
-build: ## Build both binaries in ./bin.
+build: ## Build the gateway, the operator and the command-line tool in ./bin.
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(LOCALBIN)/gateway ./cmd/gateway
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(LOCALBIN)/operator ./cmd/operator
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(LOCALBIN)/topology ./cmd/topology
+
+DIST ?= dist
+CLI_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+
+.PHONY: cli-dist
+cli-dist: ## Cross-compile the command-line tool for every platform into ./dist, with checksums.
+	mkdir -p $(DIST)
+	for p in $(CLI_PLATFORMS); do \
+	  out=topology_$${p%/*}_$${p#*/}; [[ $$p != windows/* ]] || out=$$out.exe; \
+	  CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} go build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" ./cmd/topology; \
+	done
+	cd $(DIST) && sha256sum topology_*_* > topology-checksums.txt
 
 .PHONY: docker-build
 docker-build: ## Build both images.

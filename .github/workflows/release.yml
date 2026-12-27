@@ -65,7 +65,8 @@ jobs:
           go-version-file: go.mod
       - run: make helm
       - run: ./bin/helm package charts/topology-gateway-operator --version "${TAG#v}" --app-version "$TAG" --destination dist
-      - name: Attach the chart to the release, and create the release when nobody has
+      - run: make cli-dist VERSION="$TAG"
+      - name: Attach the chart and the command-line tool to the release, and create the release when nobody has
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             awk -v head="## [${TAG#v}]" 'index($0, "## ") == 1 {on = index($0, head) == 1; next} on && !/^\[/' CHANGELOG.md > dist/notes.md
@@ -73,4 +74,4 @@ jobs:
             case "$TAG" in *-*) prerelease=--prerelease ;; esac
             gh release create "$TAG" --verify-tag --title "$TAG" --notes-file dist/notes.md $prerelease
           fi
-          gh release upload "$TAG" dist/*.tgz --clobber
+          gh release upload "$TAG" dist/*.tgz dist/topology_* dist/topology-checksums.txt --clobber
