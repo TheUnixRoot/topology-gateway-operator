@@ -223,7 +223,7 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 | Team | endpoints, domains, tier and budget of the `TeamPolicy` | `403` `429` |
 | Parse | JSON up to 32 MiB and 1,000,000 values. Compressed and multipart bodies cannot be inspected and are refused | `400` `413` `415` |
 | 1 | **GDPR Art. 9** detector: an embedded English and Spanish lexicon, configurable | `451 gdpr_art9_blocked` |
-| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, API keys. Checksums are verified. Text behind JSON escapes or URL encoding is read too, and so are text files sent as base64 (UTF-8, Latin-1 and UTF-16) | |
+| 2 | **PII** becomes `[PII:TYPE_N]`: Spanish DNI/NIE, IBAN, cards, e-mail, phone, IPv4, Chinese resident ID and phone, and **credentials**: the keys of more than 60 services, private keys, and passwords and tokens named in the text (`DB_PASSWORD=...`, "the password is ..."). Checksums are verified. Text behind JSON escapes or URL encoding is read too, and so are text files sent as base64 (UTF-8, Latin-1 and UTF-16) | |
 | 3 | **Loops and cost**: repeated tool calls, identical requests, worst-case price | `429` |
 | 4 | **System 0**: domain, tier, cards and adapter, on redacted text only | |
 | 5 | **Upstream** with a circuit breaker per backend and failover | `502` `503` `504` |
@@ -244,16 +244,19 @@ Every endpoint runs the same steps in the same order. A step that refuses ends t
 - The credential of a backend never reaches a client: an error, or any other answer or stream event that quotes it, is replaced
   or refused. Only dummies shorter than 16 characters (`none`, `EMPTY`) may appear inside a normal answer.
 
-**What it does not do.** The detectors are lexical and read text. They do not look into images, audio, PDFs or files uploaded
-straight to a provider with `input_file_id` of `/v1/batches`. Such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or
-`REDACT` when something else in them was redacted. A base64 file quoted inside a longer text is not decoded. The detectors can miss personal data in unusual spellings, and loop counters
-live in each replica. Special-category data counts when the text is about somebody: "my son", "she has", an e-mail address or an id, or
-one of about 400 common given names in front of a verb ("Marta tiene ..."). A name that the list does not know is no such context, nor is
-one without its capital letter, so "Nerys has diabetes" passes. Racial or ethnic origin has no category of its own; `art9.extraRules`
-can add terms for it under one of the six. Some 270 whole phrases with a technical meaning are let through, such as
-`framework-agnostic`, `converting to int` or `sha256 fingerprint` (`technical` in [rules.json](internal/guard/rules.json)). Every other
-use of such a word is judged as if it were about a person, so "the fingerprint of the certificate" is refused in a text with an e-mail
-address. Treat the gateway as a strong layer, not as the whole of your GDPR compliance.
+**What it does not do.** The detectors are lexical and read text. They do not look into images, audio, PDFs or files uploaded straight to a
+provider with `input_file_id` of `/v1/batches`. Such requests say `X-Topology-Guard-Action: ALLOW_UNINSPECTED`, or `REDACT` when something
+else in them was redacted. A password with blanks, a key named only after its service (`dropbox: ...`), or a bare token without a known
+format is not recognised. Credentials in the URL of an image or a file and in the `headers` and `authorization` of an `mcp` tool are left as
+they are, because the provider needs them. Only `sk-`, GitHub and AWS keys and JWTs are redacted there too, as in `v0.2.0`. A base64 file
+quoted inside a longer text is not decoded. The detectors can miss personal data in unusual spellings, and loop counters live in each
+replica. Special-category data counts when the text is about somebody: "my son", "she has", an e-mail address or an id, or one of about 400
+common given names in front of a verb ("Marta tiene ..."). A name that the list does not know is no such context, nor is one without its
+capital letter, so "Nerys has diabetes" passes. Racial or ethnic origin has no category of its own; `art9.extraRules` can add terms for it
+under one of the six. Some 270 whole phrases with a technical meaning are let through, such as `framework-agnostic`, `converting to int` or
+`sha256 fingerprint` (`technical` in [rules.json](internal/guard/rules.json)). Every other use of such a word is judged as if it were about
+a person, so "the fingerprint of the certificate" is refused in a text with an e-mail address. Treat the gateway as a strong layer, not as
+the whole of your GDPR compliance.
 
 ## HTTP API
 
@@ -435,7 +438,7 @@ A tag `v*` publishes the images for amd64 and arm64, the chart and the `topology
 
 ### Verified results
 
-Measured on 2026-12-27 on one Linux amd64 machine with 4 shared cores: Go 1.27.5, envtest 1.38.0, kind v0.33.0 with Kubernetes
+Measured for `v0.2.0` on 2026-12-27 on one Linux amd64 machine with 4 shared cores: Go 1.27.5, envtest 1.38.0, kind v0.33.0 with Kubernetes
 1.34.0. `make verify`, `make e2e` and `make bench` repeat them.
 
 | Check | Result |
@@ -456,6 +459,19 @@ The providers, the identity provider and Prometheus of these tests are mocks. Co
 Anthropic were run against mock providers. CI runs the tests of the `topology` command on macOS and Windows too. Not tested: live
 providers, a real identity provider or Prometheus server, cert-manager, a real autoscaler, the arm64 images, and a real sign-in or a
 coding agent on macOS and Windows.
+
+## Acknowledgements
+
+The detection of credentials builds on the work of others, and is better for it:
+
+- [**privacy-filter**](https://github.com/packyme/privacy-filter) by [PackyMe](https://www.packyapi.com), a filter for personal data and
+  secrets in front of LLMs. The idea of reading a password from the words before it, the lists of what is *not* a secret, the support for
+  Chinese, and 20 of our test cases come from there. If you want such a filter as a Go package or a small HTTP or gRPC service, without
+  Kubernetes, use theirs.
+- [**gitleaks**](https://github.com/gitleaks/gitleaks) and its contributors, who collected the formats of the keys that both projects use.
+
+Both are MIT licensed. We rewrote their rules for our scanner, so mistakes in them are ours. Neither project is affiliated with this one.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the details and the licenses.
 
 ## License
 

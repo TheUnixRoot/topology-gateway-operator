@@ -25,6 +25,7 @@ LABEL org.opencontainers.image.title="topology-gateway-operator" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.revision="$REVISION"
+COPY LICENSE THIRD_PARTY_NOTICES.md /licenses/
 COPY --from=build /out/operator /operator
 USER 65532:65532
 ENTRYPOINT ["/operator"]

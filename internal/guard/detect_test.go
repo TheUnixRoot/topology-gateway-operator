@@ -332,6 +332,9 @@ var adversarial = map[string]string{
 	"rule_prefix": "aa bb ", "distinct": "",
 	"backslashes": `\`, "line_breaks": `\n`, "escaped_letters": `\\u0061`, "percent": "%25", "entities": "&amp;", "ampersands": "&", "escaped_dni": `\n12345678Z`, "escaped_at": `\na%40`,
 	"query": "?a=1+", "form": "a=1+", "blanks": "+1", "pairs": "&a=612+",
+	"password": "password=", "password_is": "password is ", "token_value": "token=aB3xK9pLmN,", "chinese": "密码是", "pem": "-----BEGIN PRIVATE KEY-----", "pem_line": "-----BEGIN PRIVATE KEY-----\nMII ",
+	"slack": "xoxb-", "azure": "ab1Q~", "curl": "curl -u a:", "bearer": "bearer ", "bot": "12345:A", "flags": "--token ", "separators": "=:", "commas": "pwd=a1,b,", "atlas": "a.atlasv1.", "named_rejected": "token=1", "secrets": "secret:", "quoted": `token="`, "single": "pwd='a1", "base64_keys": "ZXlK1/", "airtable": "pat1.",
+	"kubeconfig": "LS0tLS1CRUdJTiBQUklWQVRF/", "user_info": "a://b:c", "user_infos": "://:", "slashes_quote": `=\"\\`, "values": "value: ", "elements": "<password>", "html_keys": "-----BEGIN PRIVATE KEY-----<br>", "html_keys_open": "-----BEGIN PRIVATE KEY-----<br", "curl_templates": "/curl/-u,/:${", "curl_variables": "/curl/-u,/:$$/", "named_templates": "password=${", "plus_entities": "]&#92;是=}+", "element_ends": ">", "sentences": "password for a ", "arguments": `"--pass","`, "pem_lines": "-----BEGIN PRIVATE KEY-----\na:", "pem_cut": "-----BEGIN PRIVATE KEY-----\nx " + strings.Repeat("aB3+", 16) + "\n", "pass_ends": "PASS_1=", "types": "pwd: str = ", "pem_numbers": "-----BEGIN PRIVATE KEY-----1 ",
 }
 
 // repeated builds an adversarial text; "distinct" has a different address each time, so that every marker is new.

@@ -3,6 +3,32 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/). The API is `v1alpha1`: it can still change between minor versions.
 
+## [Unreleased]
+
+### Added
+
+- **Credentials.** The PII guard finds the keys of more than 60 services (Google, Slack, GitLab, Stripe, Hugging Face, npm, Entra ID, Vault
+  and others), private keys in PEM, and passwords and tokens that the text names: `DB_PASSWORD=...`, "la contraseña es ...", `密码是...`,
+  `Authorization: Basic ...`, `curl -u name:...`, `postgres://name:...@host`, `{"password": "..."}` in the input of a tool. They become
+  `[PII:SECRET_KEY_N]`, as API keys did before, and are put back in the answer. Quotes, backslashes and line breaks in them are written as
+  the place needs it that they go back to: an answer, JSON, code, a shell or the argument of a tool. The rules are adapted from
+  [privacy-filter](https://github.com/packyme/privacy-filter) by PackyMe and from [gitleaks](https://github.com/gitleaks/gitleaks); see
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Random samples of 109 of the 221 rules with a pattern are found by their format alone,
+  and of 186 when the name in front says what they are (`DATADOG_ACCESS_TOKEN=...`). Before, it was 8.
+- What a provider reads itself keeps these credentials: the URL of an image or a file, and the `headers` and `authorization` of an `mcp` tool.
+  `sk-`, GitHub and AWS keys and JWTs are redacted there too, as in `v0.2.0`.
+- Chinese resident IDs and mobile phones with their country code, as `CN_RESIDENT_ID` and `PHONE_CN`. Like other personal numbers, they say
+  who a text is about, so a request with one of them and Art. 9 data is refused.
+
+### Changed
+
+- Numbers and keys that touch Chinese, Japanese or Korean text are found. These languages write no blanks.
+- The images contain the license and the notices of third parties in `/licenses`.
+
+### Fixed
+
+- A text of a few hundred KB with many `&#92;` and `+` kept the PII guard busy for seconds: 96 KB took one second in `v0.2.0`, and now 6 ms.
+
 ## [0.2.0] - 2026-12-27
 
 Single sign-on, teams with budgets, and the APIs of coding agents. Still no database, no Redis and no `Secret` per person.
