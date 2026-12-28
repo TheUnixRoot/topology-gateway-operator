@@ -671,7 +671,7 @@ func TestRejectedTaskCostsNothing(t *testing.T) {
 	})
 	x := NewExecutor(r.srv)
 	cost := func() bool {
-		return strings.Contains(do(t, "GET", r.admin.URL+"/metrics", nil).raw, `topology_gateway_cost_usd_total{backend="cloud"} 1`)
+		return strings.Contains(do(t, "GET", r.admin.URL+"/metrics", nil).raw, `topology_gateway_cost_usd_total{backend="cloud",gateway="test",namespace="",team="",tier="base"} 1`)
 	}
 	if o := execute(t, x, stored("systemone", decision("x"), false)); o.Error != "upstream_rejected" || cost() {
 		t.Errorf("%+v, charged: %v", o, cost())

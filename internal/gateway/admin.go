@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ func (s *Server) AdminHandler() http.Handler {
 	get("loras", s.adminLoRAs)
 	get("guard", s.adminGuard)
 	get("batch/stats", s.adminBatch)
+	get("teams", s.adminTeams)
 	api.HandleFunc("GET /api/v1/openapi.json", func(w http.ResponseWriter, _ *http.Request) {
 		b, err := docs.OpenAPIJSON()
 		if err != nil {
@@ -163,8 +165,8 @@ func (s *Server) adminStatus(_ context.Context, sn *snapshot) any {
 		"uptimeSeconds": int64(time.Since(s.started).Seconds()),
 		"routing": map[string]any{"mode": c.Routing.Mode, "effectiveMode": effective, "embeddingBackend": name, "embeddingModel": model,
 			"vsrEnabled": c.Routing.VSREnabled, "centroidsReady": ready, "centroidsTotal": total},
-		"endpoints": map[string]any{"chat": c.Endpoints.Chat, "systemOne": c.Endpoints.SystemOne, "images": c.Endpoints.Images, "batch": c.Endpoints.Batch.Enabled, "offpeak": sn.store != nil},
-		"counts":    map[string]any{"backends": len(c.Backends), "domains": len(c.Domains), "cards": len(c.Cards), "loras": len(c.LoRAs)},
+		"endpoints": map[string]any{"chat": c.Endpoints.Chat, "systemOne": c.Endpoints.SystemOne, "images": c.Endpoints.Images, "responses": c.Endpoints.Responses, "messages": c.Endpoints.Messages, "batch": c.Endpoints.Batch.Enabled, "offpeak": sn.store != nil},
+		"counts":    map[string]any{"backends": len(c.Backends), "domains": len(c.Domains), "cards": len(c.Cards), "loras": len(c.LoRAs), "teams": len(c.Teams)},
 		"cache":     map[string]any{"hits": cs.Hits, "misses": cs.Misses, "entries": cs.Entries, "pins": cs.Pins},
 		"requests":  map[string]any{"total": requests, "byStatus": nonNil(tot.Status)}, "lastReload": last, "degraded": degraded,
 	}
@@ -183,7 +185,7 @@ func (s *Server) adminBackends(_ context.Context, sn *snapshot) any {
 			host = u.Host
 		}
 		br := map[string]any{"state": st.Breaker, "consecutiveFailures": st.ConsecutiveFailures, "openUntil": st.OpenUntil}
-		items = append(items, map[string]any{"name": b.Name, "host": host, "local": b.Local, "tier": b.Tier, "priority": b.Priority, "auth": b.Auth,
+		items = append(items, map[string]any{"name": b.Name, "host": host, "local": b.Local, "tier": b.Tier, "priority": b.Priority, "protocol": cmp.Or(b.Protocol, config.ProtocolOpenAI), "auth": b.Auth,
 			"capabilities": b.Capabilities, "models": b.Models, "credentialReady": st.CredentialReady, "breaker": br,
 			"requests": st.Requests, "failures": st.Failures, "failoversFrom": tot.Failovers[b.Name]})
 	}

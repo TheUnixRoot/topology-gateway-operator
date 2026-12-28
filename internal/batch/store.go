@@ -57,7 +57,7 @@ CREATE TABLE results  (seq INTEGER PRIMARY KEY REFERENCES tasks(seq) ON DELETE C
 CREATE TABLE meta     (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 `
 
-const taskColumns = `seq, id, tenant, endpoint, status, local_only, priority, attempts, http_status, backend, error, created_at, started_at, finished_at`
+const taskColumns = `seq, id, tenant, team, endpoint, status, local_only, priority, attempts, http_status, backend, error, created_at, started_at, finished_at`
 
 // Store is the task queue. It is safe for concurrent use. One process owns the file: a second Open fails.
 type Store struct {
@@ -146,17 +146,33 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	switch {
 	case v == schemaVersion:
-		return nil
+		if err := addTeam(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit()
 	case v > schemaVersion:
 		return fmt.Errorf("schema version %d is newer than this release (%d)", v, schemaVersion)
 	}
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
+	if err := addTeam(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = `+strconv.Itoa(schemaVersion)); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// addTeam adds the column of 0.2.0. It keeps the version of the schema, because 0.1.0 can go on using such a file.
+func addTeam(ctx context.Context, tx *sql.Tx) error {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'team'`).Scan(&n); err != nil || n > 0 {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN team TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 // Close releases the file. Tasks still running are recovered by the next Open.
@@ -199,7 +215,7 @@ func (s *Store) nowMilli() int64 { return s.now().UnixMilli() }
 func scanTask(scan func(...any) error) (seq int64, t Task, err error) {
 	var created int64
 	var started, finished sql.NullInt64
-	err = scan(&seq, &t.ID, &t.Tenant, &t.Endpoint, &t.Status, &t.LocalOnly, &t.Priority, &t.Attempts, &t.HTTPStatus, &t.Backend, &t.Error,
+	err = scan(&seq, &t.ID, &t.Tenant, &t.Team, &t.Endpoint, &t.Status, &t.LocalOnly, &t.Priority, &t.Attempts, &t.HTTPStatus, &t.Backend, &t.Error,
 		&created, &started, &finished)
 	t.CreatedAt = time.UnixMilli(created).UTC()
 	at := func(n sql.NullInt64) *time.Time {
@@ -220,11 +236,11 @@ func (s *Store) Enqueue(ctx context.Context, t Task) (Task, error) {
 	}
 	var raw [12]byte
 	_, _ = rand.Read(raw[:]) // never fails
-	out := Task{ID: "task_" + hex.EncodeToString(raw[:]), Tenant: t.Tenant, Endpoint: t.Endpoint, Status: StatusPending,
+	out := Task{ID: "task_" + hex.EncodeToString(raw[:]), Tenant: t.Tenant, Team: t.Team, Endpoint: t.Endpoint, Status: StatusPending,
 		LocalOnly: t.LocalOnly, Priority: t.Priority, CreatedAt: time.UnixMilli(s.nowMilli()).UTC()}
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		r, err := tx.ExecContext(ctx, `INSERT INTO tasks (id, tenant, endpoint, status, local_only, priority, created_at) VALUES (?,?,?,'pending',?,?,?)`,
-			out.ID, out.Tenant, out.Endpoint, out.LocalOnly, out.Priority, out.CreatedAt.UnixMilli())
+		r, err := tx.ExecContext(ctx, `INSERT INTO tasks (id, tenant, team, endpoint, status, local_only, priority, created_at) VALUES (?,?,?,?,'pending',?,?,?)`,
+			out.ID, out.Tenant, out.Team, out.Endpoint, out.LocalOnly, out.Priority, out.CreatedAt.UnixMilli())
 		if err != nil {
 			return err
 		}

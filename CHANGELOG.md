@@ -3,6 +3,71 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/). The API is `v1alpha1`: it can still change between minor versions.
 
+## [0.2.0] - 2026-12-27
+
+Single sign-on, teams with budgets, and the APIs of coding agents. Still no database, no Redis and no `Secret` per person.
+
+### Added
+
+- **Single sign-on.** `spec.gatewayAuth.oidc` accepts the tokens of any OpenID Connect provider (Keycloak, Entra ID, Okta and others) and
+  verifies them in memory.
+- **`TeamPolicy`**, the seventh kind: which tiers, domains and endpoints a group may use, the highest cost of one request, and a budget.
+- **Budgets.** The operator asks Prometheus for the cost of each team. At 80 % the gateway lowers the tier or stays on local backends, at
+  100 % it answers `429 budget_exceeded`. No pod restarts for it.
+- **`POST /v1/responses` and `POST /v1/messages`** (with `count_tokens`) for Codex, Claude Code and other agents. They go through the same
+  pipeline as chat completions, streams included, and any chat backend can serve them. `protocol: anthropic` backends are new.
+- **`topology`**, a command for Linux, macOS and Windows: `login` with PKCE or a device code, `token`, `configure` for Claude Code, Codex,
+  OpenCode, Copilot and Cline, `whoami` and `logout`.
+- `GET /api/v1/teams` and `GET /.well-known/topology-auth`; an optional `PrometheusRule` in the chart; a load and privacy
+  [benchmark](bench/README.md); guides for [teams and budgets](docs/enterprise.md), the [command](docs/cli.md) and
+  [LiteLLM](docs/litellm-coexistence.md).
+
+### Changed
+
+- `topology_gateway_cost_usd_total` has the labels `gateway`, `namespace`, `team`, `tier` and `backend`. Rules that select it by name
+  only must aggregate.
+- The tool loop guard starts to count again when an agent makes a call that is new. Before, an agent that ran the same test command after
+  every edit was cut. Repeated calls and cycles of the same few calls are still cut.
+- `request_cost_exceeded` and `tool_loop_detected` carry `X-Should-Retry: false`: the same request can never pass.
+
+### Fixed
+
+- Personal data passed unredacted in base64 text with blanks or extra padding, and tool results that are JSON objects were not read
+  completely.
+- The Art. 9 detector missed plain sentences about a named person ("David is HIV positive") and members of "a trade union". It no longer
+  refuses a closed list of technical phrases, such as "framework-agnostic" or "converting to int", nor names of authors in mail headers.
+- Generated images and images in the results of MCP tools were read as text.
+- The status of a gateway could be rewritten without end when a cache returned its objects in another order.
+
+### Upgrade
+
+Helm does not update CRDs: apply them first with `--force-conflicts`, as [the guide](docs/enterprise.md#upgrade-from-v01) says. Objects of
+v0.1 work without a change. Do not run gateway images that are older than the operator.
+
+`/v1/responses` and `/v1/messages` are on after the upgrade; `spec.endpoints.responses` and `spec.endpoints.messages` switch them off.
+
+v0.1 does not know single sign-on: read [Going back to v0.1](docs/enterprise.md#going-back-to-v01) before a rollback, or a gateway that only
+has `oidc` is open to everybody.
+
+### Verified
+
+- 726 tests, 1,832 with subtests, under the race detector and with envtest: 0 failed.
+- Statement coverage 94.8 % when each package only counts its own tests.
+- 108 end-to-end checks on a kind cluster, with a mock provider, identity provider and Prometheus: 0 failed.
+- Three rounds of adversarial review and a last comparison of the Art. 9 detector with v0.1. Each code defect has a regression test.
+- [Benchmark](bench/RESULTS_LOCAL.md) on loopback, at 100 requests per second: the whole pipeline adds 0.7 to 1.0 ms at the median. None of
+  8,070 requests with personal values reached the upstream raw.
+- Images: gateway 29.5 MB, operator 52.1 MB (amd64).
+
+### Known limits
+
+- LiteLLM was not measured, only this gateway. `bench/run-vs-litellm.sh` has not run with the real containers yet.
+- The savings in the benchmark are a model with example prices, not an invoice.
+- The Art. 9 detector knows some 400 given names. With other names, a statement needs another sign that it is about a person.
+- Budgets follow Prometheus: a team can go over its limit until the next scrape and evaluation.
+- Not tested: live providers, a real identity provider or Prometheus server, cert-manager, a real autoscaler, the arm64 images, and a
+  real sign-in with `topology` on macOS and Windows, where CI runs its tests.
+
 ## [0.1.0] - 2026-12-26
 
 First release: a Kubernetes operator that runs stateless, privacy-first LLM gateways in front of any OpenAI-compatible endpoint.
@@ -49,4 +114,5 @@ Three rounds of adversarial review, each code defect with a regression test. The
 - The detectors are lexical. Images, audio, PDF and files uploaded directly to a provider are not inspected.
 - Not tested: live providers, cert-manager, a real autoscaler, and running the arm64 images.
 
+[0.2.0]: https://github.com/TheUnixRoot/topology-gateway-operator/releases/tag/v0.2.0
 [0.1.0]: https://github.com/TheUnixRoot/topology-gateway-operator/releases/tag/v0.1.0

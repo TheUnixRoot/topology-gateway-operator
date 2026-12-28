@@ -20,6 +20,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/budget"
 )
 
 const chart = "topology-gateway-operator"
@@ -338,6 +340,89 @@ func rename(docs []map[string]any, kind string) (out []map[string]any) {
 	return out
 }
 
+// rules is the part of a PrometheusRule that matters here.
+type rules struct {
+	Metadata struct{ Labels map[string]string }
+	Spec     struct {
+		Groups []struct {
+			Name, Interval string
+			Rules          []struct {
+				Record, Alert, Expr, For string
+				Labels, Annotations      map[string]string
+			}
+		}
+	}
+}
+
+func prometheusRules(t *testing.T, set string) rules {
+	t.Helper()
+	out, err := helm(t, "--set", "metrics.prometheusRule.enabled=true,metrics.prometheusRule.labels.release=kps"+set)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, d := range documents(t, []byte(out)) {
+		if d["kind"] == "PrometheusRule" {
+			raw, err := yaml.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r rules
+			if err := yaml.Unmarshal(raw, &r); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+	}
+	t.Fatal("no PrometheusRule")
+	return rules{}
+}
+
+func TestPrometheusRule(t *testing.T) {
+	r := prometheusRules(t, "")
+	if len(r.Spec.Groups) != 2 || r.Metadata.Labels["release"] != "kps" || r.Metadata.Labels["app.kubernetes.io/name"] != chart {
+		t.Fatalf("%+v", r)
+	}
+	// The operator asks for exactly this series, and its samples only add up when each covers one hour.
+	hourly := r.Spec.Groups[0].Rules[0]
+	if len(r.Spec.Groups[0].Rules) != 1 || hourly.Record != budget.Rule || r.Spec.Groups[0].Interval != "1m" ||
+		hourly.Expr != "sum by (gateway, namespace, team) (increase("+budget.Metric+"[1h]))" {
+		t.Errorf("recording rule: %+v", r.Spec.Groups[0])
+	}
+	// No rule may wait for a metric that nobody exports.
+	source := string(read(t, "../internal/telemetry/metrics.go")) + string(read(t, "../internal/controller/metrics.go"))
+	names := regexp.MustCompile(`topology_(gateway|operator)_([a-z_]+)`)
+	seen := map[string]bool{}
+	for _, a := range r.Spec.Groups[1].Rules {
+		if a.Alert == "" || seen[a.Alert] || a.For == "" || a.Annotations["summary"] == "" || a.Annotations["description"] == "" ||
+			!slices.Contains([]string{"info", "warning", "critical"}, a.Labels["severity"]) {
+			t.Errorf("incomplete or repeated alert: %+v", a)
+		}
+		seen[a.Alert] = true
+		used := names.FindAllStringSubmatch(a.Expr, -1)
+		if len(used) == 0 {
+			t.Errorf("%s uses no metric of ours: %s", a.Alert, a.Expr)
+		}
+		for _, m := range used {
+			if !strings.Contains(source, `"`+m[2]+`"`) && !strings.Contains(source, `"`+m[0]+`"`) {
+				t.Errorf("%s: nobody exports %s", a.Alert, m[0])
+			}
+		}
+	}
+	for _, want := range []string{"BudgetSoftThreshold", "BudgetHardThreshold", "BudgetBlocksRequests", "BudgetsNotEvaluated", "BudgetMetricsUnavailable", "OIDCKeysUnavailable", "OIDCTokensRefused"} {
+		if !seen["TopologyGateway"+want] {
+			t.Errorf("no alert %s", want)
+		}
+	}
+
+	r = prometheusRules(t, ",metrics.prometheusRule.alerts=false,metrics.prometheusRule.interval=30s")
+	if len(r.Spec.Groups) != 1 || r.Spec.Groups[0].Interval != "30s" || r.Spec.Groups[0].Rules[0].Record != budget.Rule {
+		t.Errorf("without alerts: %+v", r.Spec.Groups)
+	}
+	if out, err := helm(t); err != nil || strings.Contains(out, "PrometheusRule") {
+		t.Errorf("the rules are not opt-in: %v", err)
+	}
+}
+
 func TestRejectedValues(t *testing.T) {
 	for _, tc := range []struct{ set, want string }{
 		{"webook.enabled=true", "webook"},
@@ -348,6 +433,8 @@ func TestRejectedValues(t *testing.T) {
 		{"webhook.enabled=true,webhook.certManager.enabled=false,webhook.caBundle=QUJD", "existingSecret"},
 		{"serviceAccount.create=false", "serviceAccount.name"},
 		{"metrics.serviceMonitor.enabled=true,metrics.service.enabled=false", "metrics.service.enabled"},
+		{"metrics.prometheusRule.interval=5m", "interval"},
+		{"metrics.prometheusRule.alert=true", "alert"},
 	} {
 		if out, err := helm(t, "--set", tc.set); err == nil || !strings.Contains(out, tc.want) {
 			t.Errorf("%s: err %v, output lacks %q:\n%.400s", tc.set, err, tc.want, out)

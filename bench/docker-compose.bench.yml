@@ -1,0 +1,40 @@
+# Used by run-vs-litellm.sh, which starts one proxy at a time. Both proxies get the same CPU and memory limits.
+# Host networking keeps Docker's NAT and its userland proxy out of the measurement, and the configurations the same as without Docker.
+# Everything listens on loopback. Linux only.
+name: topology-bench
+
+services:
+  mock:
+    image: gcr.io/distroless/static-debian12:nonroot
+    container_name: bench-mock
+    network_mode: host
+    volumes: ["${MOCK_BINARY:?run bench/run-vs-litellm.sh}:/mock-upstream:ro"]
+    entrypoint: [/mock-upstream, --listen, "127.0.0.1:18181"]
+    # No CPU limit: a throttled upstream would look like a slow proxy.
+
+  topology:
+    build:
+      context: ..
+      dockerfile: Dockerfile.gateway
+    image: topology-gateway:bench
+    container_name: bench-topology
+    network_mode: host
+    volumes: ["./topology-config.yaml:/etc/topology/gateway.yaml:ro"]
+    command: [serve, --listen, "127.0.0.1:18182", --admin-listen, "127.0.0.1:18190", --drain-delay, "0"]
+    cpus: ${CPUS:-2}
+    mem_limit: ${MEMORY:-4g}
+
+  litellm:
+    # v1.115.1, the latest release of 2026-12-25. A digest cannot move, a tag can.
+    image: ghcr.io/berriai/litellm:v1.115.1@sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110
+    container_name: bench-litellm
+    network_mode: host
+    volumes: ["./litellm-config.yaml:/app/config.yaml:ro"]
+    # One worker per CPU; its own default is one in total.
+    command: [--config, /app/config.yaml, --host, 127.0.0.1, --port, "18183", --num_workers, "${LITELLM_WORKERS:-2}"]
+    environment:
+      LITELLM_MODE: PRODUCTION
+      LITELLM_LOCAL_MODEL_COST_MAP: "True" # no download at the start
+      LITELLM_LOG: ERROR
+    cpus: ${CPUS:-2}
+    mem_limit: ${MEMORY:-4g}

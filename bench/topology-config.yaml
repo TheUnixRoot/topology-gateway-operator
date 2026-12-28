@@ -1,0 +1,80 @@
+# Configuration of the gateway under test: the whole pipeline is on. One mock upstream plays the four tiers.
+# The prices are round examples, not those of any provider: the savings of the corpus depend on them.
+version: v1alpha1
+name: bench
+namespace: bench
+backends:
+  - name: tier-s
+    baseURL: http://127.0.0.1:18181/v1
+    auth: none
+    tier: s
+    priority: 10
+    capabilities: [chat]
+    models: {chat: mock-s}
+    pricing: {inputPer1M: 0.10, outputPer1M: 0.40}
+  - name: tier-base
+    baseURL: http://127.0.0.1:18181/v1
+    auth: none
+    tier: base
+    priority: 10
+    capabilities: [chat]
+    models: {chat: mock-base}
+    pricing: {inputPer1M: 0.50, outputPer1M: 2.00}
+  - name: tier-xl
+    baseURL: http://127.0.0.1:18181/v1
+    auth: none
+    tier: xl
+    priority: 10
+    capabilities: [chat]
+    models: {chat: mock-xl}
+    pricing: {inputPer1M: 2.00, outputPer1M: 10.00}
+  - name: tier-xxl
+    baseURL: http://127.0.0.1:18181/v1
+    auth: none
+    tier: xxl
+    priority: 10
+    capabilities: [chat]
+    models: {chat: mock-xxl}
+    pricing: {inputPer1M: 5.00, outputPer1M: 25.00}
+domains:
+  - name: billing
+    description: Invoices, refunds and direct debits.
+    keywords: [invoice, refund, direct debit, charged, factura, facturas, devolución, domiciliación, recibo]
+    systemPrompt: Be precise with amounts and dates.
+  - name: engineering
+    description: Source code, databases and operations.
+    keywords: [test, tests, database, SQL, deadlock, refactor, service, API, regex, migration]
+  - name: people
+    description: Shifts, leave and hiring.
+    keywords: [baja, turnos, permisos, candidato, shift, new hire]
+cards:
+  - name: company-facts
+    domains: ["*"]
+    trigger: always
+    slot: system-prefix
+    priority: 10
+    maxTokenBudget: 120
+    content: |
+      Example Shop sells office furniture in the European Union. Customer service is open from 9:00 to 18:00 CET.
+  - name: refund-policy
+    domains: [billing]
+    trigger: keyword
+    keywords: [refund, devolución, discount, charged, domiciliación, factura]
+    slot: system-suffix
+    priority: 20
+    maxTokenBudget: 200
+    content: |
+      Refunds go back to the original means of payment within 14 days. A change of the direct debit applies from the next invoice.
+policy:
+  failMode: closed
+  pii: {redact: true, rehydrateResponse: true}
+  art9: {block: true, threshold: 0.7}
+  finops: {maxReqCostUSD: 1}
+  loopGuard: {maxToolRepeats: 5, maxIdenticalRequests: 5, windowSeconds: 60, detectTextStreamLoops: true}
+routing:
+  mode: lexical # no embeddings call: the figures are those of the gateway alone
+  vsrEnabled: true
+  systemIdentityPrompt: You are the assistant of Example Shop.
+endpoints: {chat: true, systemOne: false, images: false, responses: true, messages: true}
+auth: {required: false}
+admin: {authRequired: false}

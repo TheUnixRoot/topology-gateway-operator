@@ -28,6 +28,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&FactualCard{}, &FactualCardList{},
 		&GuardPolicy{}, &GuardPolicyList{},
 		&TopologyGateway{}, &TopologyGatewayList{},
+		&TeamPolicy{}, &TeamPolicyList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil

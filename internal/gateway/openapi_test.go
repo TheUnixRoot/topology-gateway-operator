@@ -149,10 +149,7 @@ func TestAnswersMatchTheOpenAPIDocument(t *testing.T) {
 		r.post("/v1/chat/completions", chat("kubernetes xid "+email))
 	}
 	r.post("/v1/chat/completions", chat(health))
-	for _, tc := range []struct {
-		method, url, path, status string
-		body                      any
-	}{
+	s.match(t, id, []exchange{
 		{"GET", r.admin.URL, "/api/v1/status", "200", nil},
 		{"GET", r.admin.URL, "/api/v1/backends", "200", nil},
 		{"GET", r.admin.URL, "/api/v1/domains", "200", nil},
@@ -177,7 +174,33 @@ func TestAnswersMatchTheOpenAPIDocument(t *testing.T) {
 		{"GET", r.data.URL, "/v1/batches", "200", nil},
 		{"DELETE", r.data.URL, "/v1/batch/tasks/{id}", "200", nil},
 		{"GET", r.data.URL, "/v1/batch/tasks/{id}", "404", nil},
-	} {
+	})
+	s.events(t, r)
+}
+
+func (s spec) events(t *testing.T, r *rig) {
+	t.Helper()
+	for _, e := range r.srv.bus.Recent(100) {
+		b, _ := json.Marshal(e)
+		var v any
+		_ = json.Unmarshal(b, &v)
+		for _, x := range s.check(map[string]any{"$ref": "#/components/schemas/Event"}, v, "event "+e.Type) {
+			t.Error(x)
+		}
+	}
+}
+
+type exchange struct {
+	method, url, path, status string
+	body                      any
+}
+
+// match sends the requests and compares the answers with the document.
+func (s spec) match(t *testing.T, id string, l []exchange, send ...string) {
+	t.Helper()
+	documented, _ := json.Marshal(at(map[string]any(s), "components", "headers"))
+	headers := strings.ToLower(string(documented))
+	for _, tc := range l {
 		name := tc.method + " " + tc.path + " " + tc.status
 		op := at(map[string]any(s), "paths", tc.path, strings.ToLower(tc.method))
 		if op == nil {
@@ -189,7 +212,7 @@ func TestAnswersMatchTheOpenAPIDocument(t *testing.T) {
 			t.Errorf("%s: no JSON schema", name)
 			continue
 		}
-		res := do(t, tc.method, tc.url+strings.Replace(tc.path, "{id}", id, 1), tc.body)
+		res := do(t, tc.method, tc.url+strings.Replace(tc.path, "{id}", id, 1), tc.body, send...)
 		if fmt.Sprint(res.status) != tc.status {
 			t.Errorf("%s: got %d %s", name, res.status, res.raw)
 			continue
@@ -198,17 +221,43 @@ func TestAnswersMatchTheOpenAPIDocument(t *testing.T) {
 			t.Error(e)
 		}
 		for h := range res.header {
-			if strings.HasPrefix(h, "X-Topology-") && !strings.Contains(strings.ToLower(string(raw)), strings.ToLower(h)) {
+			if strings.HasPrefix(h, "X-Topology-") && !strings.Contains(headers, strings.ToLower(h)) {
 				t.Errorf("%s: header %s is not documented", name, h)
 			}
 		}
 	}
-	for _, e := range r.srv.bus.Recent(100) {
-		b, _ := json.Marshal(e)
-		var v any
-		_ = json.Unmarshal(b, &v)
-		for _, x := range s.check(map[string]any{"$ref": "#/components/schemas/Event"}, v, "event "+e.Type) {
-			t.Error(x)
-		}
+}
+
+func TestV2AnswersMatchTheOpenAPIDocument(t *testing.T) {
+	raw, err := docs.OpenAPIJSON()
+	if err != nil {
+		t.Fatal(err)
 	}
+	var s spec
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	l := teams(func(e, _ *config.Team) { e.Budget = budgetOf(config.BudgetSoft, config.ActionDowngrade, "base") })
+	r, p := sso(t, l, nil, agentBackend(newAgentMock(t, "cloud"), "/v1/chat/completions"))
+	resp, msg := agentBody("/v1/responses", "hello"), agentBody("/v1/messages", "hello")
+	s.match(t, "", []exchange{
+		{"GET", r.admin.URL, "/api/v1/teams", "200", nil},
+		{"GET", r.admin.URL, "/api/v1/status", "200", nil},
+		{"GET", r.data.URL, "/.well-known/topology-auth", "200", nil},
+		{"POST", r.data.URL, "/v1/responses", "200", resp},
+		{"POST", r.data.URL, "/v1/responses", "400", map[string]any{}},
+		{"POST", r.data.URL, "/v1/messages", "200", msg},
+		{"POST", r.data.URL, "/v1/messages", "400", map[string]any{}},
+		{"POST", r.data.URL, "/v1/messages", "451", agentBody("/v1/messages", health)},
+		{"POST", r.data.URL, "/v1/messages/count_tokens", "200", msg},
+	}, bearer(p, "ana", "eng")...)
+	s.match(t, "", []exchange{
+		{"POST", r.data.URL, "/v1/responses", "403", resp},
+		{"POST", r.data.URL, "/v1/messages", "403", msg},
+	}, bearer(p, "bo", "contractors")...)
+	s.match(t, "", []exchange{
+		{"POST", r.data.URL, "/v1/responses", "401", resp},
+		{"POST", r.data.URL, "/v1/messages", "401", msg},
+	})
+	s.events(t, r)
 }

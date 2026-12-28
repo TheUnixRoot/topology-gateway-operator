@@ -105,6 +105,7 @@ rules:
   - guardpolicies
   - inferencebackends
   - loraadapters
+  - teampolicies
   - topologygateways
   verbs:
   - get
@@ -118,6 +119,7 @@ rules:
   - guardpolicies/status
   - inferencebackends/status
   - loraadapters/status
+  - teampolicies/status
   - topologygateways/status
   verbs:
   - patch

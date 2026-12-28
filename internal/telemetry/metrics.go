@@ -6,8 +6,11 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -24,6 +27,7 @@ const (
 	// maxNames bounds the distinct values of a label that holds configuration names, maxEnums those of the internal enums.
 	maxNames = 1024
 	maxEnums = 32
+	maxUsers = 10_000
 	// batchScrapeWait bounds how long a scrape waits for the batch store, which is a remote service.
 	batchScrapeWait = 2 * time.Second
 )
@@ -47,6 +51,10 @@ type Metrics struct {
 	breaker    *prometheus.GaugeVec
 	tokens     *prometheus.CounterVec
 	cost       *prometheus.CounterVec
+	budgets    *prometheus.CounterVec
+	oidc       *prometheus.CounterVec
+	usage      *prometheus.GaugeVec
+	state      *prometheus.GaugeVec
 	loops      *prometheus.CounterVec
 	reloads    *prometheus.CounterVec
 	reloadOK   prometheus.Gauge
@@ -55,6 +63,11 @@ type Metrics struct {
 
 	endpointL, domainL, backendL, cardL, loraL *labelSet
 	piiL, ruleL, reasonL, loopL                *labelSet
+	actionL, resultL, userL                    *labelSet
+
+	costMu   sync.Mutex // guards cost, which is replaced when its labels change, and users
+	withUser bool
+	users    map[prometheus.Metric][]string // the cost series of users, with their labels until they are collected and nil after that
 
 	mu       sync.Mutex
 	hash     string          // value of the live config_info series
@@ -89,14 +102,18 @@ func NewMetrics() *Metrics {
 		failovers:  counter("failovers_total", "Attempts abandoned in favour of the next backend.", "from", "reason"),
 		breaker:    prometheus.NewGaugeVec(gauge("breaker_state", "Circuit breaker of a backend: 0 closed, 1 half-open, 2 open."), []string{"backend"}),
 		tokens:     counter("tokens_total", "Tokens reported by the backends. cached is a subset of input.", "backend", "kind"),
-		cost:       counter("cost_usd_total", "Cost in USD computed from the configured prices.", "backend"),
+		cost:       newCost(false),
+		budgets:    counter("budget_blocks_total", "Requests that the budget of a team refused or restricted, by action.", "team", "action"),
+		oidc:       counter("oidc_auth_total", "Tokens checked, by result.", "result"),
+		usage:      prometheus.NewGaugeVec(gauge("team_budget_utilization_ratio", "Used part of the budget of a team, as the operator published it last, in steps."), []string{"team"}),
+		state:      prometheus.NewGaugeVec(gauge("team_budget_state", "1 for the state the budget of a team is in, 0 for the others."), []string{"team", "state"}),
 		loops:      counter("stream_loops_total", "Streams cut because the text was looping.", "reason"),
 		reloads:    counter("config_reloads_total", "Configuration reloads.", "result"),
 		reloadOK:   prometheus.NewGauge(gauge("config_last_reload_successful", "1 when the last reload was applied, 0 when it was rejected.")),
 		reloadTime: prometheus.NewGauge(gauge("config_last_reload_success_timestamp_seconds", "Unix time of the last applied configuration.")),
 		configInfo: prometheus.NewGaugeVec(gauge("config_info", "Hash of the active configuration; the value is always 1."), []string{"hash"}),
 
-		endpointL: newLabelSet(maxEnums, false, "chat", "systemone", "images", "batches", "batch_task", "routing-preview"),
+		endpointL: newLabelSet(maxEnums, false, "chat", "systemone", "images", "batches", "batch_task", "routing-preview", "responses", "messages"),
 		domainL:   newLabelSet(maxNames, true),
 		backendL:  newLabelSet(maxNames, true),
 		cardL:     newLabelSet(maxNames, true),
@@ -105,11 +122,14 @@ func NewMetrics() *Metrics {
 		ruleL:     newLabelSet(maxEnums, false),
 		reasonL:   newLabelSet(maxEnums, false),
 		loopL:     newLabelSet(maxEnums, false),
+		actionL:   newLabelSet(maxEnums, false),
+		resultL:   newLabelSet(maxEnums, false),
+		userL:     newLabelSet(maxUsers, true),
 		breakers:  map[string]bool{},
 	}
 	m.counters.MustRegister(m.requests, m.pii, m.art9, m.blocks, m.cards, m.loras, m.failovers, m.loops)
 	m.Registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.requests, m.duration, m.ttft, m.pii, m.art9, m.blocks, m.cards, m.loras, m.failovers, m.breaker, m.tokens, m.cost, m.loops,
+		m.requests, m.duration, m.ttft, m.pii, m.art9, m.blocks, m.cards, m.loras, m.failovers, m.breaker, m.tokens, costCollector{m}, m.budgets, m.oidc, m.usage, m.state, m.loops,
 		m.reloads, m.reloadOK, m.reloadTime, m.configInfo, m.bound)
 	return m
 }
@@ -210,9 +230,111 @@ func (m *Metrics) Tokens(backend string, in, out, cached int64) {
 	add(m.tokens.WithLabelValues(b, "cached"), float64(cached))
 }
 
-// CostUSD adds the cost of a request.
-func (m *Metrics) CostUSD(backend string, usd float64) {
-	add(m.cost.WithLabelValues(m.backendL.value(backend)), usd)
+// Cost says who pays for what. The names of the gateway and the team are empty when there is none: "none" could be the name of one.
+type Cost struct{ Gateway, Namespace, Team, Tier, Backend, User string }
+
+func newCost(user bool) *prometheus.CounterVec {
+	labels, help := []string{"gateway", "namespace", "team", "tier", "backend"}, "Cost in USD computed from the configured prices."
+	if user {
+		labels = append(labels, "user")
+		help += " A series with a user is 0 the first time that it is collected, so that increase() sees where it begins; a second Prometheus may miss that."
+	}
+	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: prefix + "cost_usd_total", Help: help}, labels)
+}
+
+// UserLabel switches the user label of the cost. The counters start again, as after a restart: a family has one set of labels.
+func (m *Metrics) UserLabel(on bool) {
+	m.costMu.Lock()
+	defer m.costMu.Unlock()
+	if on == m.withUser {
+		return
+	}
+	m.withUser, m.cost, m.users = on, newCost(on), map[prometheus.Metric][]string{}
+}
+
+// costCollector describes nothing: a registry never lets a metric change its labels otherwise.
+type costCollector struct{ m *Metrics }
+
+func (costCollector) Describe(chan<- *prometheus.Desc) {}
+
+// Collect shows a series with a user as 0 the first time, whatever it is worth by then. increase() in PromQL ignores the first value of
+// a series, and nobody knows the users before they spend something, so the budget of a team would miss the first requests of each one, on
+// every pod. The real value follows with the next scrape. "The first time" is once per process: of two Prometheus servers that scrape the
+// same pod, only one gets the 0. The other may count less for a new user, by what was spent before its first scrape. So may the only one
+// when somebody else reads /metrics before it.
+func (c costCollector) Collect(ch chan<- prometheus.Metric) {
+	m := c.m
+	m.costMu.Lock()
+	defer m.costMu.Unlock()
+	all := make(chan prometheus.Metric)
+	go func(cost *prometheus.CounterVec) {
+		cost.Collect(all)
+		close(all)
+	}(m.cost)
+	for x := range all {
+		if labels := m.users[x]; labels != nil {
+			m.users[x] = nil
+			x = prometheus.MustNewConstMetric(x.Desc(), prometheus.CounterValue, 0, labels...)
+		}
+		ch <- x
+	}
+}
+
+// CostUSD adds the cost of a request. A cost of 0 only creates the series: increase() in PromQL does not see the first value of a
+// series that starts with one.
+func (m *Metrics) CostUSD(c Cost, usd float64) {
+	m.costMu.Lock()
+	defer m.costMu.Unlock()
+	l := []string{c.Gateway, c.Namespace, c.Team, tierLabel(c.Tier), m.backendL.value(c.Backend)}
+	if m.withUser {
+		l = append(l, m.user(c.User))
+	}
+	x := m.cost.WithLabelValues(l...)
+	if m.withUser && c.User != "" {
+		if _, known := m.users[x]; !known {
+			m.users[x] = l
+		}
+	}
+	add(x, usd)
+}
+
+// user names are data of the identity provider, such as e-mail addresses.
+func (m *Metrics) user(v string) string {
+	if v == "" {
+		return ""
+	}
+	return m.userL.admit(v, len(v) <= 253 && utf8.ValidString(v) && !strings.ContainsFunc(v, unicode.IsControl))
+}
+
+// Budget records a request that the budget of a team refused or restricted.
+func (m *Metrics) Budget(team, action string) {
+	m.budgets.WithLabelValues(team, m.actionL.value(action)).Inc()
+}
+
+// OIDC records the result of a token check.
+func (m *Metrics) OIDC(result string) { m.oidc.WithLabelValues(m.resultL.value(result)).Inc() }
+
+// Teams publishes the budgets of a configuration and forgets those of the last one. A budget without a window only blocks the members of
+// an invalid policy: nothing is used up, which is what the alerts say about these numbers.
+func (m *Metrics) Teams(teams []config.Team) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.usage.Reset()
+	m.state.Reset()
+	for i := range teams {
+		b := teams[i].Budget
+		if b == nil || b.Window == "" {
+			continue
+		}
+		m.usage.WithLabelValues(teams[i].Name).Set(b.UtilizationPct / 100)
+		for _, s := range []string{config.BudgetNormal, config.BudgetSoft, config.BudgetHard, config.BudgetUnavailable} {
+			v := 0.0
+			if s == b.State {
+				v = 1
+			}
+			m.state.WithLabelValues(teams[i].Name, s).Set(v)
+		}
+	}
 }
 
 // StreamLoop records a stream cut by the loop detector.
@@ -363,7 +485,11 @@ func (l *labelSet) value(v string) string {
 	if ok {
 		return v
 	}
-	if !wellFormed(v, l.slash) {
+	return l.admit(v, wellFormed(v, l.slash))
+}
+
+func (l *labelSet) admit(v string, valid bool) string {
+	if !valid {
 		return labelOther
 	}
 	l.mu.Lock()

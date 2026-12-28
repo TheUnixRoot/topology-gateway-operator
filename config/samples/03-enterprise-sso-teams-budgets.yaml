@@ -1,0 +1,148 @@
+# Single sign-on, teams and budgets for coding agents:
+#   gatewayAuth.oidc  the pods verify the tokens of the identity provider in memory: no Secret and no database per user
+#   TeamPolicy        what the members of a group may use and spend, one policy for each user
+#   budgets           the operator reads the spending in Prometheus; the pods apply the result without a restart
+#
+# Before you apply it, replace the URLs, the audience and the tokens. Prometheus must scrape the pods of the gateway: set
+# metrics.serviceMonitor when you run the Prometheus Operator.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: provider-tokens
+stringData:
+  anthropic: replace-me-anthropic-token
+  openai: replace-me-openai-token
+---
+# Speaks the Anthropic Messages API itself. It only serves /v1/messages.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: anthropic-frontier
+spec:
+  baseURL: https://anthropic.example.com/v1
+  protocol: anthropic
+  auth:
+    tokenSecretRef: {name: provider-tokens, key: anthropic}
+  tier: xl
+  capabilities: [messages, vision]
+  models:
+    messages: example-frontier-model
+    vision: example-frontier-model
+  # Without prices nothing is spent, and budgets never apply.
+  pricing:
+    inputPer1M: 3
+    cachedPer1M: 0.3
+    outputPer1M: 15
+---
+# Speaks the OpenAI API. With the capability "messages" the gateway translates /v1/messages for it, so an agent that loses the
+# frontier tier goes on here.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: InferenceBackend
+metadata:
+  name: openai-base
+spec:
+  baseURL: https://openai.example.com/v1
+  protocol: openai
+  auth:
+    tokenSecretRef: {name: provider-tokens, key: openai}
+  tier: base
+  capabilities: [chat, vision, responses, messages]
+  models:
+    chat: example-base-model
+    vision: example-base-model
+  pricing:
+    inputPer1M: 0.4
+    outputPer1M: 1.6
+---
+# A user in several groups gets one policy: the one with the lowest priority.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TeamPolicy
+metadata:
+  name: platform-team
+  labels: {gateway: enterprise}
+spec:
+  priority: 10
+  match:
+    oidcGroups: [eng-platform]
+  access:
+    maxTier: xl
+    maxReqCostUSD: 2
+  budget:
+    enabled: true
+    window: 7d
+    limitUSD: 500
+    softThresholdPct: 80
+    softAction: alert-only
+    hardThresholdPct: 120
+    hardAction: block-429
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TeamPolicy
+metadata:
+  name: backend-team
+  labels: {gateway: enterprise}
+spec:
+  priority: 100
+  match:
+    oidcGroups: [eng-backend, eng-data]
+  access:
+    maxTier: xl
+    allowedEndpoints: [chat, responses, messages]
+    maxReqCostUSD: 0.75
+  budget:
+    enabled: true
+    window: 24h
+    limitUSD: 50
+    # From 80 % on the team keeps working on the base tier; at 100 % it gets 429 until older spending leaves the window.
+    softThresholdPct: 80
+    softAction: downgrade-to-tier
+    softMaxTier: base
+    hardThresholdPct: 100
+    hardAction: block-429
+---
+# Everybody else with a valid token. Without a default policy they would get 403.
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TeamPolicy
+metadata:
+  name: everybody
+  labels: {gateway: enterprise}
+spec:
+  priority: 1000
+  match:
+    default: true
+  access:
+    maxTier: base
+    allowedEndpoints: [chat]
+  budget:
+    enabled: true
+    window: 24h
+    limitUSD: 10
+---
+apiVersion: topology.theunixroot.dev/v1alpha1
+kind: TopologyGateway
+metadata:
+  name: enterprise
+spec:
+  replicas: 2
+  backends:
+    - name: anthropic-frontier
+      priority: 1
+    - name: openai-base
+      priority: 2
+  gatewayAuth:
+    enabled: true # oidc works without it, but after a rollback v0.1 would open the gateway: it does not know oidc
+    oidc:
+      enabled: true
+      issuerURL: https://idp.example.com/realms/corp
+      audience: topology-gateway
+      groupsClaim: groups
+  teamPolicySelector:
+    matchLabels: {gateway: enterprise}
+  budgets:
+    enabled: true
+    prometheusURL: http://prometheus-operated.monitoring.svc:9090
+    evaluationIntervalSeconds: 30
+    # Go on with the last decision while Prometheus does not answer. "degrade-to-local" is stricter, "allow" lifts the limits.
+    onMetricsUnavailable: keep-last
+  metrics:
+    enabled: true

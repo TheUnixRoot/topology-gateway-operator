@@ -31,8 +31,14 @@ type Inputs struct {
 	Domains  []v1alpha1.Domain
 	Cards    []v1alpha1.FactualCard
 	Policy   *v1alpha1.GuardPolicy // nil when it does not exist
+	Teams    []v1alpha1.TeamPolicy
 	// LastPolicy is the published policy, or nil. Only needed when Policy cannot be used.
 	LastPolicy *config.Policy
+	// LastTeams are the published teams. Only needed for invalid policies and for budgets without a decision.
+	LastTeams []config.Team
+	// Budgets are the decisions of the budget controller by team, and BudgetProblem says why it could not make new ones, or "".
+	Budgets       map[string]config.TeamBudget
+	BudgetProblem string
 	// SecretProblem describes why a referenced key cannot be used, or returns "".
 	SecretProblem func(v1alpha1.SecretKeyRef) string
 }
@@ -45,7 +51,7 @@ type Rendered struct {
 }
 
 // Render builds gateway.yaml from the custom resources. It is pure and never fails: broken objects are left out and reported,
-// and a policy that cannot be used never loosens the published one. Domains, cards and adapters outside the selectors and
+// and a policy that cannot be used never loosens the published one. Domains, cards, adapters and teams outside the selectors and
 // disabled objects are ignored.
 func Render(in Inputs) Rendered {
 	gw := in.Gateway.DeepCopy()
@@ -152,20 +158,28 @@ func Render(in Inputs) Rendered {
 		HybridMargin: *s.Routing.HybridMargin, SessionPinningTTL: int(*s.Routing.SessionPinningTTLSeconds), CacheMaxEntries: int(*s.Routing.CacheMaxEntries),
 		DefaultDomain: s.Routing.DefaultDomain, SystemIdentityPrompt: s.Routing.SystemIdentityPrompt, MaxCardTokensPerRequest: int(*s.Routing.MaxCardTokensPerRequest)}
 	c.Endpoints = config.Endpoints{Chat: *s.Endpoints.Chat, SystemOne: *s.Endpoints.SystemOne, Images: *s.Endpoints.Images,
-		Batch: config.BatchService{Enabled: s.Endpoints.Batch.Enabled}}
+		Responses: *s.Endpoints.Responses, Messages: *s.Endpoints.Messages, Batch: config.BatchService{Enabled: s.Endpoints.Batch.Enabled}}
 	if batchStoreEnabled(gw) {
 		c.Endpoints.Batch.StoreURL = batchStoreURL(namesFor(gw.Name), gw.Namespace)
 	}
-	c.Auth.Required = s.GatewayAuth.Enabled
-	if s.GatewayAuth.Enabled {
-		p := "no Secret is referenced"
-		if ref := s.GatewayAuth.APIKeySecretRef; ref.IsSet() {
-			p = in.SecretProblem(v1alpha1.SecretKeyRef(*ref))
-		}
-		if p != "" {
-			other(issuef("GatewayKeysMissing", "gatewayAuth: %s; every request is refused until it exists", p))
-		}
+	oidc := oidcEnabled(gw)
+	c.Auth.Required = s.GatewayAuth.Enabled || oidc
+	c.Metrics.IncludeUserLabel = s.Metrics.IncludeUserLabel
+	if oidc {
+		r.renderOIDC(gw)
 	}
+	if ref := s.GatewayAuth.APIKeySecretRef; ref.IsSet() && c.Auth.Required {
+		if p := in.SecretProblem(v1alpha1.SecretKeyRef(*ref)); p != "" {
+			what := "every request is refused until it exists"
+			if oidc {
+				what = "only tokens of the identity provider open the gateway, and the batch store refuses every request, until it exists"
+			}
+			other(issuef("GatewayKeysMissing", "gatewayAuth: %s; %s", p, what))
+		}
+	} else if s.GatewayAuth.Enabled && !oidc {
+		other(issuef("GatewayKeysMissing", "gatewayAuth: no Secret is referenced; every request is refused until it exists"))
+	}
+	r.renderTeams(gw, in)
 	c.Admin = config.Admin{CORSOrigins: s.AdminAPI.CORSOrigins}
 	if ref := s.AdminAPI.AuthSecretRef; ref.IsSet() {
 		c.Admin.AuthRequired = true
@@ -231,6 +245,9 @@ func backendConfig(b *v1alpha1.InferenceBackend, priority int) config.Backend {
 		Breaker:        config.Breaker{FailureThreshold: int(s.CircuitBreaker.FailureThreshold), OpenDurationSeconds: int(s.CircuitBreaker.OpenDurationSeconds)}}
 	if s.Auth.Mode == v1alpha1.AuthModeSecret {
 		x.TokenFile = b.Name
+	}
+	if s.Protocol == v1alpha1.ProtocolAnthropic { // the default stays out, so that nothing changes for the other backends
+		x.Protocol = config.ProtocolAnthropic
 	}
 	if d := s.Decision; d != nil {
 		x.Decision = config.Decision{Endpoint: d.Endpoint, TimeoutSeconds: int(d.TimeoutSeconds)}
@@ -342,6 +359,10 @@ func policyHash(p config.Policy) string {
 
 func batchStoreEnabled(gw *v1alpha1.TopologyGateway) bool {
 	return gw.Spec.Endpoints.Batch.Enabled && gw.Spec.Endpoints.Batch.Offpeak.Enabled
+}
+
+func oidcEnabled(gw *v1alpha1.TopologyGateway) bool {
+	return gw.Spec.GatewayAuth.OIDC != nil && gw.Spec.GatewayAuth.OIDC.Enabled
 }
 
 func enabled(p *bool) bool { return p == nil || *p }

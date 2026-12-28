@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,18 +57,21 @@ type TopologyGatewayReconciler struct {
 	ready readySet
 	// noCRD remembers the gateways that were told that the ServiceMonitor CRD is missing.
 	noCRD sync.Map
-	// policies holds the publishedPolicy of each gateway: it outlives a ConfigMap that somebody edits or deletes.
-	policies sync.Map
+	// last holds the published part of each gateway: it outlives a ConfigMap that somebody edits or deletes.
+	last sync.Map
+	// budgets are the decisions of the budget controller. Optional.
+	budgets *budgetStore
 }
 
-// publishedPolicy is the policy a gateway published last.
-type publishedPolicy struct {
+// published is what must survive an invalid policy or a budget that cannot be evaluated. It is never modified.
+type published struct {
 	gateway types.UID
-	config.Policy
+	policy  config.Policy
+	teams   []config.Team
 }
 
-// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways;inferencebackends;loraadapters;domains;factualcards;guardpolicies,verbs=get;list;watch
-// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/status;inferencebackends/status;loraadapters/status;domains/status;factualcards/status;guardpolicies/status,verbs=patch
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways;inferencebackends;loraadapters;domains;factualcards;guardpolicies;teampolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/status;inferencebackends/status;loraadapters/status;domains/status;factualcards/status;guardpolicies/status;teampolicies/status,verbs=patch
 // +kubebuilder:rbac:groups=topology.theunixroot.dev,resources=topologygateways/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps;services;serviceaccounts;persistentvolumeclaims,verbs=get;list;watch;create;update;delete
@@ -85,7 +90,7 @@ func (r *TopologyGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.ready.set(req.NamespacedName, false)
 			r.noCRD.Delete(req.NamespacedName)
-			r.policies.Delete(req.NamespacedName)
+			r.last.Delete(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -194,18 +199,26 @@ func (g *gatewayRun) notPublished() {
 
 func (g *gatewayRun) converge(ctx context.Context) error {
 	gw, st := g.gw, g.st
-	if errs := validation.TopologyGateway(gw); len(errs) > 0 {
-		msg := errs.ToAggregate().Error()
-		g.condition(v1alpha1.ConditionReady, false, "InvalidSpec", msg)
-		g.condition(v1alpha1.ConditionDegraded, true, "InvalidSpec", "the last good state is kept: "+msg)
-		g.notPublished()
-		return nil
-	}
-	unread := func(err error) error {
-		g.condition(v1alpha1.ConditionDegraded, true, "ReadError", "the last good state is kept: "+err.Error())
+	// kept reports why nothing can be published. The pods go on spending, so the last good configuration still gets the budgets.
+	kept := func(reason, msg string) (err error) {
+		if budgetsEnabled(gw) {
+			if err = g.keepConfig(ctx, &corev1.ConfigMap{ObjectMeta: meta(g.n.Config)}, true); errors.Is(err, errNotOwned) {
+				err = nil // whose objects these are only counts when the spec can be applied
+			}
+		}
+		if len(g.issues) > 0 {
+			msg += "; " + joinIssues(g.issues)
+		}
+		g.condition(v1alpha1.ConditionDegraded, true, reason, "the last good state is kept: "+msg)
 		g.notPublished()
 		return err
 	}
+	if errs := validation.TopologyGateway(gw); len(errs) > 0 {
+		msg := errs.ToAggregate().Error()
+		g.condition(v1alpha1.ConditionReady, false, "InvalidSpec", msg)
+		return kept("InvalidSpec", msg)
+	}
+	unread := func(err error) error { return errors.Join(err, kept("ReadError", err.Error())) }
 	in, err := g.r.gather(ctx, gw)
 	if err != nil {
 		return unread(err)
@@ -221,6 +234,7 @@ func (g *gatewayRun) converge(ctx context.Context) error {
 	st.SecretHash = secrets.digest
 	st.ResolvedBackends, st.ResolvedDomains = int32(len(cfg.Backends)), int32(len(cfg.Domains))
 	st.ResolvedCards, st.ResolvedLoRAs = int32(len(cfg.Cards)), int32(len(cfg.LoRAs))
+	st.ResolvedTeams = int32(len(cfg.Teams))
 	st.RoutingMode = config.RoutingLexical
 	if cfg.EmbeddingBackend() != nil {
 		st.RoutingMode = config.RoutingSemantic
@@ -305,7 +319,7 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 	store, storeBad := &corev1.Service{ObjectMeta: meta(n.BatchStore)}, false
 	if batchStoreEnabled(gw) { // before the configuration that sends the tasks to it
 		_, err = apply(ctx, r, gw, store, mutateService(corev1.ServiceTypeClusterIP,
-			childLabels(gw.Name, componentBatchStore), selectorLabels(gw.Name, componentBatchStore), servicePort{"http", dataPort}))
+			childLabels(gw.Name, componentBatchStore), selectorLabels(gw.Name, componentBatchStore), servicePort{"http", dataPort}, servicePort{"metrics", adminPort}))
 		storeBad = g.failed(err)
 		if !owned(gw, store) { // no task and no key for whoever has or gets the name
 			cfg.Endpoints.Batch.StoreURL = ""
@@ -319,7 +333,7 @@ func (g *gatewayRun) children(ctx context.Context, cfg *config.GatewayConfig, po
 		if !g.failed(err) {
 			g.published = true
 			g.st.ConfigHash = hash
-			r.policies.Store(client.ObjectKeyFromObject(gw), publishedPolicy{gw.UID, cfg.Policy})
+			r.last.Store(client.ObjectKeyFromObject(gw), &published{gw.UID, cfg.Policy, cfg.Teams})
 		}
 		if changed {
 			configUpdates.Inc()
@@ -414,7 +428,8 @@ func (g *gatewayRun) marshal(cfg *config.GatewayConfig) ([]byte, string) {
 }
 
 // keepConfig reads the last good ConfigMap, which the pods keep serving. It only takes the address of the store out of it when
-// the Service there does not belong to the gateway.
+// the Service there does not belong to the gateway, and brings the budgets up to date: a mistake elsewhere must not let a team
+// spend without limit, nor keep it blocked.
 func (g *gatewayRun) keepConfig(ctx context.Context, cm *corev1.ConfigMap, store bool) error {
 	cm.Namespace = g.gw.Namespace
 	if err := g.r.Live.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
@@ -423,19 +438,55 @@ func (g *gatewayRun) keepConfig(ctx context.Context, cm *corev1.ConfigMap, store
 	if !owned(g.gw, cm) {
 		return fmt.Errorf("ConfigMap %q: %w", cm.Name, errNotOwned)
 	}
-	if last, err := config.Parse([]byte(cm.Data[configKey])); err == nil && !store && last.Endpoints.Batch.StoreURL != "" {
-		last.Endpoints.Batch.StoreURL = ""
-		raw, err := config.Marshal(last)
-		if err != nil {
-			return err
+	old := []byte(cm.Data[configKey])
+	raw := old
+	if last, err := config.Parse(old); err == nil {
+		if !store && last.Endpoints.Batch.StoreURL != "" {
+			last.Endpoints.Batch.StoreURL = ""
+			if raw, err = config.Marshal(last); err != nil {
+				return err
+			}
 		}
-		mutateConfigMap(g.gw, raw, config.Hash(raw))(cm)
-		if err := g.r.Update(ctx, cm); err != nil {
-			return err
+		decided := false
+		if g.decide(last.Teams) {
+			b, err := config.Marshal(last)
+			if err != nil {
+				return err
+			}
+			if decided = len(b) <= maxConfigBytes; decided {
+				raw = b
+			} else {
+				g.issues = append(g.issues, issuef("ConfigTooLarge", "the budgets are not enforced as evaluated, because the decisions do not fit into the ConfigMap either: every team keeps the last published one"))
+			}
+		}
+		if !bytes.Equal(raw, old) {
+			mutateConfigMap(g.gw, raw, config.Hash(raw))(cm)
+			if err := g.r.Update(ctx, cm); err != nil {
+				return err
+			}
+			configUpdates.Inc()
+		}
+		if decided {
+			g.r.last.Store(client.ObjectKeyFromObject(g.gw), &published{g.gw.UID, last.Policy, last.Teams})
 		}
 	}
-	g.st.ConfigHash = config.Hash([]byte(cm.Data[configKey]))
+	g.st.ConfigHash = config.Hash(raw)
 	return nil
+}
+
+// decide replaces the budgets of published teams with the last decisions, and reports whether that changed any.
+func (g *gatewayRun) decide(teams []config.Team) (changed bool) {
+	if !budgetsEnabled(g.gw) {
+		return false
+	}
+	budgets, _ := g.r.budgets.published(client.ObjectKeyFromObject(g.gw), g.gw.UID)
+	for i := range teams {
+		t := &teams[i]
+		if d, ok := budgets[t.Name]; ok && !isBlockedTeam(t) && (t.Budget == nil || *t.Budget != d) {
+			t.Budget, changed = &d, true
+		}
+	}
+	return changed
 }
 
 func (g *gatewayRun) serviceMonitor(ctx context.Context) {
@@ -495,15 +546,19 @@ func (g *gatewayRun) batchStore(ctx context.Context, pod gatewayPod, drain, bad 
 		_, err = apply(ctx, r, gw, &batchv1.CronJob{ObjectMeta: meta(n.BatchDrain)}, mutateBatchDrain(gw, n, pod))
 		bad = g.failed(err) || bad
 	}
-	np := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchStore)}
+	// The policies of a pod add up: only its clients reach the store, and Prometheus, which can run anywhere, reaches the metrics.
+	np, scrape := &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchStore)}, &networkingv1.NetworkPolicy{ObjectMeta: meta(n.BatchMetrics)}
 	if gw.Spec.NetworkPolicy.Enabled {
 		var clients []networkingv1.NetworkPolicyPeer
 		for _, c := range []string{componentGateway, componentBatchDrain} {
 			clients = append(clients, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: selectorLabels(gw.Name, c)}})
 		}
 		_, err = apply(ctx, r, gw, np, mutateNetworkPolicy(gw, componentBatchStore, clients, dataPort))
+		g.failed(err)
+		_, err = apply(ctx, r, gw, scrape, mutateNetworkPolicy(gw, componentBatchStore, nil, adminPort))
 	} else {
-		err = remove(ctx, r, gw, np)
+		g.failed(remove(ctx, r, gw, np))
+		err = remove(ctx, r, gw, scrape)
 	}
 	g.failed(err)
 
@@ -534,6 +589,7 @@ func (g *gatewayRun) removeBatchStore(ctx context.Context) {
 		&appsv1.Deployment{ObjectMeta: meta(g.n.BatchStore)},
 		&corev1.Service{ObjectMeta: meta(g.n.BatchStore)},
 		&networkingv1.NetworkPolicy{ObjectMeta: meta(g.n.BatchStore)},
+		&networkingv1.NetworkPolicy{ObjectMeta: meta(g.n.BatchMetrics)},
 		&corev1.PersistentVolumeClaim{ObjectMeta: meta(g.n.BatchStore)},
 	} {
 		if g.failed(remove(ctx, g.r, g.gw, o)) {
@@ -563,16 +619,20 @@ func (r *TopologyGatewayReconciler) gather(ctx context.Context, gw *v1alpha1.Top
 			return in, err
 		}
 		if _, errs := usablePolicy(in.Policy); in.Policy == nil || len(errs) > 0 {
-			var err error
-			if in.LastPolicy, err = r.lastPolicy(ctx, gw); err != nil {
+			last, err := r.lastPublished(ctx, gw)
+			if err != nil {
 				return in, err
+			}
+			if last != nil {
+				in.LastPolicy = &last.policy
 			}
 		}
 	}
 	var loras v1alpha1.LoRAAdapterList
 	var domains v1alpha1.DomainList
 	var cards v1alpha1.FactualCardList
-	for _, l := range []client.ObjectList{&loras, &domains, &cards} {
+	var teams v1alpha1.TeamPolicyList
+	for _, l := range []client.ObjectList{&loras, &domains, &cards, &teams} {
 		if err := r.List(ctx, l, client.InNamespace(gw.Namespace), client.UnsafeDisableDeepCopy); err != nil { // Render copies what it uses
 			return in, err
 		}
@@ -580,29 +640,52 @@ func (r *TopologyGatewayReconciler) gather(ctx context.Context, gw *v1alpha1.Top
 	for i := range loras.Items {
 		in.LoRAs[loras.Items[i].Name] = &loras.Items[i]
 	}
-	in.Domains, in.Cards = domains.Items, cards.Items
+	// The order of the cache is random. The status lists the issues in this one, and a new text would cause the next reconciliation.
+	slices.SortFunc(domains.Items, func(a, b v1alpha1.Domain) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(cards.Items, func(a, b v1alpha1.FactualCard) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(teams.Items, func(a, b v1alpha1.TeamPolicy) int { return strings.Compare(a.Name, b.Name) })
+	in.Domains, in.Cards, in.Teams = domains.Items, cards.Items, teams.Items
+	if len(in.Teams) > 0 {
+		last, err := r.lastPublished(ctx, gw)
+		if err != nil {
+			return in, err
+		}
+		if last != nil {
+			in.LastTeams = last.teams
+		}
+	}
+	if budgetsEnabled(gw) {
+		in.Budgets, in.BudgetProblem = r.budgets.published(client.ObjectKeyFromObject(gw), gw.UID)
+	}
 	return in, nil
 }
 
-// lastPolicy returns the policy the pods of a gateway run with, or nil. An operator that has just started finds it in the
-// ConfigMap. It asks the API server: a cache that is behind could bring back a weaker policy than the last one.
-func (r *TopologyGatewayReconciler) lastPolicy(ctx context.Context, gw *v1alpha1.TopologyGateway) (*config.Policy, error) {
-	if p, ok := r.policies.Load(client.ObjectKeyFromObject(gw)); ok && p.(publishedPolicy).gateway == gw.UID {
-		return ptr(p.(publishedPolicy).Policy), nil
+// lastPublished returns the policy and the teams that the pods of a gateway run with, or nil. An operator that has just started
+// finds them in the ConfigMap. It asks the API server: a cache that is behind could bring back a weaker policy than the last one.
+func (r *TopologyGatewayReconciler) lastPublished(ctx context.Context, gw *v1alpha1.TopologyGateway) (*published, error) {
+	if p, ok := r.last.Load(client.ObjectKeyFromObject(gw)); ok && p.(*published).gateway == gw.UID {
+		return p.(*published), nil
 	}
 	cm := &corev1.ConfigMap{}
 	err := r.Live.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: namesFor(gw.Name).Config}, cm)
 	if err != nil || !metav1.IsControlledBy(cm, gw) {
 		return nil, client.IgnoreNotFound(err)
 	}
-	// Only the policy counts, also when this release would refuse the document of an older one.
+	// Only these parts count, each on its own, also when this release would refuse the document of an older one.
+	raw := []byte(cm.Data[configKey])
 	last := struct {
 		Policy config.Policy `json:"policy"`
 	}{config.DefaultPolicy()}
-	if yaml.Unmarshal([]byte(cm.Data[configKey]), &last) != nil {
+	if yaml.Unmarshal(raw, &last) != nil {
 		return nil, nil // somebody broke it
 	}
-	return &last.Policy, nil
+	var teams struct {
+		Teams []config.Team `json:"teams"`
+	}
+	if yaml.Unmarshal(raw, &teams) != nil {
+		teams.Teams = nil
+	}
+	return &published{gw.UID, last.Policy, teams.Teams}, nil
 }
 
 // announce emits one Event per transition: a gateway that degrades or degrades further, recovers, becomes ready or stops being so.

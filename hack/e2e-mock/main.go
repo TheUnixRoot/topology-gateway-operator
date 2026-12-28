@@ -1,4 +1,4 @@
-// Command e2e-mock plays an OpenAI-compatible upstream for the end-to-end test. It answers deterministically, records what it
+// Command e2e-mock plays the upstreams of the end-to-end test, its identity provider and its Prometheus. It answers deterministically, records what it
 // received under /__log and simulates outages through /__fail. It stores request bodies in memory: never use it with real data.
 package main
 
@@ -43,6 +43,7 @@ type entry struct {
 	Body                string `json:"body"`
 	AuthorizationSent   bool   `json:"authorizationSent"`
 	AuthorizationSHA256 string `json:"authorizationSHA256,omitempty"`
+	APIKeySHA256        string `json:"apiKeySHA256,omitempty"` // x-api-key
 	LoRA                string `json:"lora,omitempty"`
 }
 
@@ -58,7 +59,8 @@ type batch struct {
 }
 
 type mock struct {
-	name string
+	name   string
+	issuer string // of the tokens
 
 	mu      sync.Mutex
 	mode    string // off | 500 | hang
@@ -85,8 +87,11 @@ func (m *mock) handler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/__fail", m.fail)
+	newEnterprise(m.issuer).register(mux)
 	mux.Handle("GET /v1/models", m.api(m.models))
 	mux.Handle("POST /v1/chat/completions", m.api(m.chat))
+	mux.Handle("POST /v1/messages", m.api(m.messages))
+	mux.Handle("POST /v1/responses", m.api(m.responses))
 	mux.Handle("POST /v1/embeddings", m.api(m.embeddings))
 	mux.Handle("POST /v1/systemone", m.api(m.decide))
 	mux.Handle("POST /v1/decisions", m.api(m.decide))
@@ -113,6 +118,10 @@ func (m *mock) api(next func(http.ResponseWriter, *http.Request, map[string]any)
 		if a := r.Header.Get("Authorization"); a != "" {
 			sum := sha256.Sum256([]byte(a))
 			e.AuthorizationSent, e.AuthorizationSHA256 = true, hex.EncodeToString(sum[:])
+		}
+		if k := r.Header.Get("X-Api-Key"); k != "" {
+			sum := sha256.Sum256([]byte(k))
+			e.APIKeySHA256 = hex.EncodeToString(sum[:])
 		}
 		m.mu.Lock()
 		m.entries = append(m.entries, e)
@@ -447,7 +456,9 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	srv := &http.Server{Addr: addr, Handler: newMock(name).handler(), ReadHeaderTimeout: 10 * time.Second}
+	m := newMock(name)
+	m.issuer = os.Getenv("MOCK_ISSUER")
+	srv := &http.Server{Addr: addr, Handler: m.handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close() // also ends requests held by mode=hang

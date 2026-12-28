@@ -248,6 +248,7 @@ func (s *Server) postTask(w http.ResponseWriter, r *http.Request, tenant string)
 		return badRequest("invalid_body", "the body could not be read")
 	}
 	var in struct {
+		Team      string          `json:"team"`
 		Endpoint  string          `json:"endpoint"`
 		Payload   json.RawMessage `json:"payload"`
 		LocalOnly bool            `json:"localOnly"`
@@ -256,7 +257,7 @@ func (s *Server) postTask(w http.ResponseWriter, r *http.Request, tenant string)
 	if json.Unmarshal(raw, &in) != nil { // the text of the error may quote the body
 		return badRequest("invalid_body", "the body must be a JSON task")
 	}
-	t, err := s.store.Enqueue(r.Context(), Task{Tenant: tenant, Endpoint: in.Endpoint, Payload: in.Payload, LocalOnly: in.LocalOnly, Priority: in.Priority})
+	t, err := s.store.Enqueue(r.Context(), Task{Tenant: tenant, Team: in.Team, Endpoint: in.Endpoint, Payload: in.Payload, LocalOnly: in.LocalOnly, Priority: in.Priority})
 	if err != nil {
 		return err
 	}

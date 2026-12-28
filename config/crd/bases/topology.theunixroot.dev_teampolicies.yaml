@@ -1,0 +1,327 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: teampolicies.topology.theunixroot.dev
+spec:
+  group: topology.theunixroot.dev
+  names:
+    categories:
+    - topology
+    kind: TeamPolicy
+    listKind: TeamPolicyList
+    plural: teampolicies
+    shortNames:
+    - tp
+    singular: teampolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.match.oidcGroups
+      name: Team
+      type: string
+    - jsonPath: .spec.priority
+      name: Priority
+      type: integer
+    - jsonPath: .spec.access.maxTier
+      name: Max-Tier
+      type: string
+    - jsonPath: .spec.budget.limitUSD
+      name: Limit
+      type: number
+    - jsonPath: .status.currentSpendUSD
+      name: Spend
+      type: number
+    - jsonPath: .status.enforcementState
+      name: State
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: TeamPolicy gives the members of OIDC groups their access and
+          budget, without a Secret per user.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: TeamPolicySpec configures the access and the budget of a
+              team.
+            properties:
+              access:
+                default: {}
+                description: TeamAccess limits what a team can use.
+                properties:
+                  allowedDomains:
+                    description: AllowedDomains by name. Requests that are routed
+                      to another domain, the default one included, are refused. Empty
+                      allows all.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-type: set
+                  allowedEndpoints:
+                    description: AllowedEndpoints of the gateway. Empty allows all.
+                    items:
+                      description: TeamEndpoint is an API of the gateway that a team
+                        can be allowed to use.
+                      enum:
+                      - chat
+                      - responses
+                      - messages
+                      - systemOne
+                      - images
+                      - batch
+                      type: string
+                    maxItems: 6
+                    type: array
+                    x-kubernetes-list-type: set
+                  maxReqCostUSD:
+                    description: MaxReqCostUSD replaces the cap per request of the
+                      GuardPolicy. 0 means no cap.
+                    minimum: 0
+                    type: number
+                  maxTier:
+                    description: MaxTier is the most capable tier of backends that
+                      the team reaches. Omitted means no limit.
+                    enum:
+                    - s
+                    - base
+                    - xl
+                    - xxl
+                    type: string
+                type: object
+              budget:
+                description: |-
+                  TeamBudget limits what a team spends in a sliding window. It needs spec.budgets of the gateway, and applies to each gateway that
+                  selects the policy on its own.
+                properties:
+                  enabled:
+                    type: boolean
+                  hardAction:
+                    default: block-429
+                    description: BudgetHardAction is what happens from the hard threshold
+                      on.
+                    enum:
+                    - block-429
+                    - local-only
+                    type: string
+                  hardThresholdPct:
+                    default: 100
+                    format: int32
+                    maximum: 1000
+                    minimum: 1
+                    type: integer
+                  limitUSD:
+                    minimum: 0
+                    type: number
+                  softAction:
+                    default: downgrade-to-tier
+                    description: BudgetSoftAction is what happens from the soft threshold
+                      on.
+                    enum:
+                    - downgrade-to-tier
+                    - local-only
+                    - alert-only
+                    type: string
+                  softMaxTier:
+                    default: base
+                    description: SoftMaxTier is the tier limit while softAction downgrade-to-tier
+                      applies.
+                    enum:
+                    - s
+                    - base
+                    - xl
+                    - xxl
+                    type: string
+                  softThresholdPct:
+                    default: 80
+                    format: int32
+                    maximum: 99
+                    minimum: 1
+                    type: integer
+                  window:
+                    default: 24h
+                    description: BudgetWindow is a sliding window.
+                    enum:
+                    - 24h
+                    - 7d
+                    - 30d
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: limitUSD must be greater than 0 when budget.enabled is
+                    true
+                  rule: '!has(self.enabled) || !self.enabled || (has(self.limitUSD)
+                    && self.limitUSD > 0.0)'
+                - message: hardThresholdPct must not be lower than softThresholdPct
+                  rule: '!has(self.softThresholdPct) || !has(self.hardThresholdPct)
+                    || self.hardThresholdPct >= self.softThresholdPct'
+              enabled:
+                default: true
+                type: boolean
+              match:
+                description: TeamMatch selects the members of a team by the claims
+                  of their token.
+                properties:
+                  default:
+                    description: |-
+                      Default applies the policy to the callers that no other policy matches, those with an API key included. When a gateway has
+                      policies but no default, OIDC users that match none are refused with 403.
+                    type: boolean
+                  oidcGroups:
+                    description: 'OIDCGroups: a user in any of these groups is a member.'
+                    items:
+                      maxLength: 512
+                      minLength: 1
+                      type: string
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-type: set
+                  oidcSubjects:
+                    description: 'OIDCSubjects are "sub" claims. Names and e-mail
+                      addresses do not count: users can change them at some providers.'
+                    items:
+                      maxLength: 512
+                      minLength: 1
+                      type: string
+                    maxItems: 1024
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
+                x-kubernetes-validations:
+                - message: set oidcGroups, oidcSubjects or default
+                  rule: (has(self.default) && self.default) || (has(self.oidcGroups)
+                    && size(self.oidcGroups) > 0) || (has(self.oidcSubjects) && size(self.oidcSubjects)
+                    > 0)
+              priority:
+                default: 100
+                description: 'Priority decides between the policies that match a user:
+                  the lowest one applies, alone. Equal ones are ordered by name.'
+                format: int32
+                maximum: 1000000
+                minimum: 0
+                type: integer
+            required:
+            - match
+            type: object
+          status:
+            description: TeamPolicyStatus is the observed state of a TeamPolicy. With
+              several gateways it shows the one that uses most of its budget.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              currentSpendUSD:
+                description: |-
+                  CurrentSpendUSD in the window. It follows changes of one percentage point or more, and stays at the last known value while the
+                  metrics are unavailable.
+                type: number
+              enforcementState:
+                description: |-
+                  EnforcementState is what the gateway enforces. While the metrics are unavailable, onMetricsUnavailable keep-last goes on with the
+                  last state and the BudgetEvaluated condition says why; the other policies set metrics-unavailable.
+                enum:
+                - normal
+                - soft-degraded
+                - hard-blocked
+                - metrics-unavailable
+                type: string
+              lastEvaluatedAt:
+                description: LastEvaluatedAt is the time of a successful evaluation.
+                  It moves with the numbers, and every ten minutes while they stay.
+                format: date-time
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              utilizationPct:
+                type: number
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

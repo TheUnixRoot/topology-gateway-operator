@@ -27,6 +27,8 @@ import (
 // +kubebuilder:webhook:path=/validate-topology-theunixroot-dev-v1alpha1-factualcard,mutating=false,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=factualcards,verbs=create;update,versions=v1alpha1,name=vfactualcard.topology.theunixroot.dev,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/mutate-topology-theunixroot-dev-v1alpha1-guardpolicy,mutating=true,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=guardpolicies,verbs=create;update,versions=v1alpha1,name=mguardpolicy.topology.theunixroot.dev,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/validate-topology-theunixroot-dev-v1alpha1-guardpolicy,mutating=false,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=guardpolicies,verbs=create;update,versions=v1alpha1,name=vguardpolicy.topology.theunixroot.dev,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/mutate-topology-theunixroot-dev-v1alpha1-teampolicy,mutating=true,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=teampolicies,verbs=create;update,versions=v1alpha1,name=mteampolicy.topology.theunixroot.dev,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-topology-theunixroot-dev-v1alpha1-teampolicy,mutating=false,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=teampolicies,verbs=create;update,versions=v1alpha1,name=vteampolicy.topology.theunixroot.dev,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/mutate-topology-theunixroot-dev-v1alpha1-topologygateway,mutating=true,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=topologygateways,verbs=create;update,versions=v1alpha1,name=mtopologygateway.topology.theunixroot.dev,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/validate-topology-theunixroot-dev-v1alpha1-topologygateway,mutating=false,failurePolicy=fail,sideEffects=None,groups=topology.theunixroot.dev,resources=topologygateways,verbs=create;update,versions=v1alpha1,name=vtopologygateway.topology.theunixroot.dev,admissionReviewVersions=v1
 
@@ -92,6 +94,8 @@ var (
 		fill: validation.DefaultFactualCard, check: validation.FactualCard}
 	policyHook = hook[*v1alpha1.GuardPolicy]{kind: "GuardPolicy", spec: func(o *v1alpha1.GuardPolicy) any { return o.Spec },
 		fill: validation.DefaultGuardPolicy, check: validation.GuardPolicy, warn: validation.GuardPolicyWarnings}
+	teamHook = hook[*v1alpha1.TeamPolicy]{kind: "TeamPolicy", spec: func(o *v1alpha1.TeamPolicy) any { return o.Spec },
+		fill: validation.DefaultTeamPolicy, check: validation.TeamPolicy}
 	gatewayHook = hook[*v1alpha1.TopologyGateway]{kind: "TopologyGateway", spec: func(o *v1alpha1.TopologyGateway) any { return o.Spec },
 		fill: validation.DefaultTopologyGateway, check: validation.TopologyGateway, warn: validation.TopologyGatewayWarnings,
 		warnOnUpdate: validation.TopologyGatewayUpdateWarnings}
@@ -105,6 +109,7 @@ func Setup(mgr ctrl.Manager) error {
 		domainHook.register(mgr, &v1alpha1.Domain{}),
 		cardHook.register(mgr, &v1alpha1.FactualCard{}),
 		policyHook.register(mgr, &v1alpha1.GuardPolicy{}),
+		teamHook.register(mgr, &v1alpha1.TeamPolicy{}),
 		gatewayHook.register(mgr, &v1alpha1.TopologyGateway{}),
 	)
 }

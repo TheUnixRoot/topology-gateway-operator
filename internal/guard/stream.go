@@ -51,6 +51,37 @@ func (s *StreamRehydrator) piece(c channel, delta string) string {
 	return s.r.expand(t[:safe], c.field == "function")
 }
 
+// Pieces undoes the markers of texts that arrive in pieces, one channel per key, for the streams that StreamRehydrator does not
+// know. It holds back at most one partial marker per channel. It is not safe for concurrent use.
+type Pieces struct {
+	r    *Redactor
+	held map[string]string
+}
+
+// NewPieces returns the state of one answer. With a nil redactor every piece comes back as it is.
+func NewPieces(r *Redactor) *Pieces { return &Pieces{r: r, held: map[string]string{}} }
+
+// Add returns what can be sent of a channel after its next piece. json says that the text is a JSON document, inside whose strings
+// the values are escaped.
+func (p *Pieces) Add(key, piece string, json bool) string {
+	if p.r == nil || len(p.r.Map) == 0 {
+		return piece
+	}
+	t := p.held[key] + piece
+	safe := len(t) - PartialMarker(t)
+	if p.held[key] = t[safe:]; safe == len(t) {
+		delete(p.held, key)
+	}
+	return p.r.expand(t[:safe], json)
+}
+
+// Rest returns what is still held back when the channel ends. It never was a complete marker.
+func (p *Pieces) Rest(key string) string {
+	t := p.held[key]
+	delete(p.held, key)
+	return t
+}
+
 // Event rehydrates one decoded event in place and tells whether it changed.
 func (s *StreamRehydrator) Event(chunk map[string]any) (changed bool) {
 	if s.r == nil || len(s.r.Map) == 0 {

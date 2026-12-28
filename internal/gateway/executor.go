@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TheUnixRoot/topology-gateway-operator/internal/auth"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/batch"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/config"
 	"github.com/TheUnixRoot/topology-gateway-operator/internal/guard"
@@ -212,15 +213,35 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 		return batch.Outcome{Status: http.StatusBadRequest, Error: "invalid_payload"}, nil
 	}
 	t := x.srv.newTurn(kind.ep, kind.capability)
-	t.mode, t.batchMode, t.localOnly = config.ModeBatch, config.BatchOffpeak, task.LocalOnly
+	t.stored, t.mode, t.batchMode, t.localOnly = true, config.ModeBatch, config.BatchOffpeak, task.LocalOnly
 	t.ev.Endpoint = string(guard.EndpointBatchTask)
 	if t.ep == guard.EndpointChat && isVision(body) {
 		t.capability = config.CapVision
 	}
 	t.tenant = task.Tenant
+	team := t.sn.cfg.Team(task.Team)
+	if team == nil {
+		team, ok = auth.TeamFor(t.sn.cfg.Teams, nil) // the policy went away
+		if task.Team != "" && team == nil && len(t.sn.cfg.Teams) > 0 {
+			e := errNoTeam(nil) // what the user gets for a new request
+			return batch.Outcome{Status: e.Status, Body: json.RawMessage(oai.Encode(e.Body())), Error: e.Code}, nil
+		}
+	}
+	t.join(team)
+	for _, ep := range []guard.Endpoint{t.ep, guard.EndpointBatchTask} {
+		if e := t.mayUse(ep); e != nil {
+			return batch.Outcome{Status: e.Status, Body: json.RawMessage(oai.Encode(e.Body())), Error: e.Code}, nil
+		}
+	}
+	if team != nil && team.Budget != nil && team.Budget.Action == config.ActionBlock {
+		return batch.Outcome{NotBefore: time.Now().Add(teamRetry)}, nil // it keeps its attempts until there is budget again
+	}
 	t.model(body)
 	t.allow = offpeak
 	fail := func(e *oai.Error) batch.Outcome {
+		if e.Code == "budget_exceeded" { // the budget leaves no backend for it now
+			return batch.Outcome{NotBefore: time.Now().Add(teamRetry)}
+		}
 		t.finish(e.Status)
 		o := batch.Outcome{Status: e.Status, Body: json.RawMessage(oai.Encode(e.Body())), Error: e.Code}
 		// The policy refused the task for good, unless it is only the local backend that is missing at the moment.
@@ -242,7 +263,9 @@ func (x *Executor) Execute(ctx context.Context, task batch.Task, force bool) (ba
 	if open := t.candidates(); len(open) > 0 && !slices.ContainsFunc(open, x.hasRoom) { // no need to route it now
 		return batch.Outcome{NotBefore: now, WaitsFor: t.waitsFor()}, nil
 	}
-	t.routeRequest(ctx)
+	if e := t.routeRequest(ctx); e != nil {
+		return fail(e), nil
+	}
 	if at := t.opens(now, force); at.After(now) { // the domain can bring an adapter that only a closed backend has
 		return batch.Outcome{NotBefore: at, WaitsFor: t.waitsFor()}, nil
 	}

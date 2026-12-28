@@ -144,9 +144,10 @@ func TestReferences(t *testing.T) {
 func TestOperations(t *testing.T) {
 	doc := load(t)
 	admin := []string{"GET /healthz", "GET /readyz", "GET /metrics", "GET /api/v1/openapi.json", "GET /api/v1/status", "GET /api/v1/backends",
-		"GET /api/v1/domains", "GET /api/v1/cards", "GET /api/v1/loras", "GET /api/v1/guard", "GET /api/v1/batch/stats",
+		"GET /api/v1/domains", "GET /api/v1/cards", "GET /api/v1/loras", "GET /api/v1/guard", "GET /api/v1/batch/stats", "GET /api/v1/teams",
 		"GET /api/v1/events/stream", "POST /api/v1/reload"}
-	want := append([]string{"POST /v1/chat/completions", "POST /v1/chat/routing-preview", "GET /v1/models", "POST /v1/systemone",
+	want := append([]string{"POST /v1/chat/completions", "POST /v1/chat/routing-preview", "GET /v1/models",
+		"POST /v1/responses", "POST /v1/messages", "POST /v1/messages/count_tokens", "GET /.well-known/topology-auth", "POST /v1/systemone",
 		"POST /v1/decisions", "POST /v1/images/generations", "POST /v1/batches", "GET /v1/batches", "GET /v1/batches/{id}",
 		"POST /v1/batches/{id}/cancel", "POST /v1/batch/tasks", "GET /v1/batch/tasks", "GET /v1/batch/tasks/{id}", "DELETE /v1/batch/tasks/{id}"}, admin...)
 
@@ -273,7 +274,8 @@ func TestErrorCodes(t *testing.T) {
 	code := deref(t, doc, object{"$ref": "#/components/schemas/Error"})["properties"].(object)["error"].(object)["properties"].(object)["code"].(object)
 	for _, c := range strings.Fields(`invalid_json unauthorized request_too_large unsupported_encoding gdpr_art9_blocked tool_loop_detected
 		identical_request_loop request_cost_exceeded no_backend_available backends_unavailable upstream_failed upstream_timeout
-		lora_adapter_unavailable endpoint_disabled task_not_found batch_store_unavailable`) {
+		lora_adapter_unavailable endpoint_disabled task_not_found batch_store_unavailable
+		endpoint_not_allowed budget_exceeded`) {
 		if !examples[c] {
 			t.Errorf("no example for %s", c)
 		}
@@ -289,14 +291,14 @@ func TestAdminSchemas(t *testing.T) {
 	for path, want := range map[string]string{
 		"Status":                    "name namespace version configHash loadedAt uptimeSeconds routing endpoints counts cache requests lastReload degraded",
 		"Status.routing":            "mode effectiveMode embeddingBackend embeddingModel vsrEnabled centroidsReady centroidsTotal",
-		"Status.endpoints":          "chat systemOne images batch offpeak",
-		"Status.counts":             "backends domains cards loras",
+		"Status.endpoints":          "chat responses messages systemOne images batch offpeak",
+		"Status.counts":             "backends domains cards loras teams",
 		"Status.cache":              "hits misses entries pins",
 		"Status.requests":           "total byStatus",
 		"Status.lastReload":         "ok time error",
 		"BackendList":               "items",
-		"BackendList.items":         "name host local tier priority auth capabilities models credentialReady breaker requests failures failoversFrom",
-		"Backend.models":            "chat vision diffusion embeddings decision",
+		"BackendList.items":         "name host local tier priority protocol auth capabilities models credentialReady breaker requests failures failoversFrom",
+		"Backend.models":            "chat vision diffusion embeddings decision responses messages",
 		"Backend.breaker":           "state consecutiveFailures openUntil",
 		"DomainList":                "defaultDomain items",
 		"DomainList.items":          "name description keywords preferredTier lora centroid requests subdomains",
@@ -316,6 +318,11 @@ func TestAdminSchemas(t *testing.T) {
 		"Guard.loopGuard":           "maxToolRepeats maxIdenticalRequests windowSeconds detectTextStreamLoops",
 		"Guard.counters":            "piiRedactions art9Blocks blocks streamLoops",
 		"BatchStats":                "enabled offpeak available pending running completed failed oldestPendingSeconds lastDrain draining windowOpen",
+		"TeamList":                  "oidc items",
+		"TeamList.items":            "name priority match access budget",
+		"Team.match":                "oidcGroups oidcSubjects default",
+		"Team.access":               "maxTier allowedDomains allowedEndpoints maxReqCostUSD",
+		"Team.budget":               "state action maxTier window limitUSD spendUSD utilizationPct",
 		"ReloadResult":              "ok changed configHash error",
 		"RoutingPreview":            "domain subdomain secondary hybrid tier tierReason difficultyScore signals routingMode routingFallback score margin pinned cache vision agentic backend model candidates lora cards cardsDropped cardTokens guard estimatedCostUSD messages configHash",
 		"RoutingPreview.candidates": "backend tier local breaker",

@@ -184,15 +184,19 @@ func mutateDeployment(gw *v1alpha1.TopologyGateway, n names, p gatewayPod, autos
 		spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: corev1.LabelHostname,
 			WhenUnsatisfiable: corev1.ScheduleAnyway, LabelSelector: &metav1.LabelSelector{MatchLabels: sel}}}
 		mutateTemplate(&o.Spec.Template, labels, p.secretHash, spec)
-		scrape, port, path := "", "", ""
-		if *s.Metrics.Enabled {
-			scrape, port, path = "true", "9090", "/metrics"
-		}
-		t := &o.Spec.Template
-		t.Annotations = setAnnotation(t.Annotations, "prometheus.io/scrape", scrape)
-		t.Annotations = setAnnotation(t.Annotations, "prometheus.io/port", port)
-		t.Annotations = setAnnotation(t.Annotations, "prometheus.io/path", path)
+		annotateScrape(gw, &o.Spec.Template)
 	}
+}
+
+// annotateScrape tells a Prometheus that finds its targets by annotations where the metrics of a pod are.
+func annotateScrape(gw *v1alpha1.TopologyGateway, t *corev1.PodTemplateSpec) {
+	scrape, port, path := "", "", ""
+	if *gw.Spec.Metrics.Enabled {
+		scrape, port, path = "true", "9090", "/metrics"
+	}
+	t.Annotations = setAnnotation(t.Annotations, "prometheus.io/scrape", scrape)
+	t.Annotations = setAnnotation(t.Annotations, "prometheus.io/port", port)
+	t.Annotations = setAnnotation(t.Annotations, "prometheus.io/path", path)
 }
 
 // servicePort is a named port of a Service and of the pods behind it.
@@ -272,6 +276,8 @@ func newServiceMonitor(name string) *unstructured.Unstructured {
 	return o
 }
 
+// mutateServiceMonitor selects the Service of the gateway, and the one of its batch store, which counts what the stored tasks cost.
+// Each of them only has the port of one endpoint, and the labels that Prometheus adds (job, pod) keep their series apart.
 func mutateServiceMonitor(gw *v1alpha1.TopologyGateway) func(*unstructured.Unstructured) {
 	return func(o *unstructured.Unstructured) {
 		mergeLabels(o, childLabels(gw.Name, componentGateway))
@@ -279,10 +285,12 @@ func mutateServiceMonitor(gw *v1alpha1.TopologyGateway) func(*unstructured.Unstr
 		for k, v := range selectorLabels(gw.Name, componentGateway) {
 			sel[k] = v
 		}
-		o.Object["spec"] = map[string]any{
-			"selector":  map[string]any{"matchLabels": sel},
-			"endpoints": []any{map[string]any{"port": "admin", "path": "/metrics"}},
+		endpoints := []any{map[string]any{"port": "admin", "path": "/metrics"}}
+		if batchStoreEnabled(gw) {
+			delete(sel, labelComponent)
+			endpoints = append(endpoints, map[string]any{"port": "metrics", "path": "/metrics"})
 		}
+		o.Object["spec"] = map[string]any{"selector": map[string]any{"matchLabels": sel}, "endpoints": endpoints}
 	}
 }
 
@@ -316,12 +324,15 @@ func mutateBatchStore(gw *v1alpha1.TopologyGateway, n names, p gatewayPod) func(
 		o.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
 		mutateTemplate(&o.Spec.Template, labels, p.secretHash, podSpec(n.ServiceAccount, corev1.Container{
 			Name: "batch-store", Image: p.image, ImagePullPolicy: gw.Spec.Image.PullPolicy, Resources: resources(corev1.ResourceRequirements{}),
-			Args:         []string{"batch-store", "--config=" + configPath, "--secrets-dir=" + secretsDir, "--db=/data/tasks.db", "--listen=:8080"},
-			Ports:        []corev1.ContainerPort{{Name: "http", ContainerPort: dataPort, Protocol: corev1.ProtocolTCP}},
+			// Its metrics are on adminPort, the default of --metrics-listen.
+			Args: []string{"batch-store", "--config=" + configPath, "--secrets-dir=" + secretsDir, "--db=/data/tasks.db", "--listen=:8080"},
+			Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: dataPort, Protocol: corev1.ProtocolTCP},
+				{Name: "metrics", ContainerPort: adminPort, Protocol: corev1.ProtocolTCP}},
 			StartupProbe: probe("/healthz", "http", 2, 30), LivenessProbe: probe("/healthz", "http", 10, 3), ReadinessProbe: probe("/readyz", "http", 5, 2),
 			VolumeMounts: []corev1.VolumeMount{configMount(), {Name: "data", MountPath: "/data"}},
 		}, configVolume(n.Config, p.files), corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: n.BatchStore}}}))
+		annotateScrape(gw, &o.Spec.Template)
 	}
 }
 

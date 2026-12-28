@@ -172,6 +172,7 @@ func batchStore(ctx context.Context, args []string, stderr io.Writer) error {
 	var c common
 	c.register(fs)
 	listen := fs.String("listen", ":8080", "address of the internal API")
+	metrics := fs.String("metrics-listen", ":9090", "address of /metrics, with what the tasks cost")
 	db := fs.String("db", "/data/tasks.db", "path of the SQLite database")
 	if err := parse(fs, args); err != nil {
 		return err
@@ -190,14 +191,21 @@ func batchStore(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	ml, err := net.Listen("tcp", *metrics)
+	if err != nil {
+		return err
+	}
+	ms := &http.Server{Handler: s.StoreMetricsHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	defer func() { _ = ms.Close() }() // last: the tasks that end during the shutdown cost money too
 	srv := batch.NewServer(batch.ServerOptions{Store: store, Executor: gateway.NewExecutor(s), Keys: s.StoreKeys, Logger: log, Now: time.Now})
 	bg, stop := context.WithCancel(context.Background())
 	defer stop()
 	go s.Background(bg, c.watch)
 	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- hs.ListenAndServe() }()
-	log.Info("batch store listening", "version", version, "address", *listen)
+	go func() { errc <- ms.Serve(ml) }()
+	log.Info("batch store listening", "version", version, "address", *listen, "metrics", ml.Addr().String())
 	select {
 	case err = <-errc:
 	case <-ctx.Done():

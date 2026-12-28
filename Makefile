@@ -70,6 +70,11 @@ vet: ## Run go vet.
 test: setup-envtest ## Run every test with the race detector, envtest included.
 	KUBEBUILDER_ASSETS="$$($(LOCALBIN)/setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN)/envtest -p path)" go test -race ./...
 
+.PHONY: cover
+cover: setup-envtest ## Print the statement coverage. Never together with -race: the scanners of internal/guard get some 40 times slower.
+	KUBEBUILDER_ASSETS="$$($(LOCALBIN)/setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN)/envtest -p path)" go test -coverprofile=coverage.out ./cmd/... ./internal/...
+	go tool cover -func=coverage.out | tail -n 1
+
 .PHONY: check-fmt
 check-fmt: ## Fail when a file is not formatted.
 	@out=$$(gofmt -l $$(git ls-files -co --exclude-standard '*.go')); test -z "$$out" || { echo "not formatted:"; echo "$$out"; exit 1; }
@@ -92,9 +97,30 @@ verify: check-fmt vet check-drift check-leaks helm-lint test ## Run every local 
 
 ##@ Build
 .PHONY: build
-build: ## Build both binaries in ./bin.
+build: ## Build the gateway, the operator and the command-line tool in ./bin.
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(LOCALBIN)/gateway ./cmd/gateway
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(LOCALBIN)/operator ./cmd/operator
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(LOCALBIN)/topology ./cmd/topology
+
+DIST ?= dist
+CLI_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+
+.PHONY: cli-dist
+cli-dist: ## Cross-compile the command-line tool for every platform into ./dist, with checksums.
+	mkdir -p $(DIST)
+	for p in $(CLI_PLATFORMS); do \
+	  out=topology_$${p%/*}_$${p#*/}; [[ $$p != windows/* ]] || out=$$out.exe; \
+	  CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} go build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" ./cmd/topology; \
+	done
+	cd $(DIST) && sha256sum topology_*_* > topology-checksums.txt
+
+.PHONY: bench-build
+bench-build: ## Build the load generator and the mock upstream in ./bin.
+	CGO_ENABLED=0 go build -trimpath -o $(LOCALBIN)/ ./bench/cmd/...
+
+.PHONY: bench
+bench: ## Measure the gateway on this machine and write bench/RESULTS_LOCAL.md.
+	./bench/run-local.sh
 
 .PHONY: docker-build
 docker-build: ## Build both images.
@@ -108,7 +134,7 @@ e2e: helm kind ## Run the end-to-end test on an ephemeral kind cluster.
 ##@ Deployment
 .PHONY: install
 install: manifests ## Install the CRDs in the current cluster.
-	kubectl apply --server-side -f config/crd/bases
+	kubectl apply --server-side --force-conflicts -f config/crd/bases
 
 .PHONY: uninstall
 uninstall: ## Remove the CRDs from the current cluster.

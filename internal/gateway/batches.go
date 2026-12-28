@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -85,9 +86,12 @@ func (t *turn) publicBatch(batch map[string]any, b *config.Backend) {
 }
 
 func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
-	t := s.newTurn(guard.EndpointBatches, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatches, config.CapBatch, true)
 	t.mode, t.batchMode = config.ModeBatch, config.BatchProvider
-	body, e := readBody(w, r)
+	var body map[string]any
+	if e == nil {
+		body, e = readBody(w, r)
+	}
 	if e != nil {
 		t.fail(w, e)
 		return
@@ -102,6 +106,10 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 		t.fail(w, e)
 		return
 	}
+	if e := t.teamBatch(body); e != nil {
+		t.fail(w, e)
+		return
+	}
 	if id, _ := body["input_file_id"].(string); id != "" && t.action == guard.Allow {
 		t.action = actionUninspected // the file went straight to the provider, the gateway never saw it
 	}
@@ -113,8 +121,154 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 		t.fail(w, e)
 		return
 	}
+	if t.team != nil && res.Status < 400 { // the provider bills it later and never tells the gateway
+		s.metrics.CostUSD(t.cost(res.Backend), t.worstCase(res.Backend))
+	}
 	t.headers(w.Header(), res)
 	s.relayBatch(w, t, res)
+}
+
+// teamBatch refuses the batches that would take a team past its limits: their requests are not routed one by one, and nobody can see
+// what an uploaded file holds.
+func (t *turn) teamBatch(body map[string]any) *oai.Error {
+	for _, path := range batchPaths(body) {
+		if e := t.mayUse(batchEndpoint(path)); e != nil {
+			e.Message = fmt.Sprintf("A batch of your team %q may only hold requests to endpoints that the team may use, and has to name them.", t.team.Name)
+			return e
+		}
+	}
+	l, _ := body["requests"].([]any)
+	for _, x := range l {
+		item, _ := x.(map[string]any)
+		for _, k := range []string{"body", "params"} {
+			if req, ok := item[k].(map[string]any); ok {
+				if e := t.checkTools(req); e != nil {
+					return e
+				}
+			}
+		}
+	}
+	switch {
+	case t.team == nil:
+	case len(t.team.AllowedDomains) > 0:
+		return &oai.Error{Status: http.StatusForbidden, Type: "permission_error", Code: "domain_not_allowed",
+			Message: fmt.Sprintf("The requests of a provider batch are not routed, and your team %q is limited to some domains. Use /v1/batch/tasks instead.", t.team.Name),
+			Extra:   map[string]any{"team": t.team.Name}}
+	case !restricts(t.limits.maxTier) || inlineOnly(body):
+	default:
+		return t.overTier(fmt.Sprintf("The gateway cannot see which models an uploaded file names, and your team %q is limited to tier %q. Send the requests inline.", t.team.Name, t.limits.maxTier))
+	}
+	return nil
+}
+
+// inlineOnly reports a batch whose requests are all in the body. Anything else that is not a setting of the batch may name a file.
+func inlineOnly(body map[string]any) bool {
+	if l, _ := body["requests"].([]any); len(l) == 0 {
+		return false
+	}
+	for k := range body {
+		switch k {
+		case "requests", "endpoint", "completion_window", "metadata", "model":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// batchPath is the path of an inline request: its own, or the one that the batch names once for all.
+func batchPath(body, item map[string]any) string {
+	for _, v := range []any{item["url"], body["endpoint"]} {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	if item["params"] != nil { // the form of the Anthropic API, which has batches of messages only
+		return messagesPath
+	}
+	return "/v1/chat/completions"
+}
+
+// batchPaths lists the paths that a batch may reach. A file goes where the batch says, so without that its path is unknown, which is "".
+func batchPaths(body map[string]any) (out []string) {
+	if body["endpoint"] != nil || !inlineOnly(body) {
+		s, _ := body["endpoint"].(string)
+		out = append(out, s)
+	}
+	l, _ := body["requests"].([]any)
+	for _, x := range l {
+		item, _ := x.(map[string]any)
+		out = append(out, batchPath(body, item))
+	}
+	return out
+}
+
+// batchEndpoint is the endpoint of this gateway that serves a path, or "", which no team may use. A query could hide the real path.
+func batchEndpoint(path string) guard.Endpoint {
+	switch {
+	case strings.ContainsAny(path, "?#"):
+	case strings.HasSuffix(path, "/chat/completions"):
+		return guard.EndpointChat
+	case strings.HasSuffix(path, "/responses"):
+		return guard.EndpointResponses
+	case strings.HasSuffix(path, "/messages"):
+		return guard.EndpointMessages
+	case strings.HasSuffix(path, "/images/generations"):
+		return guard.EndpointImages
+	}
+	return ""
+}
+
+// batchModel is the model that a live request to that path gets from this backend, or "" when the backend has none for it.
+func batchModel(b *config.Backend, path string, req map[string]any) string {
+	ep := batchEndpoint(path)
+	switch ep {
+	case guard.EndpointChat, guard.EndpointResponses, guard.EndpointMessages:
+		name, chat, capability := config.DialectChat, req, config.CapChat
+		if d := dialectOf(ep); d != nil {
+			name = d.Name()
+			chat, _ = d.ChatRequest(req)
+		}
+		if isVision(chat) {
+			capability = config.CapVision
+		}
+		return b.ModelFor(name, capability)
+	case guard.EndpointImages:
+		return b.Models.Diffusion
+	}
+	switch {
+	case strings.HasSuffix(path, "/embeddings"):
+		return b.Models.Embeddings
+	case strings.HasSuffix(path, "/completions"): // the older API for plain text
+		return b.Models.Chat
+	}
+	return ""
+}
+
+// setBatchModels replaces the models that the requests of a batch name, as the gateway does with live ones.
+func setBatchModels(body map[string]any, b *config.Backend) {
+	l, _ := body["requests"].([]any)
+	for _, x := range l {
+		item, _ := x.(map[string]any)
+		path := batchPath(body, item)
+		for _, k := range []string{"body", "params"} {
+			if req, ok := item[k].(map[string]any); ok {
+				dropModelLists(req)
+				if m := batchModel(b, path, req); m != "" {
+					req["model"] = m
+				} else {
+					delete(req, "model") // the backend has none for this path, so the provider refuses the request
+				}
+			}
+		}
+	}
+}
+
+// dropModelLists removes the models that some providers try after the first one: they would take the choice, and the price, out of the
+// hands of the gateway.
+func dropModelLists(body map[string]any) {
+	delete(body, "models")
+	delete(body, "fallbacks")
 }
 
 // relayBatch answers with a batch object of the provider.
@@ -146,8 +300,11 @@ func (t *turn) batchCall(ctx context.Context, b *config.Backend, method, path st
 
 // batchTurn prepares a call about one existing batch.
 func (s *Server) batchTurn(r *http.Request) (*turn, *config.Backend, string, *oai.Error) {
-	t := s.newTurn(guard.EndpointBatches, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatches, config.CapBatch, false)
 	t.mode, t.batchMode = config.ModeBatch, config.BatchProvider
+	if e != nil {
+		return t, nil, "", e
+	}
 	t.fromHTTP(r, nil)
 	name, id, ok := strings.Cut(r.PathValue("id"), idSep)
 	if ok && validBatchID(id) {
@@ -192,8 +349,12 @@ func (s *Server) batchAction(w http.ResponseWriter, r *http.Request, cancel bool
 
 // handleBatchList walks the providers one after another, in the order of their names. The cursor says where to go on.
 func (s *Server) handleBatchList(w http.ResponseWriter, r *http.Request) {
-	t := s.newTurn(guard.EndpointBatches, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatches, config.CapBatch, false)
 	t.mode, t.batchMode = config.ModeBatch, config.BatchProvider
+	if e != nil {
+		t.fail(w, e)
+		return
+	}
 	t.fromHTTP(r, nil)
 	bs, after := t.candidates(), ""
 	slices.SortFunc(bs, func(a, b *config.Backend) int { return strings.Compare(a.Name, b.Name) })
@@ -303,12 +464,15 @@ func validateFor(ep guard.Endpoint, body map[string]any) *oai.Error {
 }
 
 func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
-	t := s.newTurn(guard.EndpointBatchTask, config.CapBatch)
+	t, e := s.begin(r, guard.EndpointBatchTask, config.CapBatch, true)
 	if t.sn.store == nil {
 		t.fail(w, errNoStore())
 		return
 	}
-	envelope, e := readBody(w, r)
+	var envelope map[string]any
+	if e == nil {
+		envelope, e = readBody(w, r)
+	}
 	if e != nil {
 		t.fail(w, e)
 		return
@@ -341,7 +505,10 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	priority, _ := oai.Int(envelope["priority"])
 	t.ep, t.capability = kind.ep, kind.capability
-	if e := validateFor(t.ep, body); e != nil {
+	if e = t.mayUse(t.ep); e == nil {
+		e = validateFor(t.ep, body)
+	}
+	if e != nil {
 		t.fail(w, e)
 		return
 	}
@@ -362,6 +529,10 @@ func errNoStore() *oai.Error {
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, t *turn, body map[string]any, priority int) {
 	t.mode, t.batchMode, t.ev.Endpoint = config.ModeBatch, config.BatchOffpeak, string(guard.EndpointBatchTask)
 	t.allow = offpeak
+	if e := t.mayUse(guard.EndpointBatchTask); e != nil { // a chat can ask for it in a header
+		t.fail(w, e)
+		return
+	}
 	if e := t.guardRequest(body, true); e != nil {
 		t.fail(w, e)
 		return
@@ -374,7 +545,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, t *turn, body m
 	payload := oai.Clone(t.insp.Redacted).(map[string]any)
 	delete(payload, "stream")
 	delete(payload, "stream_options")
-	task, err := t.sn.store.Enqueue(t.mem.untilSent(r.Context()), batch.Task{Tenant: t.tenant, Endpoint: string(t.ep), Payload: oai.Encode(payload), LocalOnly: t.localOnly, Priority: priority})
+	task, err := t.sn.store.Enqueue(t.mem.untilSent(r.Context()), batch.Task{Tenant: t.tenant, Team: t.ev.Team, Endpoint: string(t.ep), Payload: oai.Encode(payload), LocalOnly: t.localOnly, Priority: priority})
 	if err != nil {
 		t.fail(w, asError(err))
 		return
@@ -409,8 +580,21 @@ func taskView(t batch.Task) map[string]any {
 	return m
 }
 
+// taskSnapshot returns the configuration for reading stored tasks, or nil when it has answered that there is no access.
+func (s *Server) taskSnapshot(w http.ResponseWriter, r *http.Request) *snapshot {
+	t, e := s.begin(r, guard.EndpointBatchTask, config.CapChat, false)
+	if e != nil {
+		writeError(w, e)
+		return nil
+	}
+	return t.sn
+}
+
 func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
-	sn := s.snap.Load()
+	sn := s.taskSnapshot(w, r)
+	if sn == nil {
+		return
+	}
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return
@@ -430,7 +614,10 @@ func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
-	sn := s.snap.Load()
+	sn := s.taskSnapshot(w, r)
+	if sn == nil {
+		return
+	}
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return
@@ -444,7 +631,7 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
-	sn, id := s.snap.Load(), r.PathValue("id")
+	sn, id := s.snap.Load(), r.PathValue("id") // people may remove what they stored, whatever their team may still use
 	if sn.store == nil {
 		writeError(w, errNoStore())
 		return

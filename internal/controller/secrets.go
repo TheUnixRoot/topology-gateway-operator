@@ -30,7 +30,8 @@ type secretFile struct {
 }
 
 // secretFiles lists what the pods of a gateway mount, sorted by file. It depends on which backends exist and on their references,
-// not on whether the Secrets exist: they are mounted as optional.
+// not on whether the Secrets exist: they are mounted as optional. The token for Prometheus is not one of them: only the operator
+// uses it.
 func secretFiles(gw *v1alpha1.TopologyGateway, backends map[string]*v1alpha1.InferenceBackend) []secretFile {
 	var l []secretFile
 	for _, ref := range gw.Spec.Backends {
@@ -42,7 +43,7 @@ func secretFiles(gw *v1alpha1.TopologyGateway, backends map[string]*v1alpha1.Inf
 			l = append(l, secretFile{b.Name, *r})
 		}
 	}
-	if r := gw.Spec.GatewayAuth.APIKeySecretRef; gw.Spec.GatewayAuth.Enabled && r.IsSet() {
+	if r := gw.Spec.GatewayAuth.APIKeySecretRef; (gw.Spec.GatewayAuth.Enabled || oidcEnabled(gw)) && r.IsSet() {
 		l = append(l, secretFile{config.GatewayKeysFile, v1alpha1.SecretKeyRef(*r)})
 	}
 	if r := gw.Spec.AdminAPI.AuthSecretRef; r.IsSet() {

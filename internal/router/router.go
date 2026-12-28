@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -161,11 +162,18 @@ type Query struct {
 	Text                      string // already redacted
 	LocalOnly                 bool   // the text may not leave the cluster
 	DryRun                    bool   // read the pin of the conversation, but do not change it
+	// Allowed domains of the caller; empty allows all. It does not change the decision, only what a conversation remembers: a refused
+	// request must not lead the next ones to the domain that it was refused for.
+	Allowed []string
 
 	// OpeningKey is set when a conversation is only known by its messages: the key of its first turn. That turn has nothing to
 	// continue (both keys are equal) and ignores the pin, which may belong to somebody who opened with the same words. Later turns
 	// have a key of their own and start from the pin of the first one.
 	OpeningKey string
+}
+
+func (q *Query) allows(domain string) bool {
+	return len(q.Allowed) == 0 || slices.Contains(q.Allowed, domain)
 }
 
 // Decision is the result of Route.
@@ -216,7 +224,7 @@ func (r *Router) Route(ctx context.Context, q Query) Decision {
 				prev, ok = r.st.pinned(hashParts(q.TenantID, q.OpeningKey), r.now(), r.pinTTL)
 			}
 		}
-		if ok {
+		if ok && q.allows(prev.domain) {
 			if i, exists := r.byName[prev.domain]; !exists {
 				if !q.DryRun {
 					r.st.unpin(pinKey)
@@ -253,7 +261,7 @@ func (r *Router) Route(ctx context.Context, q Query) Decision {
 			}
 		}
 	}
-	if pinning && !q.DryRun {
+	if pinning && !q.DryRun && q.allows(d.Domain) {
 		r.st.putPin(pinKey, pin{d.Domain, d.Subdomain, r.now()}, r.pinTTL)
 	}
 	return d
