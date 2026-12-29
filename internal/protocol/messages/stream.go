@@ -377,7 +377,11 @@ func (r *nativeRelay) piece(d map[string]any) {
 		if s != "" {
 			r.input = nil
 		}
-		out := r.pieces.Add(held, s, kind == "input_json_delta")
+		place := guard.Text
+		if kind == "input_json_delta" {
+			place = guard.Document
+		}
+		out := r.pieces.Add(held, s, place)
 		if out == "" && s != "" && len(d) == 2 {
 			return // held back
 		}

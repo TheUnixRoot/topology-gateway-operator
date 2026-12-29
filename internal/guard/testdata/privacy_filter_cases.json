@@ -1,0 +1,102 @@
+[
+  {
+    "name": "Unix path with Chinese folders",
+    "input": "/Users/alice/Documents/notes/My Vault/00.索引/技术指南/密钥速查.md",
+    "secret": false
+  },
+  {
+    "name": "project path with a trailing quote",
+    "input": "/data/simulations/wind/20260528_sim_run/forward_run_2\"",
+    "secret": false
+  },
+  {
+    "name": "random part of a path (/tmp/xxxx.log)",
+    "input": "/tmp/AbCdEfGh1234567890XyZQwErTyUiOp.log",
+    "secret": false
+  },
+  {
+    "name": "path of a URL",
+    "input": "https://example.com/files/AbCdEfGh1234567890XyZQwErTyUiOp",
+    "secret": false
+  },
+  {
+    "name": "path of an S3 object",
+    "input": "s3://bucket/aB3xK9pLmN2qR7sT5vW1zY/file.txt",
+    "secret": false
+  },
+  {
+    "name": "digest of an image",
+    "input": "registry.io/img@sha256:9f86d081884c7d659a2feaa0c55ad015b1b8a3e6b1d2c4a5e9f8b7d6c5a4b3210",
+    "secret": false
+  },
+  {
+    "name": "token=value",
+    "input": "token=aB3xK9pLmN2qR7sT5vW1zYQwErTyUiOp",
+    "secret": true
+  },
+  {
+    "name": "api_key with blanks",
+    "input": "api_key = aB3xK9pLmN2qR7sT5vW1zYQwErTyUiOp",
+    "secret": true
+  },
+  {
+    "name": "Bearer with a slash and base64 padding",
+    "input": "Authorization: Bearer abcDEF1234567890/xyzABC4567890==",
+    "secret": true
+  },
+  {
+    "name": "token in the query of a URL",
+    "input": "https://x.com/cb?token=aB3xK9pLmN2qR7sT5vW1zYQwErTyUiOp",
+    "secret": true
+  },
+  {
+    "name": "path in the query of a URL",
+    "input": "https://x.com/open?file=/Users/alice/Documents/a.txt",
+    "secret": false
+  },
+  {
+    "name": "id of an order",
+    "input": "order_id=aB3xK9pLmN2qR7sT5vW1zY",
+    "secret": false
+  },
+  {
+    "name": "UUID",
+    "input": "trace_id=550e8400-e29b-41d4-a716-446655440000",
+    "secret": false
+  },
+  {
+    "name": "hash of a commit",
+    "input": "commit=9f86d081884c7d659a2feaa0c55ad015",
+    "secret": false
+  },
+  {
+    "name": "variables of templates",
+    "input": "secret={{ API_KEY }} 或 token=${TOKEN}",
+    "secret": false
+  },
+  {
+    "name": "short password in a sentence",
+    "input": "我的密码是 Hunter2xyz",
+    "secret": true
+  },
+  {
+    "name": "title of a document and name of a field",
+    "input": "\"密钥速查\"、config[\"api_key\"]",
+    "secret": false
+  },
+  {
+    "name": "long path with blanks and Chinese folders",
+    "input": "/Users/alice/Documents/notes/My Vault/00.索引/技术指南/密钥速查.md",
+    "secret": false
+  },
+  {
+    "name": "long ASCII path with a trailing quote",
+    "input": "/data/simulations/wind/20260528_sim_run/forward_run_2\"",
+    "secret": false
+  },
+  {
+    "name": "api_key in a host name, not an assignment",
+    "input": "api_key.example.com/AbCdEfGh1234567890XyZ",
+    "secret": false
+  }
+]

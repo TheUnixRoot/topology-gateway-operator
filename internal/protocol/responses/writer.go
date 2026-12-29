@@ -51,8 +51,8 @@ type part struct {
 	*kind
 	at     int64
 	key    string // of what guard.Pieces holds back
-	json   bool
-	begun  bool // json is known
+	place  guard.Place
+	begun  bool // place is known
 	text   strings.Builder
 	tail   string         // the beginning of a character that is not complete
 	said   bool           // the ".done" event of the text was sent
@@ -149,9 +149,14 @@ func (w *writer) openPart(it *item, k *kind, at int64) *part {
 func (w *writer) add(it *item, p *part, piece string, event map[string]any) {
 	if s := strings.TrimLeft(piece, " \t\r\n"); s != "" && !p.begun {
 		p.begun = true
-		p.json = strings.Contains(p.event, "arguments") && strings.IndexByte(`{["`, s[0]) >= 0
+		switch {
+		case strings.Contains(p.event, "arguments") && strings.IndexByte(`{["`, s[0]) >= 0:
+			p.place = guard.Document
+		case strings.Contains(p.event, "arguments") || strings.Contains(p.event, "input") || strings.Contains(p.event, "command"):
+			p.place = guard.Argument
+		}
 	}
-	w.say(it, p, w.pieces.Add(p.key, piece, p.json), event, piece == "")
+	w.say(it, p, w.pieces.Add(p.key, piece, p.place), event, piece == "")
 }
 
 func (w *writer) say(it *item, p *part, s string, event map[string]any, always bool) {

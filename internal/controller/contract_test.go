@@ -112,6 +112,7 @@ func TestControlPlaneAndDataPlaneAgree(t *testing.T) {
 		}
 	}
 	w.status("full-system", v1alpha1.ConditionBackendsSynced, true, "")
+	w.status("full-system", v1alpha1.ConditionPolicySynced, true, "") // until the policy arrives, the default one is in force
 	hash := w.config("full-system", func(c *config.GatewayConfig) bool {
 		return len(c.Backends) == 5 && len(c.Domains) == 2 && len(c.Cards) == 2 && len(c.LoRAs) == 1
 	}).Hash

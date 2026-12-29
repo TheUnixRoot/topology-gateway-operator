@@ -59,6 +59,9 @@ const (
 	minLine  = 60  // encoders write lines of 64 or 76 characters, longer than any account number
 )
 
+// fetched are the fields with a URL that the provider reads.
+var fetched = map[string]bool{"url": true, "image_url": true, "file_url": true, "audio_url": true, "video_url": true, "server_url": true}
+
 // envelopeKeys are the fields of messages, items and parts whose value has a structure of the API. All others may hold anything.
 var envelopeKeys = map[string]bool{
 	"content": true, "output": true, "source": true, "summary": true, "citations": true, "annotations": true, "input_audio": true, "image_url": true, "file": true, "cache_control": true, "tools": true,
@@ -85,12 +88,14 @@ func known(v any, result bool) bool {
 
 // scope of a value inside the body.
 type scope struct {
-	system bool // written by the application: scored on its own only
-	free   bool // user-defined structure: every key, enum and number is data
-	batch  bool // inline batch request: numbers are data unless they are known settings
-	schema bool // definitions of tools and formats: the names in them are those of the fields of a tool, and their numbers are limits
-	agent  bool // conversation in a dialect: what is not a known field of a known item is data
-	result bool // result of a tool: its ids are data
+	system   bool       // written by the application: scored on its own only
+	free     bool       // user-defined structure: every key, enum and number is data
+	batch    bool       // inline batch request: numbers are data unless they are known settings
+	schema   bool       // definitions of tools and formats: the names in them are those of the fields of a tool, and their numbers are limits
+	agent    bool       // conversation in a dialect: what is not a known field of a known item is data
+	result   bool       // result of a tool: its ids are data
+	secret   credential // what the name of the field says about its value
+	provider bool       // a URL or a header that the provider uses itself: a marker instead of its token would break the call
 }
 
 // promptOrder is the order in which a model reads the fields of a dialect. A conversation only grows at its end, so the markers of
@@ -261,6 +266,13 @@ func (w *walker) key(k string, c scope) string {
 func (w *walker) walk(v any, key string, c scope) any {
 	switch x := v.(type) {
 	case string:
+		if c.free { // {"password": "..."}: the name is not in the text
+			if kind := credentialName(key); kind != noCredential {
+				c.secret = kind
+			}
+		} else if fetched[key] && strings.Contains(x[:min(len(x), 8)], "://") && !strings.ContainsAny(x, " \n") {
+			c.provider = true
+		}
 		switch {
 		case key == "arguments":
 			return w.arguments(x, c)
@@ -275,12 +287,17 @@ func (w *walker) walk(v any, key string, c scope) any {
 		out, parts, free := make([]any, len(x)), key == "content" || key == "output", c.free
 		for i := range x {
 			c.free = free || parts && !known(x[i], c.result)
-			out[i] = w.walk(x[i], key, c)
+			item := c
+			if _, isText := x[i].(string); isText && c.free {
+				item.secret = argument(x[:i])
+			}
+			out[i] = w.walk(x[i], key, item)
 		}
 		return out
 	case map[string]any:
 		kind, _ := x["type"].(string)
 		return w.object(x, sortedKeys(x), c, func(k string, v any, c scope) any {
+			c.provider = c.provider || kind == "mcp" && (k == "headers" || k == "authorization") && !c.free && !c.result
 			if s, isText := v.(string); isText {
 				switch {
 				case k == "data", k == "blob": // blob is the one of MCP
@@ -288,6 +305,9 @@ func (w *walker) walk(v any, key string, c scope) any {
 				case k == "result" && kind == generatedImage:
 					c.free = true // only its first bytes make it an image
 					return w.walk(s, "b64_json", c)
+				}
+				if c.free && strings.EqualFold(k, "value") {
+					c.secret = pairName(x)
 				}
 				return w.walk(s, k, c)
 			}
@@ -705,11 +725,13 @@ func (w *walker) plain(s string, c scope) string {
 		g.texts, g.escaped = append(g.texts, text), g.escaped || levels > 0
 	}
 	shift := 0
-	for i := range fs { // back to the offsets of s. No match reaches over the comma in front of a cut
-		for ; len(cuts) > 0 && cuts[0].at <= fs[i].Start; cuts = cuts[1:] {
-			shift += cuts[0].n
+	for i := range fs { // back to the offsets of s
+		for _, p := range []*int{&fs[i].Start, &fs[i].End} {
+			for ; len(cuts) > 0 && (cuts[0].at < *p || cuts[0].at == *p && p == &fs[i].Start); cuts = cuts[1:] {
+				shift += cuts[0].n
+			}
+			*p += shift
 		}
-		fs[i].Start, fs[i].End = fs[i].Start+shift, fs[i].End+shift
 	}
 	return w.replace(s, fs)
 }
@@ -761,9 +783,66 @@ func withoutMedia(s string) (string, []cut) {
 }
 
 // find looks for PII in one text or key, and notes when a user names somebody. A marker counts as the value it stands for.
+// argument tells what the next item of a list of arguments is: ["mysql", "--password", "x"].
+func argument(before []any) credential {
+	if len(before) == 0 {
+		return noCredential
+	}
+	last, _ := before[len(before)-1].(string)
+	if last == "-u" || last == "--user" {
+		if command, _ := before[0].(string); strings.HasSuffix(command, "curl") {
+			return aUser
+		}
+	}
+	if !strings.HasPrefix(last, "--") {
+		return noCredential
+	}
+	return credentialName(last)
+}
+
+// pairName is for {"name": "DB_PASSWORD", "value": "..."}.
+func pairName(m map[string]any) credential {
+	for _, k := range []string{"name", "key", "Name", "Key"} {
+		if name, ok := m[k].(string); ok {
+			return credentialName(name)
+		}
+	}
+	return noCredential
+}
+
+// fieldSecret returns where the secret is in the value of a field that is named after one, end 0 when there is none.
+func fieldSecret(s string, kind credential) (from, end int) {
+	if kind == noCredential || strings.HasPrefix(s, markerPrefix) {
+		return 0, 0
+	}
+	end = len(strings.TrimRight(s, " \t\r\n"))
+	from = end - len(strings.TrimLeft(s[:end], " \t\r\n"))
+	scheme := false
+	switch kind {
+	case aPassword:
+	case aUser:
+		from += strings.IndexByte(s[from:end], ':') + 1
+		if v := s[from:end]; from == 0 || len(v) < 3 || placeholder(v) {
+			return 0, 0
+		}
+		return from, end
+	default:
+		n := schemeEnd(s[from:end])
+		scheme, from = n > 0 && kind == aHeader, from+n
+	}
+	if strings.ContainsAny(s[from:end], " \t\r\n") || strings.HasPrefix(s[from:end], markerPrefix) || !isCredential(s[from:end], kind, true, scheme) {
+		return 0, 0
+	}
+	return from, end
+}
+
 func (w *walker) find(s string, c scope) (fs []Finding, levels int, identity bool) {
+	w.dec.known = c.provider
 	fs, levels, identity = w.dec.detect(s)
 	identity = identity || hasIdentity(fs)
+	if from, end := fieldSecret(s, c.secret); end > 0 && !c.provider {
+		fs = mergeFindings(append(fs, Finding{TypeSecret, from, end}))
+	}
 	if identity && !c.system {
 		w.groups[len(w.groups)-1].identity = true
 	}

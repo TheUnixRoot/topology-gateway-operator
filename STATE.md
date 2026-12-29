@@ -1,6 +1,6 @@
 # STATE
 
-`v0.1.0` is frozen on `main`. `v0.2.0` is built on the branch `feat/v2-enterprise-sso-bench`. Read the decisions below first.
+`v0.1.0` and `v0.2.0` are released from `main`. Read the decisions below first.
 
 ## V2 plan (`v0.2.0`)
 
@@ -18,7 +18,7 @@
 Baseline: `go test -race ./...` of `v0.1.0` passes on the branch, 21 packages.
 Final: 726 tests with `-race`, coverage 94.8 %, 108 checks on kind, local benchmark; the figures are in README.md under "Verified results".
 No test of v0.1 was removed. Those that count kinds, webhooks, routes or labels of the cost metric were adapted to v0.2.
-Left to the maintainer: the merge into `main`, the tags `v0.1.0` and `v0.2.0`, and `bench/run-vs-litellm.sh` on a machine that can pull LiteLLM.
+Left to the maintainer: `bench/run-vs-litellm.sh` on a machine that can pull LiteLLM.
 
 | Path | Content |
 |---|---|
@@ -49,6 +49,10 @@ V2 decisions:
 - The Art. 9 detector never lets through a statement that v0.1 refused, but for whole phrases of a closed list (`technical` in
   rules.json) and names of authors in mail headers. Do not add rules about the words near a term: two rounds of them each opened leaks.
   A given name of the embedded list with a verb is a personal context; other names are not.
+- Credentials are found by a second pass (`secrets.go`, `words.go`) that only adds: its matches are merged with those of the first one, and a type
+  that says who somebody is wins. There is no rule for random text without a name or a known prefix: agents send hashes and ids all the time.
+  A match never crosses the end of a JSON string. Text decoded from escapes has lost that border, so it is stricter there.
+  Values with quotes, backslashes or line breaks remember how they were written (`restore.go`), and are written anew for the place they go back to.
 - Budgets go on while a configuration cannot be published: only the decisions change in the last good one.
 
 Adversarial round 1 (identity, privacy, budgets, CLI and API): 37 findings, 35 real, each fixed with a regression test. The other two were

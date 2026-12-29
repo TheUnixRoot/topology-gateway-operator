@@ -19,6 +19,7 @@ type decoder struct {
 	view  string // the text decoded so far, in buf: only valid until the next level
 	buf   []byte
 	found []Finding // in the view
+	known bool      // leave out the credentials of the second pass
 }
 
 // detect finds the PII of s as it is written and also behind its escapes: a tool result is often a JSON document in a string,
@@ -26,9 +27,9 @@ type decoder struct {
 // times s can be decoded; marked tells whether it holds a marker that names somebody.
 func (d *decoder) detect(s string) (fs []Finding, levels int, marked bool) {
 	d.view = s
-	fs, marked = DetectPII(s), hasIdentityMarker(s)
+	fs, marked = d.append(nil, s, false), hasIdentityMarker(s)
 	for ; levels < maxEscapes && d.next(fs); levels++ {
-		d.found = appendPII(d.found[:0], d.view)
+		d.found = d.append(d.found[:0], d.view, true)
 		fs = union(fs, d.found, d.view)
 		marked = marked || hasIdentityMarker(d.view)
 	}
@@ -39,12 +40,19 @@ func (d *decoder) detect(s string) (fs []Finding, levels int, marked bool) {
 		}
 		m, shift := mover{fs: fs}, 0
 		escapes(d.view, func(i, n int, c []byte) {
-			m.move(i-shift, 1, 0, shift)
+			m.move(i-shift, 1, 0, shift, false)
 			shift += n - len(c)
 		})
-		m.move(len(s), 1, 0, shift)
+		m.move(len(s), 1, 0, shift, false)
 	}
 	return fs, levels, marked
+}
+
+func (d *decoder) append(out []Finding, s string, decoded bool) []Finding {
+	if d.known {
+		return appendPersonal(out, s, false)
+	}
+	return appendPII(out, s, decoded)
 }
 
 // deepest returns s without its escapes. The result is only valid until the next text.
@@ -63,7 +71,7 @@ func (d *decoder) next(fs []Finding) bool {
 		if len(d.buf) < len(d.view) {
 			d.buf = make([]byte, len(d.view))
 		}
-		m.move(i, n, len(c), w-done)
+		m.move(i, n, len(c), w-done, n == 2 && d.view[i+1] == '"')
 		w += copy(d.buf[w:], d.view[done:i]) // an escape is never shorter than its character: only what was read is overwritten
 		w += copy(d.buf[w:], c)
 		done = i + n
@@ -71,7 +79,7 @@ func (d *decoder) next(fs []Finding) bool {
 	if done == 0 {
 		return false
 	}
-	m.move(len(d.view), 1, 0, w-done)
+	m.move(len(d.view), 1, 0, w-done, false)
 	w += copy(d.buf[w:], d.view[done:])
 	d.view = unsafe.String(&d.buf[0], w) // a string without a copy
 	return true
@@ -84,7 +92,8 @@ type mover struct {
 }
 
 // move shifts the offsets up to i. n bytes from there on become size bytes: a match that begins or ends inside takes all of them.
-func (m *mover) move(i, n, size, shift int) {
+// Only a match that ends between a backslash and its quote gives the backslash back: the quote is the end of a string.
+func (m *mover) move(i, n, size, shift int, quote bool) {
 	for ; m.k < 2*len(m.fs); m.k++ {
 		f, end := &m.fs[m.k/2], m.k%2 == 1
 		p := &f.Start
@@ -94,7 +103,7 @@ func (m *mover) move(i, n, size, shift int) {
 		switch {
 		case *p >= i+n:
 			return
-		case end && *p > i:
+		case end && *p > i && !quote:
 			*p = i + size + shift
 		default:
 			*p = min(*p, i) + shift
@@ -119,21 +128,7 @@ func union(fs, deeper []Finding, view string) []Finding {
 	if slices.Equal(fs, deeper) {
 		return fs
 	}
-	all := append(fs, deeper...)
-	slices.SortStableFunc(all, func(a, b Finding) int { return byStart(a, b.Start) })
-	out := all[:0]
-	for _, f := range all {
-		if len(out) == 0 || out[len(out)-1].End <= f.Start {
-			out = append(out, f)
-			continue
-		}
-		last := &out[len(out)-1]
-		if id := identifies(f.Type); id && !identifies(last.Type) || id == identifies(last.Type) && f.End-f.Start > last.End-last.Start {
-			last.Type = f.Type
-		}
-		last.End = max(last.End, f.End)
-	}
-	return out
+	return mergeFindings(append(fs, deeper...))
 }
 
 func byStart(f Finding, start int) int { return cmp.Compare(f.Start, start) }
@@ -159,7 +154,7 @@ func escapes(s string, f func(i, n int, c []byte)) {
 		c, b, n := s[i], buf[:0], 0
 		if c != '+' {
 			b, n = appendEscape(b, s[i:])
-		} else if q.blank(s[i:], last) {
+		} else if q.blank(s, i, last) {
 			b, n = append(b, ' '), 1
 		}
 		if n == 0 {
@@ -177,7 +172,13 @@ func escapes(s string, f func(i, n int, c []byte)) {
 
 // query recognises the values of "?a=1&b=2" and of "a=1&b=2", where libraries write a blank as "+". It ends at a blank or a
 // quote, which they never leave as they are.
-type query struct{ open, name, value, ahead bool }
+type query struct {
+	open, name, value, ahead bool
+
+	// What was found ahead: the end of the query, the next "&", and the next "=" behind it. They hold until the text gets there, so
+	// that no part of it is searched again and again.
+	stop, amp, equal int
+}
 
 func (q *query) read(s string) {
 	from := len(s)
@@ -185,7 +186,7 @@ func (q *query) read(s string) {
 		from--
 	}
 	if from > 0 {
-		*q = query{}
+		q.open, q.name, q.value, q.ahead = false, false, false, false
 	}
 	for ; from < len(s); from++ {
 		switch s[from] {
@@ -207,18 +208,31 @@ func init() {
 	}
 }
 
-// blank tells what the "+" at the start of s is, after the character last. In "tel=+49 30..." it belongs to the number, and in
+// blank tells what the "+" at i is, after the character last. In "tel=+49 30..." it belongs to the number, and in
 // "total=600+345" it adds.
-func (q *query) blank(s string, last byte) bool {
+func (q *query) blank(s string, i int, last byte) bool {
 	if q.name && !q.value && !q.ahead {
 		q.ahead = true // look for another pair only once
-		if i := strings.IndexFunc(s, func(r rune) bool { return r < utf8.RuneSelf && ends[r] }); i >= 0 {
-			s = s[:i]
+		if q.stop <= i {
+			for q.stop = i; q.stop < len(s) && !ends[s[q.stop]]; q.stop++ {
+			}
+			q.amp = i - 1
 		}
-		_, pair, _ := strings.Cut(s, "&")
-		q.value = strings.IndexByte(pair, '=') > 0
+		if q.amp < i {
+			q.amp = next(s, i, q.stop, '&')
+			q.equal = next(s, q.amp, q.stop, '=')
+		}
+		q.value = q.equal < q.stop && q.equal > q.amp+1
 	}
 	return q.value && (isAlnum(last) || last == ')')
+}
+
+// next returns where c is in s from i on, or stop.
+func next(s string, i, stop int, c byte) int {
+	if n := strings.IndexByte(s[i:stop], c); n >= 0 {
+		return i + n
+	}
+	return stop
 }
 
 // appendEscape decodes the escape at the start of s and returns its length, 0 when there is none.

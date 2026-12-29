@@ -1,5 +1,7 @@
 # Allow-list: only what the Go builds need. Secrets, git history and local tools never reach the build context.
 *
+!LICENSE
+!THIRD_PARTY_NOTICES.md
 !go.mod
 !go.sum
 !api

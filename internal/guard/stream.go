@@ -31,12 +31,13 @@ const (
 type StreamRehydrator struct {
 	r    *Redactor
 	held map[channel]string
+	open map[channel]*restorer
 	meta map[string]any // id, model... of the stream, for the events of Flush
 }
 
 // NewStreamRehydrator returns a rehydrator for one answer. r may be nil.
 func NewStreamRehydrator(r *Redactor) *StreamRehydrator {
-	return &StreamRehydrator{r: r, held: map[channel]string{}, meta: map[string]any{"object": "chat.completion.chunk"}}
+	return &StreamRehydrator{r: r, held: map[channel]string{}, open: map[channel]*restorer{}, meta: map[string]any{"object": "chat.completion.chunk"}}
 }
 
 // piece appends a delta to its channel and returns what is safe to emit.
@@ -48,7 +49,19 @@ func (s *StreamRehydrator) piece(c channel, delta string) string {
 	} else {
 		delete(s.held, c)
 	}
-	return s.r.expand(t[:safe], c.field == "function")
+	x := s.open[c]
+	if x == nil {
+		to := Text
+		switch c.field {
+		case "function":
+			to = Document
+		case "custom":
+			to = Argument
+		}
+		x = s.r.restorer(to)
+		s.open[c] = x
+	}
+	return x.expand(t[:safe])
 }
 
 // Pieces undoes the markers of texts that arrive in pieces, one channel per key, for the streams that StreamRehydrator does not
@@ -56,14 +69,16 @@ func (s *StreamRehydrator) piece(c channel, delta string) string {
 type Pieces struct {
 	r    *Redactor
 	held map[string]string
+	open map[string]*restorer
 }
 
 // NewPieces returns the state of one answer. With a nil redactor every piece comes back as it is.
-func NewPieces(r *Redactor) *Pieces { return &Pieces{r: r, held: map[string]string{}} }
+func NewPieces(r *Redactor) *Pieces {
+	return &Pieces{r: r, held: map[string]string{}, open: map[string]*restorer{}}
+}
 
-// Add returns what can be sent of a channel after its next piece. json says that the text is a JSON document, inside whose strings
-// the values are escaped.
-func (p *Pieces) Add(key, piece string, json bool) string {
+// Add returns what can be sent of a channel after its next piece. to says what the text is.
+func (p *Pieces) Add(key, piece string, to Place) string {
 	if p.r == nil || len(p.r.Map) == 0 {
 		return piece
 	}
@@ -72,13 +87,19 @@ func (p *Pieces) Add(key, piece string, json bool) string {
 	if p.held[key] = t[safe:]; safe == len(t) {
 		delete(p.held, key)
 	}
-	return p.r.expand(t[:safe], json)
+	x := p.open[key]
+	if x == nil {
+		x = p.r.restorer(to)
+		p.open[key] = x
+	}
+	return x.expand(t[:safe])
 }
 
 // Rest returns what is still held back when the channel ends. It never was a complete marker.
 func (p *Pieces) Rest(key string) string {
 	t := p.held[key]
 	delete(p.held, key)
+	delete(p.open, key)
 	return t
 }
 

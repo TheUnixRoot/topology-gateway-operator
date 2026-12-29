@@ -11,6 +11,9 @@ const (
 	TypePhone  = "PHONE_ES_EU"
 	TypeIPv4   = "IPV4"
 	TypeSecret = "SECRET_KEY"
+
+	TypeChineseID    = "CN_RESIDENT_ID"
+	TypeChinesePhone = "PHONE_CN"
 )
 
 // Finding locates one PII match by byte offsets. It never carries the matched value.
@@ -35,9 +38,16 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 func isAlpha(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
 func isAlnum(c byte) bool { return isDigit(c) || isAlpha(c) }
 
-// isWord also counts any non-ASCII byte except NBSP as part of a word, so "ñ" is not a boundary.
-func isWord(s string, i int) bool {
+// cjk tells whether c is the first byte of a Chinese, Japanese or Korean character, or of their full-width punctuation. These
+// languages write no blanks: a number starts right after a word.
+func cjk(c byte) bool { return c >= 0xE3 && c <= 0xED || c == 0xEF }
+
+// isWord also counts any non-ASCII byte except NBSP as part of a word, so "ñ" is not a boundary. With asian, CJK is one.
+func isWord(s string, i int, asian bool) bool {
 	c := s[i]
+	if asian && c >= 0x80 && (cjk(c) || i > 0 && cjk(s[i-1]) || i > 1 && cjk(s[i-2])) {
+		return false
+	}
 	return isAlnum(c) || c == '_' || (c >= 0x80 && !nbspAt(s, i) && !(i > 0 && nbspAt(s, i-1)) && !punctAt(s, i))
 }
 
@@ -68,7 +78,7 @@ func sep(s string, i int) int {
 	return 0
 }
 
-func boundary(s string, i int) bool { return i >= len(s) || !isWord(s, i) }
+func boundary(s string, i int, asian bool) bool { return i >= len(s) || !isWord(s, i, asian) }
 
 // collect reads exactly n alphanumerics from i, allowing one separator between them.
 func collect(s string, i, n int, digitsOnly bool, buf *[40]byte) (end int, ok bool) {
@@ -91,7 +101,7 @@ func collect(s string, i, n int, digitsOnly bool, buf *[40]byte) (end int, ok bo
 	return i, true
 }
 
-func matchDNI(s string, i int) int {
+func matchDNI(s string, i int, asian bool) int {
 	var b [40]byte
 	num, j := 0, i
 	n := 8
@@ -114,7 +124,7 @@ func matchDNI(s string, i int) int {
 		num = num*10 + int(b[k]-'0')
 	}
 	end += sep(s, end)
-	if end >= len(s) || !isAlpha(s[end]) || !boundary(s, end+1) {
+	if end >= len(s) || !isAlpha(s[end]) || !boundary(s, end+1, asian) {
 		return 0
 	}
 	if dniLetters[num%23] != s[end]&^0x20 {
@@ -123,7 +133,7 @@ func matchDNI(s string, i int) int {
 	return end + 1
 }
 
-func matchIBAN(s string, i int) int {
+func matchIBAN(s string, i int, asian bool) int {
 	if i+4 > len(s) || !isAlpha(s[i]) || !isAlpha(s[i+1]) || !isDigit(s[i+2]) || !isDigit(s[i+3]) {
 		return 0
 	}
@@ -133,7 +143,7 @@ func matchIBAN(s string, i int) int {
 	}
 	var b [40]byte
 	end, ok := collect(s, i, n, false, &b)
-	if !ok || !boundary(s, end) {
+	if !ok || !boundary(s, end, asian) {
 		return 0
 	}
 	rem := 0
@@ -165,7 +175,7 @@ func cardLen(a, b, c, d byte) int {
 	return 0
 }
 
-func matchCard(s string, i int) int {
+func matchCard(s string, i int, asian bool) int {
 	var b [40]byte
 	if _, ok := collect(s, i, 4, true, &b); !ok {
 		return 0
@@ -175,7 +185,7 @@ func matchCard(s string, i int) int {
 		return 0
 	}
 	end, ok := collect(s, i, n, true, &b)
-	if !ok || !boundary(s, end) {
+	if !ok || !boundary(s, end, asian) {
 		return 0
 	}
 	sum := 0
@@ -194,7 +204,7 @@ func matchCard(s string, i int) int {
 	return end
 }
 
-func matchIP(s string, i int) int {
+func matchIP(s string, i int, asian bool) int {
 	if i > 1 && s[i-1] == '.' && isDigit(s[i-2]) {
 		return 0 // tail of a longer dotted number
 	}
@@ -219,14 +229,14 @@ func matchIP(s string, i int) int {
 			j++
 		}
 	}
-	if !boundary(s, j) || (j+1 < len(s) && s[j] == '.' && isDigit(s[j+1])) || first == 0 || first == 127 || first == 255 {
+	if !boundary(s, j, asian) || (j+1 < len(s) && s[j] == '.' && isDigit(s[j+1])) || first == 0 || first == 127 || first == 255 {
 		return 0
 	}
 	return j
 }
 
 // matchPhone: Spanish numbers (9 digits starting 6-9, optional +34/0034) and other European numbers with an explicit +3x/+4x prefix.
-func matchPhone(s string, i int) int {
+func matchPhone(s string, i int, asian bool) int {
 	var b [40]byte
 	j := i
 	if s[i] == '+' || strings.HasPrefix(s[i:], "00") {
@@ -260,7 +270,7 @@ func matchPhone(s string, i int) int {
 				}
 				j += w
 			}
-			if n < 7 || !boundary(s, last) {
+			if n < 7 || !boundary(s, last, asian) {
 				return 0
 			}
 			return last
@@ -270,7 +280,7 @@ func matchPhone(s string, i int) int {
 		return 0
 	}
 	end, ok := collect(s, j, 9, true, &b)
-	if !ok || !boundary(s, end) {
+	if !ok || !boundary(s, end, asian) {
 		return 0
 	}
 	return end
@@ -362,10 +372,27 @@ func matchEmail(s string, i, floor int) (int, int) {
 }
 
 // DetectPII returns the non-overlapping PII matches of s, in order.
-func DetectPII(s string) []Finding { return appendPII(nil, s) }
+func DetectPII(s string) []Finding { return appendPII(nil, s, false) }
 
 // appendPII writes the matches of s to out, which must be empty.
-func appendPII(out []Finding, s string) []Finding {
+func appendPII(out []Finding, s string, decoded bool) []Finding {
+	out = appendPersonal(out, s, false)
+	n := len(out)
+	for i := range len(s) {
+		if cjk(s[i]) {
+			out = append(out, appendPersonal(nil, s, true)...)
+			break
+		}
+	}
+	if out = appendSecrets(out, s, decoded); len(out) > n {
+		out = mergeFindings(out)
+	}
+	return out
+}
+
+// appendPersonal is the first pass: numbers with a checksum, addresses, phones, and the keys that most people use. asian is for
+// languages without blanks.
+func appendPersonal(out []Finding, s string, asian bool) []Finding {
 	floor, secretFloor := 0, 0
 	for i := 0; i < len(s); {
 		c := s[i]
@@ -383,7 +410,7 @@ func appendPII(out []Finding, s string) []Finding {
 			i++
 			continue
 		}
-		if !(isAlnum(c) || c == '+') || (i > 0 && isWord(s, i-1)) {
+		if !(isAlnum(c) || c == '+') || (i > 0 && isWord(s, i-1, asian)) {
 			i++
 			continue
 		}
@@ -397,24 +424,24 @@ func appendPII(out []Finding, s string) []Finding {
 				}
 			}
 			if end == 0 {
-				if end = matchIBAN(s, i); end > 0 {
+				if end = matchIBAN(s, i, asian); end > 0 {
 					typ = TypeIBAN
-				} else if end = matchDNI(s, i); end > 0 {
+				} else if end = matchDNI(s, i, asian); end > 0 {
 					typ = TypeDNI
 				}
 			}
 		} else if c == '+' {
-			if end = matchPhone(s, i); end > 0 {
+			if end = matchPhone(s, i, asian); end > 0 {
 				typ = TypePhone
 			}
 		} else {
-			if end = matchDNI(s, i); end > 0 {
+			if end = matchDNI(s, i, asian); end > 0 {
 				typ = TypeDNI
-			} else if end = matchCard(s, i); end > 0 {
+			} else if end = matchCard(s, i, asian); end > 0 {
 				typ = TypeCard
-			} else if end = matchIP(s, i); end > 0 {
+			} else if end = matchIP(s, i, asian); end > 0 {
 				typ = TypeIPv4
-			} else if end = matchPhone(s, i); end > 0 {
+			} else if end = matchPhone(s, i, asian); end > 0 {
 				typ = TypePhone
 			}
 		}
